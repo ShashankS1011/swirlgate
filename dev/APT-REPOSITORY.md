@@ -73,7 +73,10 @@ The agent commits `swirlgate.gpg` as `packaging/apt/swirlgate.gpg` with the fing
 2. SSL/TLS → Edge Certificates: **Always Use HTTPS: Off** (it is zone-wide: "for all subdomains and
    hosts", https://developers.cloudflare.com/ssl/edge-certificates/additional-options/always-use-https/ —
    the same page says to "use a single redirect to selectively perform the redirect to HTTPS").
-   **HSTS: off**, in particular no `includeSubDomains` (it would push HSTS onto `apt.swirlgate.org`).
+   **HSTS: on**, max-age 12 months, **Include subdomains: Off**, **Preload: Off**. The header then goes out
+   over https from every host of the zone, `apt.swirlgate.org` too, and never over http; apt does not act
+   on it. `includeSubDomains` would make every client that keeps HSTS and has seen the site ask for
+   `apt.swirlgate.org` by https only, and `preload` would do that without a visit and is slow to undo.
 3. Rules → Redirect Rules → Create (Single Redirect), name `https except apt`:
    - When incoming requests match — custom filter expression:
      `(not ssl and http.host ne "apt.swirlgate.org")`
@@ -85,12 +88,13 @@ The agent commits `swirlgate.gpg` as `packaging/apt/swirlgate.gpg` with the fing
    "whether the connection from the client to Cloudflare is encrypted"
    (https://developers.cloudflare.com/ruleset-engine/rules-language/fields/). The combined filter is ours,
    not a documented example: the go-live checks below are what proves it. Free plan: 10 such rules per zone.
-4. Rules → Transform Rules → Modify Response Header → Create, name `hsts website`: when
+4. Only when HSTS is to come from the website's hosts alone (the zone's HSTS in step 2 then stays off):
+   Rules → Transform Rules → Modify Response Header → Create, name `hsts website`: when
    `(ssl and http.host in {"swirlgate.org" "www.swirlgate.org"})`, **Set static**
    `Strict-Transport-Security` = `max-age=31536000` (no `includeSubDomains`, no `preload`). Cloudflare's
    HSTS page names "a response header transform rule" as the per-host way
    (https://developers.cloudflare.com/ssl/edge-certificates/additional-options/http-strict-transport-security/).
-   Optional (HSTS stays off at first); if set, only this way.
+   Either this rule or the zone setting, not both.
 5. Caching → Cache Rules → Create, name `apt indexes`: when `http.host eq "apt.swirlgate.org" and
    starts_with(http.request.uri.path, "/dists/")`, **Bypass cache**.
 6. Rules → Configuration Rules → Create: when `http.host eq "apt.swirlgate.org"`, **Browser Integrity Check:
