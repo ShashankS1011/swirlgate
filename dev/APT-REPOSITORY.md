@@ -179,7 +179,9 @@ serves an old one: purge the cache, or fix the cache rule (O2.5).
    `Strict-Transport-Security:`.
 2. `curl -sI http://swirlgate.org/` → `301`, `Location: https://swirlgate.org/` (the redirect rule, O2.3);
    the same for `http://www.swirlgate.org/`.
-3. `curl -sI https://apt.swirlgate.org/dists/stable/InRelease` → `200`, `cf-cache-status` not `HIT`.
+3. `curl -sI https://apt.swirlgate.org/dists/stable/InRelease` → `200`, `cf-cache-status` not `HIT`. A
+   `Strict-Transport-Security:` here (without `includeSubDomains`) does no harm: apt does not act on it, and
+   `verify` checks for the header over http only.
 4. `curl -s http://apt.swirlgate.org/dists/stable/InRelease | grep -E '^(Origin|Suite|Valid-Until):'` →
    `Swirlgate`, `stable`, a date at least 20 days away.
 5. `curl -s https://apt.swirlgate.org/swirlgate.gpg | gpg --show-keys` → the published fingerprint.

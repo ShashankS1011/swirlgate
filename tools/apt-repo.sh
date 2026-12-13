@@ -559,7 +559,8 @@ cmd_verify() {
             tr -d '\r' < "$TMP/headers" > "$TMP/h"
             head -n1 "$TMP/h" | grep -q ' 200' || fail "$BASE/dists/stable/InRelease answers $(head -n1 "$TMP/h")"
             if grep -qi '^location:' "$TMP/h"; then fail "$BASE redirects ($(grep -i '^location:' "$TMP/h")): a direct-link brain's proxy cannot follow that"; fi
-            if grep -qi '^strict-transport-security:' "$TMP/h"; then fail "$BASE sends HSTS"; fi
+            # over https the header is the zone's own and apt does not act on it; over http it must not appear
+            if [ "$where" = http ] && grep -qi '^strict-transport-security:' "$TMP/h"; then fail "$BASE sends HSTS"; fi
             if grep -qi '^cf-cache-status: *hit' "$TMP/h"; then fail "the CDN serves InRelease from its cache (cf-cache-status: HIT)"; fi ;;
     esac
     if [ "$FAILS" -gt 0 ]; then echo "$FAILS problem(s)"; return 1; fi
