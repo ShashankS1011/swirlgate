@@ -5,16 +5,19 @@
 # swirlgate on its dependencies (python3 >= 3.13, systemd >= 256), which is correct.
 #
 #   tools/apt-repo-matrix.sh <base-url> [--suite stable|testing] [--key FILE] [--version V] [--images "…"]
+#                            [--logs DIR]
 #
 # <base-url> is http://apt.swirlgate.org, https://apt.swirlgate.org, or a loopback copy
 # (`tools/apt-repo.sh serve` → http://127.0.0.1:8765): containers run with --network host so 127.0.0.1 is
 # this machine's. --key defaults to packaging/apt/swirlgate.gpg; the key the host serves is compared with it.
 # --version: the swirlagent (and swirlgate) version that must be the candidate. Runs `docker`, or
 # CONTAINER=podman. Run it on a machine whose container engine is local and disposable.
-# Exit 0 when every release passed; one line per release either way.
+# Exit 0 when every release passed; one line per release either way, and under a failed one the end of
+# its log. The logs go to a new temporary directory, or to --logs DIR (made if missing). A step that
+# fetches from the distribution's own mirrors is tried a second time after ten seconds, and the line says so.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-BASE="" SUITE=stable KEY=$REPO/packaging/apt/swirlgate.gpg VERSION="" ENGINE=${CONTAINER:-docker}
+BASE="" SUITE=stable KEY=$REPO/packaging/apt/swirlgate.gpg VERSION="" LOGS="" ENGINE=${CONTAINER:-docker}
 IMAGES="debian:12 debian:13 ubuntu:22.04 ubuntu:24.04"
 while [ $# -gt 0 ]; do
     case $1 in
@@ -22,15 +25,16 @@ while [ $# -gt 0 ]; do
         --key) KEY=${2:?}; shift 2 ;;
         --version) VERSION=${2:?}; shift 2 ;;
         --images) IMAGES=${2:?}; shift 2 ;;
+        --logs) LOGS=${2:?}; shift 2 ;;
         -*) echo "unknown option $1" >&2; exit 2 ;;
         *) BASE=${1%/}; shift ;;
     esac
 done
-[ -n "$BASE" ] || { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ -n "$BASE" ] || { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [ -r "$KEY" ] || { echo "no key file $KEY" >&2; exit 1; }
 command -v "$ENGINE" >/dev/null || { echo "no $ENGINE" >&2; exit 1; }
 KEY=$(realpath "$KEY")
-LOGS=$(mktemp -d "${TMPDIR:-/tmp}/apt-matrix.XXXXXX")
+if [ -n "$LOGS" ]; then mkdir -p "$LOGS"; LOGS=$(realpath "$LOGS"); else LOGS=$(mktemp -d "${TMPDIR:-/tmp}/apt-matrix.XXXXXX"); fi
 
 # What runs inside each container (plain sh: the images differ). Prints "RESULT <words>" last.
 cat > "$LOGS/inside.sh" <<'EOF'
@@ -38,8 +42,11 @@ set -u
 export DEBIAN_FRONTEND=noninteractive
 . /etc/os-release
 fail() { echo "RESULT FAIL $*"; exit 1; }
-apt-get -q update >/dev/null 2>&1 || fail "the distribution's own apt-get update"
-apt-get -q install -y --no-install-recommends ca-certificates curl gpg >/dev/null 2>&1 || fail "installing curl/gpg"
+again=""
+# A fetch from the distribution's mirrors can fail for a moment: one more try, and the result says it took two.
+twice() { "$@" && return 0; echo "--- failed, once more in 10 s: $*"; sleep 10; again=" (a step needed a second try)"; "$@"; }
+twice apt-get -q update || fail "the distribution's own apt-get update"
+twice apt-get -q install -y --no-install-recommends ca-certificates curl gpg || fail "installing curl/gpg"
 mkdir -p /usr/share/keyrings
 cp /key.gpg /usr/share/keyrings/swirlgate.gpg
 if curl -fsS -o /tmp/served.gpg "$BASE/swirlgate.gpg"; then
@@ -58,7 +65,8 @@ cand=$(apt-cache policy swirlagent | awk '/Candidate:/{print $2}')
 [ -n "$cand" ] && [ "$cand" != "(none)" ] || fail "swirlagent has no candidate"
 [ -z "$WANT" ] || [ "$cand" = "$WANT" ] || fail "swirlagent candidate $cand, not $WANT"
 apt-cache policy swirlagent | grep -q "$BASE" || fail "swirlagent does not come from $BASE"
-apt-get -q install -y swirlagent > /tmp/install.out 2>&1 || { tail -n 20 /tmp/install.out; fail "apt-get install swirlagent"; }
+inst() { apt-get -q install -y swirlagent > /tmp/install.out 2>&1 || { cat /tmp/install.out; return 1; }; }
+twice inst || fail "apt-get install swirlagent"
 grep -E '^(W|E): ' /tmp/install.out && fail "apt-get install swirlagent warned"
 v=$(swirlagent --version 2>&1) || fail "swirlagent --version: $v"
 gate="swirlgate refused (correct: Debian 13 only)"
@@ -72,7 +80,7 @@ if [ "$ID" = debian ] && [ "$VERSION_ID" = 13 ]; then
 elif apt-get -q install -s -y swirlgate >/dev/null 2>&1; then
     fail "swirlgate resolves on $ID $VERSION_ID (it must not: python3 >= 3.13, systemd >= 256)"
 fi
-echo "RESULT ok swirlagent $cand installed ($v); $gate"
+echo "RESULT ok swirlagent $cand installed ($v); $gate$again"
 EOF
 
 rc=0
@@ -83,7 +91,7 @@ for image in $IMAGES; do
     result=$(sed -n 's/^RESULT //p' "$log" | tail -n1)
     [ -n "$result" ] || result="FAIL the container did not finish (see $log)"
     printf '%-14s %s\n' "$image" "$result"
-    case $result in ok*) ;; *) rc=1 ;; esac
+    case $result in ok*) ;; *) rc=1; tail -n 40 "$log" | sed 's/^/    | /' ;; esac
 done
 echo "logs: $LOGS"
 exit $rc
