@@ -2834,8 +2834,8 @@ msgstr "Ağı kapanır ve kapalı kalır: arkasındaki her şey internetsiz kal�
 msgid "Both ask on the Updates page before anything happens. A reboot puts the network down for about a minute; a shut down keeps it down until someone presses the box's power button."
 msgstr "İkisi de bir şey yapmadan önce Güncellemeler sayfasında onay ister. Yeniden başlatma ağı yaklaşık bir dakika keser; kapatma ise biri kutunun güç düğmesine basana kadar kapalı tutar."
 
-msgid "A zone's Forward is the answer for everything from it that no forwarding or rule covers, to every other zone — including zones added later. Unlike OpenWrt, where it only covers traffic within the zone: accept here opens the zone to all of them. Leave it at reject and open the way with a forwarding."
-msgstr "Bir bölgenin Forward ayarı, ondan çıkıp hiçbir forwarding'in ya da kuralın kapsamadığı her trafiğin cevabıdır — sonradan eklenenler dahil bütün diğer bölgelere. OpenWrt'de yalnız bölge içindeki trafiği kapsar; burada accept, bölgeyi hepsine açar. reject'te bırakın, yolu bir forwarding ile açın."
+msgid "A zone's Forward is the answer for everything from it that no forwarding or rule covers, to every other zone — including zones added later. Accept opens the zone to all of them. Leave it at reject and open the way with a forwarding."
+msgstr "Bir bölgenin Forward ayarı, ondan çıkıp hiçbir forwarding'in ya da kuralın kapsamadığı her trafiğin cevabıdır — sonradan eklenenler dahil bütün diğer bölgelere. accept, bölgeyi hepsine açar. reject'te bırakın, yolu bir forwarding ile açın."
 
 msgid "Edit"
 msgstr "Düzenle"
