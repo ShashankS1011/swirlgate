@@ -130,7 +130,7 @@ in [`docs/`](docs/index.md) (`make docs` builds it).
 
 | | |
 |---|---|
-| **Get started** | [Install](docs/install-quick.md) · [Install, the full guide](docs/install.md) · [First setup](docs/first-setup.md) · [Replace a router](docs/replace-a-router.md) |
+| **Get started** | [Install](docs/install-quick.md) · [Install, the full guide](docs/install.md) · [First setup](docs/first-setup.md) · [Replace a router](docs/replace-a-router.md) · [Videos](docs/videos.md) |
 | **Network** | [Uplink](docs/guides/uplink.md) · [Networks and VLANs](docs/guides/networks.md) · [DNS](docs/guides/dns.md) · [IPv6](docs/guides/ipv6.md) |
 | **Firewall** | [Firewall](docs/guides/firewall.md) · [Block countries](docs/guides/geoip.md) |
 | **VPN** | [WireGuard](docs/guides/wireguard.md) · [OpenVPN](docs/guides/openvpn.md) · [IPsec](docs/guides/ipsec.md) |

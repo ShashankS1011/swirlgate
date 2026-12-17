@@ -24,6 +24,8 @@ complete without any of them.
 
 **New box** — [Install](install-quick.md) from the ISO, then walk through the [first setup](first-setup.md).
 
+**Rather watch than read** — [Five short videos](videos.md) go from the USB stick to the AI add-on.
+
 **Replacing a router** — [Replace a router](replace-a-router.md): what to copy from the old one
 before you swap the cables.
 

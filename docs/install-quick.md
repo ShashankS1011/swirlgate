@@ -10,7 +10,8 @@ the box is a working router: internet on `nic0`, your devices on `nic1`, the con
 </div>
 
 This page is the short version. The [full guide](install.md) has every detail: an install on an existing
-Debian, removing swirlgate, and a Secure Boot fault some firmware shows.
+Debian, removing swirlgate, and a Secure Boot fault some firmware shows. The install is also a
+[video](videos.md) of under two minutes.
 
 ## What you need
 

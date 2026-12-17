@@ -24,6 +24,7 @@ nav = [
     ] },
     { "First setup" = "first-setup.md" },
     { "Replace a router" = "replace-a-router.md" },
+    { "Videos" = "videos.md" },
   ] },
   { "Guides" = [
     { "Internet uplink" = "guides/uplink.md" },
