@@ -139,6 +139,7 @@ in [`docs/`](docs/index.md) (`make docs` builds it).
 | **Keeping it running** | [Backup](docs/guides/backup.md) · [Snapshots](docs/guides/snapshots.md) · [OS updates](docs/guides/updates.md) · [Logs and disk writes](docs/guides/logs.md) |
 | **Reference** | [Configuration](docs/reference/configuration.md) · [Command line](docs/reference/cli.md) · [Health checks](docs/reference/doctor.md) · [Release notes](docs/releases/0.0.60.md) |
 | **How it works** | [Apply and rollback](docs/explanation/how-it-works.md) · [Hardening](docs/explanation/hardening.md) · [Hardware](docs/explanation/hardware.md) |
+| **Before you trust it** | [How it is built and tested](docs/explanation/how-it-is-built.md) · [Threat model: prompt injection](docs/explanation/threat-model.md) · [Compared with OPNsense, VyOS and OpenWrt](docs/explanation/compared.md) |
 
 <br>
 
@@ -153,6 +154,11 @@ see [below](#reporting-a-security-problem).
 
 Want an add-on that is not there yet? A new one is contributed by pull request:
 [`dev/ADDONS.md`](dev/ADDONS.md) says what is accepted and which pieces an add-on has.
+
+swirlgate is meant to become a community project, and it starts with one maintainer. How somebody becomes a
+maintainer, who decides what until then, and the project's relation to money are in
+[`GOVERNANCE.md`](GOVERNANCE.md): all of swirlgate is free software, and what is free today stays free. How we treat
+each other is in [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 <br>
 

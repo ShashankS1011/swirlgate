@@ -45,5 +45,9 @@ a running box, and why a bad change cannot lock you out.
 - **Reference** is made from the code itself, so it always matches the version you run.
 - **How it works** explains the parts you do not see.
 
+Deciding whether to trust it? Start with [how it is built and tested](explanation/how-it-is-built.md), the
+[threat model](explanation/threat-model.md) for the model next to the firewall, and
+[swirlgate next to OPNsense, VyOS and OpenWrt](explanation/compared.md).
+
 The same pages ship on every box: the console serves them at `/docs`, so they are there when the
 internet is not.
