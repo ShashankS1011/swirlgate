@@ -79,7 +79,7 @@ _ = """A firewall zone: a set of networks (and VPN interfaces) that share a poli
 name = "The zone's name, used by networks, forwardings and rules."
 input = "What happens to traffic from the zone to the box itself, unless a rule says otherwise."
 output = "What happens to traffic from the box into the zone."
-forward = "What happens to traffic from the zone to other zones that no forwarding or rule allows — every other zone, including ones added later. Unlike OpenWrt, where it only covers traffic within the zone: `accept` here opens the zone to all of them."
+forward = "What happens to traffic from the zone to other zones that no forwarding or rule allows — every other zone, including ones added later. `accept` opens the zone to all of them."
 masquerade = "Rewrite the source address of traffic leaving through this zone to the box's own (NAT). On for the uplink's zone."
 force_dns = """Plain DNS (port 53) from this zone goes to the box's own resolver whatever address the device
 asked, and DNS over TLS (853) out of the zone is rejected."""

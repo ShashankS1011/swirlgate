@@ -146,7 +146,7 @@ A firewall zone: a set of networks (and VPN interfaces) that share a policy. Pol
 | `name` | string | required | The zone's name, used by networks, forwardings and rules. |
 | `input` | string | `"reject"` | What happens to traffic from the zone to the box itself, unless a rule says otherwise. |
 | `output` | string | `"accept"` | What happens to traffic from the box into the zone. |
-| `forward` | string | `"reject"` | What happens to traffic from the zone to other zones that no forwarding or rule allows — every other zone, including ones added later. Unlike OpenWrt, where it only covers traffic within the zone: `accept` here opens the zone to all of them. |
+| `forward` | string | `"reject"` | What happens to traffic from the zone to other zones that no forwarding or rule allows — every other zone, including ones added later. `accept` opens the zone to all of them. |
 | `masquerade` | boolean | `false` | Rewrite the source address of traffic leaving through this zone to the box's own (NAT). On for the uplink's zone. |
 | `force_dns` | boolean | `false` | Plain DNS (port 53) from this zone goes to the box's own resolver whatever address the device asked, and DNS over TLS (853) out of the zone is rejected. |
 | `block_doh` | boolean | `false` | The big public DNS-over-HTTPS and DNS-over-TLS resolvers are refused for this zone: their names answer NXDOMAIN, and 443 and 853 to their addresses is rejected, so a device's own encrypted DNS falls back to the box's. |
