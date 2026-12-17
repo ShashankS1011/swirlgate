@@ -145,8 +145,8 @@ mode), `sudo` (a cloud image's passwordless sudo), `listen` (systemd-resolved an
 ## After the install
 
 - `sudo swirlgate doctor` (or **System → Security**) — no check should say FAIL. On a fresh box, checks for
-  features you have not set up say SKIP, and two warnings are expected (three on a legacy-BIOS machine, see below): `timezone` (*UTC*, until the wizard or
-  System → General sets the zone) and `snapshots` (*no snapshots yet*, until the first apt run takes one).
+  features you have not set up say SKIP, and two warnings are expected before the wizard has run (three on a legacy-BIOS machine, see below): `timezone` (*UTC*, until the wizard or
+  System → General sets the zone; the wizard's first step requires one) and `snapshots` (*no snapshots yet*, until the first apt run takes one).
 
     On a legacy-BIOS machine the third is `secure-boot` (*booted in legacy BIOS mode*), and `boot-entries` says SKIP. Every
   other warning names its fix ([Health checks](reference/doctor.md), [Hardening](explanation/hardening.md)).
