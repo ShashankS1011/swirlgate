@@ -49,7 +49,9 @@ reaches the box until the last page.
 ![The setup wizard's Internet link step](images/console/wizard.png#gh-light-mode-only)
 ![The setup wizard's Internet link step](images/console/wizard-dark.png#gh-dark-mode-only)
 
-1. **This box** — the box's name, time zone and keyboard.
+1. **This box** — the box's name, time zone and keyboard. The time zone is the one answer the wizard insists
+   on: it starts empty, and **Next** stays on the page, with *Pick a time zone*, until you choose one. Name and
+   keyboard may stay as they are. Do not want to choose now? **Skip the rest** leaves the clock on UTC.
 2. **SSH key** — the public half of a key you already have (`cat ~/.ssh/id_ed25519.pub`) for
    `swirlgateadmin`. Leave it empty and you can still log in as `swirlgateadmin` on the box's own
    screen; on a box from the swirlgate installer SSH takes keys only, so the console is then the only way
@@ -70,7 +72,7 @@ reaches the box until the last page.
     (its devices get the time from the box). A LAN whose zone rejects input by default needs both to work at
     all; leave them in.
 
-**Skip** is always safe: it changes nothing. To run the wizard again later, use System → General →
+**Skip** is always safe: it changes nothing (and so sets no time zone). To run the wizard again later, use System → General →
 "Run the setup wizard again".
 
 ## 3. Confirm
@@ -93,7 +95,8 @@ ends.
 
 - **System → Security** shows what `swirlgate doctor` says. No line should say *Fail*. Lines for features
   you have not set up say *Skipped*, and on a fresh box `snapshots` warns *no snapshots yet* until the first
-  apt run takes one (and `timezone` warns *UTC* while no zone is set). Each warning names its fix.
+  apt run takes one (and `timezone` warns *UTC* only if you skipped the wizard or never chose a zone: the
+  wizard's first step sets it). Each warning names its fix.
 - **System → Backup**: point the nightly backup at a disk or a share ([Backup](guides/backup.md)).
 - **Firewall**: check the zones the wizard made, then add what your network needs
   ([Firewall](guides/firewall.md)).

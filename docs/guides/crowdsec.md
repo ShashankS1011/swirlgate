@@ -443,6 +443,11 @@ cscli explain --type syslog --line "…"  # why a log line was (or was not) matc
   then run `sudo dpkg --configure -a`. What that command prints is the detail of the failure. System → Security
   and `swirlgate doctor` (check `packages`) show the warning until it has finished.
 
+- **`swirlgate doctor` warns `listen`: `unexpected: tcp 127.0.0.1:6092 crowdsec`.** The check knows CrowdSec's
+  local API (tcp 8080) and its metrics port (tcp 6060), but not this third loopback socket. It listens on
+  `127.0.0.1` only, so it is not reachable from any network. The warning is harmless, the install is not
+  broken, and it stays until a later version lists the port.
+
 ## The files swirlgate writes
 
 Rendered from `[crowdsec]` on every Apply, under `/run/swirlgate/crowdsec/` (gone on reboot, written

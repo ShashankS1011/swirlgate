@@ -11,13 +11,18 @@ For blocking, see [Suricata](suricata.md) and [CrowdSec](crowdsec.md).
 ## Install and turn on
 
 Install it from **Add-ons → Install** (the packages come from the Zeek project's own Debian
-repository). Then, on the **Zeek** page, tick the networks to watch and apply. Or in the config:
+repository). Then, on the **Zeek** page, tick **Watch traffic (enabled)**: installing the add-on does not switch the
+watching on, and a network list alone changes nothing. Tick the networks to watch, save, then **Changes →
+Apply** and confirm. Or in the config:
 
 ```toml
 [zeek]
 enabled = true
 networks = ["lan", "iot", "guest"]
 ```
+
+Check that it runs: `systemctl is-active swirlgate-zeek.service` says `active`, and a minute or two later
+`/opt/zeek/logs/current/conn.log` has lines in it.
 
 ## Which networks
 

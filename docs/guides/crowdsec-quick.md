@@ -71,6 +71,7 @@ Console blocklists and `console_management` need the Central API: with `communit
 
 | You see | Read |
 |---|---|
+| `swirlgate doctor` warns `listen` about `127.0.0.1:6092 crowdsec` | [Troubleshooting](crowdsec.md#troubleshooting): a loopback socket the check does not know yet; harmless |
 | You banned yourself | [Troubleshooting](crowdsec.md#troubleshooting): **Unban** on the page, or `sudo swirlgate priv crowdsec-unban <address>` |
 | *Central API: … Forbidden (403)* | [Central API errors](crowdsec.md#central-api-errors): **do not re-register or re-enroll while it lasts** |
 | The install stops with *dpkg returned an error code (1)*, `doctor` says *half-configured* | [Troubleshooting](crowdsec.md#troubleshooting): wait, then `sudo dpkg --configure -a` |

@@ -3,7 +3,7 @@
 <div class="admonition abstract" markdown>
 <p class="admonition-title"><strong>In short</strong></p>
 
-Write the ISO to a USB stick, boot the box from it, answer **three questions**, and a few minutes later
+Write the ISO to a USB stick, boot the box from it, answer **three questions**, and about ten minutes later
 the box is a working router: internet on `nic0`, your devices on `nic1`, the console at
 `https://192.168.2.1:8443`. **The install erases the box's disk.**
 
@@ -22,18 +22,27 @@ Debian, removing swirlgate, and a Secure Boot fault some firmware shows. The ins
   Debian's packages.
 
 The ISO and its `.sha256` are attached to each [release](https://github.com/swirlgate/swirlgate/releases/latest). Check the file against the `.sha256` before
-you write it.
+you write it. Put both files in one folder, then run:
+
+```
+sha256sum -c swirlgate-installer-<version>-amd64.iso.sha256
+```
+
+It prints `OK` after the file's name. On macOS use `shasum -a 256 -c` instead of `sha256sum -c`; on Windows,
+`certutil -hashfile <file> SHA256` prints the hash to compare with the one in the `.sha256` file.
 
 ## Install
 
 1. **Write the ISO** to the USB stick and boot the box from it. Secure Boot can stay on. A legacy-BIOS machine also works, without Secure Boot; use UEFI where you can.
 2. **Plug the first port** (`nic0`, the WAN) into your modem or upstream network.
 3. **Answer three questions:** the keyboard layout, the password of `swirlgateadmin` (the box's Linux
-   account), and whether it may erase the disk. The last one is a *Write the changes to disks?* screen that
+   account: the screen only says *Choose a password for the new user*, and that user is `swirlgateadmin`), and whether it may erase the disk. The last one is a *Write the changes to disks?* screen that
    lists what will be formatted: **it is preset to No.** Move to **Yes** (the Left arrow or Tab) and press
    Enter; Enter on No writes nothing.
 4. **Wait.** The installer downloads Debian's packages and installs them, then restarts the box by itself,
-   without asking anything at the end. A USB stick is not ejected by software: take it out when the box
+   without asking anything at the end. On a small box and an ordinary line this takes about ten minutes. The
+   last stretch, *Finishing the installation* with *Running update-initramfs*, can show no change on the screen
+   for several minutes: that is normal, so do not restart the box. A USB stick is not ejected by software: take it out when the box
    restarts. If the installer's first screen (the keyboard question) comes up again, the box booted the stick
    again: take the stick out and restart the box. The disk was written once; nothing is erased again unless
    you answer the questions again, **Yes** included.
@@ -63,16 +72,19 @@ Next: [First setup](first-setup.md) walks through the wizard.
 | `swirlgateadmin` | the installer (the password you gave) | the box's own screen and, once you add a key, SSH |
 | your console account | the setup code | the web console |
 
-**SSH takes keys only**, and a new box has none: a password login is refused, and the box's own screen and the
-console are the ways in. To make the first SSH login possible, paste your public key (the line from
+**SSH takes keys only**, and a new box has none: the installer's password does not work over SSH, it is for
+`swirlgateadmin` on the box's own screen and for `sudo`, and the box's own screen and the console are the ways in.
+The first time you connect, SSH asks you to trust the box's host key; the box's screen does not show it (it shows
+the console's certificate and key, which are not SSH keys). To make the first SSH login possible, paste your public key (the line from
 `cat ~/.ssh/id_ed25519.pub` on your computer) into the wizard's **SSH key** step, or later under
 **System → Security**; it takes effect when you apply and confirm, and then
 `ssh swirlgateadmin@192.168.2.1` works from the LAN.
 
 ## Right after the install
 
-- Run `sudo swirlgate doctor` (it asks for the password you gave the installer) or open **System → Security**: no check should say FAIL. Two warnings are
-  expected on a new box, `timezone` and `snapshots`. On a legacy-BIOS machine there is a third, `secure-boot`.
+- Run `sudo swirlgate doctor` (it asks for the password you gave the installer) or open **System → Security**: no check should say FAIL. On a new box `snapshots` warns until the first apt run
+  takes a snapshot, and `timezone` warns *UTC* until a zone is set: the wizard's first step makes you choose one,
+  so after the wizard only `snapshots` is left. On a legacy-BIOS machine there is a `secure-boot` warning too.
 - Point the nightly backup at a disk or share under **System → Backup** ([Backup](guides/backup.md)).
 - Putting this box in place of the router you have now? Read [Replace a router](replace-a-router.md) first.
 

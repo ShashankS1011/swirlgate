@@ -39,13 +39,42 @@ fields carry untrusted text, and how calls are written to the audit log.
 
 Revoke a token on the same page.
 
+## Try it with curl
+
+To see the endpoint answer without a client, send the three calls an MCP client sends: *initialize*, *tools/list*
+and one *tools/call*. Put the token you made in place of `<token>`:
+
+```
+curl -sk https://<box>:8443/mcp \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
+
+curl -sk https://<box>:8443/mcp \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+
+curl -sk https://<box>:8443/mcp \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}'
+```
+
+Each answer is one JSON object. `-k` skips the certificate check, which is fine for a first try on your own
+LAN; a real client should trust the console's certificate instead. Run these from
+another computer on the LAN.
+
+The tools your token can use are in the `tools/list` answer. The `tools/call` here runs `status`: the box's version,
+uptime, load and its networks.
+
 ## Scopes
 
 | Scope | Groups | What the model sees |
 |---|---|---|
-| `status` | `health` | health, doctor, IPv6, updates, backup, snapshots, storage, services, uplink |
-| `config` | `health`, `config` | also the running configuration (no secrets) and its history |
-| `traffic` | `health`, `config`, `alerts`, `devices`, `dns`, `traffic` | also alerts, the audit trail, timed actions, DHCP leases, the neighbour table, DNS lookups and traffic counters |
+| `status` | `health` | the tools `status`, `doctor`, `ipv6`, `updates`, `backup`, `snapshots`, `storage`, `services`, `uplink` |
+| `config` | `health`, `config` | also `config` (the running configuration, no secrets) and `history` |
+| `traffic` | `health`, `config`, `alerts`, `devices`, `dns`, `traffic` | also `alerts`, `scans`, `events`, `actions`, `leases`, `neighbours`, `dns_queries` and `counters` |
+
+A *scope* is what a token is made with; a *group* is a set of tools, and the scope's groups are named in the
+column. `health` is a group, not a tool: a call to a tool named `health` is refused as unknown.
 
 A hosted model, e.g. Claude Code: keep it to `status` and `config`.
 

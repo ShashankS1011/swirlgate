@@ -121,6 +121,26 @@ claude mcp add --transport http swirlgate https://<box>:8443/mcp --header "Autho
 The console's certificate is self-signed: trust its fingerprint (shown on the box's login screen) in
 the client, or put the box behind a name with a certificate you trust.
 
+To see the endpoint answer without a client, send the three calls by hand, from another computer on the LAN:
+
+```
+curl -sk https://<box>:8443/mcp \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
+
+curl -sk https://<box>:8443/mcp \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+
+curl -sk https://<box>:8443/mcp \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}'
+```
+
+Each answer is one JSON object. `-k` skips the certificate check, which is fine for a first try on your own
+LAN; a real client should trust the console's certificate instead. The box itself has no `curl`: run these from
+another computer on the LAN.
+
 The endpoint takes `POST` with one JSON-RPC message per request (a batch is refused, and so is a body over 64 KiB);
 `GET` answers 405, because it sends nothing on its own. A request without a valid token gets 401, a request whose
 `Origin` is not the box's own host gets 403. It speaks the protocol versions 2025-06-18, 2025-03-26 and 2024-11-05.
