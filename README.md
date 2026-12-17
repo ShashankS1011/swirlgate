@@ -31,6 +31,12 @@ Debian-based | x86 | console for you | optional read-only MCP for agents$`\color
 
 <br>
 
+<p align="center">
+  <a href="https://github.com/swirlgate/swirlgate/actions/workflows/test.yml"><img alt="test" src="https://github.com/swirlgate/swirlgate/actions/workflows/test.yml/badge.svg"></a>
+</p>
+
+<br>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="website/console/shots/status-dark.webp">
   <img alt="The Status page" src="website/console/shots/status.webp">
