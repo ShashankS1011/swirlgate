@@ -127,6 +127,10 @@ To run the matrix before the upload instead: `tools/apt-repo.sh serve` on the si
 `tools/apt-repo-matrix.sh http://127.0.0.1:8765 --suite testing --version <v>` there (needs docker or
 `CONTAINER=podman`).
 
+Under a failed release the script prints the end of that release's log, and `--logs DIR` keeps all four logs
+in a directory you name (the daily check uploads them when it fails). A step that fetches from the
+distribution's own mirrors gets a second try after ten seconds; a release that needed one says so in its line.
+
 **O4. A second release candidate** in `testing` (for an upgrade test between candidates): O3 again with the next candidate.
 
 **O5. The launch release**: O3 with `0.0.60` (built from the release commit — never a

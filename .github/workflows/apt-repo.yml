@@ -25,4 +25,12 @@ jobs:
       - name: verify over https
         run: bash tools/apt-repo.sh verify https --min-days 10
       - name: install from it (Debian 12/13, Ubuntu 22.04/24.04)
-        run: bash tools/apt-repo-matrix.sh http://apt.swirlgate.org
+        run: bash tools/apt-repo-matrix.sh http://apt.swirlgate.org --logs "$RUNNER_TEMP/apt-matrix"
+      - name: keep the install logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apt-matrix-logs
+          path: ${{ runner.temp }}/apt-matrix
+          if-no-files-found: ignore
+          retention-days: 14
