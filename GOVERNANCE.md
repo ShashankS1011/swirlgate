@@ -64,8 +64,11 @@ Sharing each row with other people is part of the way above.
 
 - **All of swirlgate is free software** under GPL-3.0-or-later: the firewall, the console, the agent, the
   installer and the documentation's sources.
-- **There is no paid edition and none is planned.** No feature is held back for one, and no feature needs an
-  account or a licence key.
+- **What is free today stays free, for good.** The firewall and every add-on that exists in 0.0.60, and their
+  later versions, stay in this tree under this licence. No feature is ever moved behind a payment, an account
+  or a licence key.
+- **New add-ons may one day cost money.** None exists and none is planned today. If one comes, it is something
+  new next to the free firewall, never a piece taken out of it, and this page will say so before it ships.
 - **There is no contributor licence agreement.** Contributions come under the project's licence with a
   sign-off ([`CONTRIBUTING.md`](CONTRIBUTING.md)), so nobody, the maintainer included, can take the whole
   code base under another licence without every contributor's agreement.
