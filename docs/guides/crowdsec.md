@@ -441,7 +441,14 @@ cscli explain --type syslog --line "…"  # why a log line was (or was not) matc
   so every update run, fails until the package is finished. This is a known limit: the refusal comes from
   CrowdSec's side and swirlgate cannot get round it. Wait (it has taken more than an hour to clear),
   then run `sudo dpkg --configure -a`. What that command prints is the detail of the failure. System → Security
-  and `swirlgate doctor` (check `packages`) show the warning until it has finished.
+  and `swirlgate doctor` (check `packages`) show the warning until it has finished. The next apt run of any
+  kind, another add-on's install included, finishes the package the same way once the hub answers, and the
+  add-on then shows as installed.
+
+    **After an install that stopped this way, the bouncer has no API key**, because swirlgate's own install
+    step never ran: the engine starts, but `crowdsec-firewall-bouncer` fails with `API error: access forbidden`
+    and no address is dropped. `systemctl is-active crowdsec-firewall-bouncer` shows it. Give the bouncer its
+    key by hand, as in the item *The bouncer has no API key* above.
 
 - **`swirlgate doctor` warns `listen`: `unexpected: tcp 127.0.0.1:6092 crowdsec`.** The check knows CrowdSec's
   local API (tcp 8080) and its metrics port (tcp 6060), but not this third loopback socket. It listens on
