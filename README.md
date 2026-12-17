@@ -157,7 +157,7 @@ Want an add-on that is not there yet? A new one is contributed by pull request:
 
 swirlgate is meant to become a community project, and it starts with one maintainer. How somebody becomes a
 maintainer, who decides what until then, and the project's relation to money are in
-[`GOVERNANCE.md`](GOVERNANCE.md): all of swirlgate is free software and there is no paid edition. How we treat
+[`GOVERNANCE.md`](GOVERNANCE.md): all of swirlgate is free software, and what is free today stays free. How we treat
 each other is in [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 <br>
