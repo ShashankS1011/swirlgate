@@ -8,12 +8,31 @@ is best, so the box's own `admin` is left alone. Needs `pip install playwright` 
 that matches the reader's theme (`#gh-light-mode-only` / `#gh-dark-mode-only`, which GitHub and the docs theme both follow).
 
   SHOTS_PASSWORD=... python3 tools/screenshots.py https://HOST:8443 USER [docs/images/console]"""
+import argparse
 import os
 import sys
 from pathlib import Path
-from playwright.sync_api import sync_playwright
-base, user, pw = sys.argv[1], sys.argv[2], os.environ["SHOTS_PASSWORD"]
-out = Path(sys.argv[3] if len(sys.argv) > 3 else "docs/images/console")
+
+USAGE = (__doc__ or "").strip().splitlines()[-1].strip()
+
+parser = argparse.ArgumentParser(
+    prog="tools/screenshots.py",
+    usage=USAGE,
+)
+parser.add_argument("base", help="Console base URL, e.g. https://HOST:8443")
+parser.add_argument("user", help="Console username")
+parser.add_argument("out", nargs="?", default="docs/images/console", help="Output directory")
+args = parser.parse_args()
+
+pw = os.environ.get("SHOTS_PASSWORD")
+if not pw:
+    print(f"error: SHOTS_PASSWORD environment variable is required\nusage: {USAGE}", file=sys.stderr)
+    sys.exit(2)
+
+from playwright.sync_api import sync_playwright  # noqa: E402
+
+base, user = args.base, args.user
+out = Path(args.out)
 out.mkdir(parents=True, exist_ok=True)
 PAGES = {"status": "/", "networks": "/networks", "firewall": "/firewall", "dns": "/dns",
          "adblock": "/adblock", "wireguard": "/wireguard", "changes": "/changes", "updates": "/updates",
