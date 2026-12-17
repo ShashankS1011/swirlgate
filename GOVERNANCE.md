@@ -17,8 +17,8 @@ None of these steps waits for a date. Each waits for people.
 
 ## Who decides today
 
-- **One maintainer decides**, on scope, design, what is merged and when a version is released: Orkun, who
-  started the project.
+- **One maintainer decides**, on scope, design, what is merged and when a version is released: Orkun Soylu,
+  who started the project.
 - **Decisions are made in the open**, in the issue or pull request they belong to, with the reason written
   down. A decision can be reopened with a new argument, in a new issue.
 - **What fits the project** is written in [`CONTRIBUTING.md`](CONTRIBUTING.md). A proposal that goes against
