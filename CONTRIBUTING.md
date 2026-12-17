@@ -13,6 +13,8 @@ You do not need to write code to contribute.
 - **Report hardware.** A box swirlgate runs well on, or one it does not: the board, the network cards
   (their model, and what `swirlgate ports` shows for them) and what you saw. This is how the [hardware page](docs/explanation/hardware.md) grows.
 - **Improve the documentation.** A step that was unclear to you is unclear to the next reader too.
+- **Translate the console.** A new language, or the pages a language still lacks: see
+  [Translating the console](#translating-the-console).
 - **Propose a change.** Describe the problem first, then the idea.
 
 ## Open an issue before a pull request
@@ -43,6 +45,28 @@ follows:
 Add-ons are part of the source tree, and a new one arrives as a pull request: there is no plugin system.
 Open an issue with the "Add-on proposal" template first. [`dev/ADDONS.md`](dev/ADDONS.md) says what an add-on
 is here, what is accepted, and which pieces it needs.
+
+## Translating the console
+
+The console speaks English, and Turkish on its main pages. Every other language starts with a contribution,
+and a partial one is fine: a sentence with no entry in a language's catalogue shows in English.
+
+- **One file per language.** A catalogue is a plain gettext file,
+  `swirlgate/web/locale/<code>/LC_MESSAGES/swirlgate.po`, with `<code>` the language's two-letter code
+  (`de`, `fr`, `es`). Copy the Turkish one as a start: it lists the sentences the pages ask for, in the
+  order of the pages. Set `Language:` and `Plural-Forms:` in its header for your language.
+- **Translate the `msgstr` lines, never the `msgid` lines.** A `msgid` is the English sentence exactly as the
+  page asks for it. Keep the named placeholders (`%(name)s`) and the links inside a sentence as they are, and
+  leave product names alone (Suricata, Zeek, CrowdSec, WireGuard, DNS, DHCP and the like).
+- **A new language needs two more lines.** Its code in `LANGUAGES` in `swirlgate/users.py`, and its own name
+  (as its speakers write it) as a choice in the language form of `swirlgate/web/templates/users.html`.
+- **Check it.** `WEB=1 make test T=test_web_i18n` and `WEB=1 make test T=test_i18n` compile the catalogues
+  and fail on a broken entry. The compiled `.mo` file is made when the package is built: do not commit one.
+- **To see it,** build the package (`make deb`), install it on a test box and pick the language under
+  **System → Users → Language**.
+
+You do not need to open an issue first for a translation. If you cannot build or test, send the `.po` file
+in a pull request anyway and say so: a maintainer runs the checks.
 
 ## A change that can be merged
 

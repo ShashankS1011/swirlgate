@@ -35,7 +35,10 @@ Besides the rows above:
   starts with the people who join now (`CONTRIBUTING.md` and `GOVERNANCE.md` in the repository).
 - **A second line of work for the box.** No captive portal, no web proxy for users, no traffic accounting
   per user, no RADIUS.
-- **Console languages.** English, and Turkish for the main pages.
+- **Console languages.** English, and Turkish for the main pages, for now. A translation into any other
+  language is welcome, and so is a missing Turkish page:
+  [`CONTRIBUTING.md`](https://github.com/swirlgate/swirlgate/blob/main/CONTRIBUTING.md#translating-the-console)
+  says how.
 - **A wide hardware list.** Two boxes were measured ([Hardware](hardware.md)); reports from others are how
   that list grows.
 
