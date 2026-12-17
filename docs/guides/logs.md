@@ -3,7 +3,7 @@
 A router writes to its disk all day, even when nothing happens: the journal, the filesystem's own
 bookkeeping, the add-ons' logs. On an SSD that is harmless — a 256 GB NVMe drive is rated for about
 150 TB written, decades at a router's pace. On flash (an SD card, eMMC, a USB stick) it wears the
-medium out, which is why OpenWrt keeps its logs in RAM. Swirlgate picks per box.
+medium out. Swirlgate picks per box.
 
 ![Status → Logs](../images/console/logs.png#gh-light-mode-only)
 ![Status → Logs](../images/console/logs-dark.png#gh-dark-mode-only)
