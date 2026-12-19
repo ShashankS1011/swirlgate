@@ -280,15 +280,19 @@ Three findings came out:
 
 **The `Host` header.** Fixed: [The `Host` header](#the-host-header).
 
-**A second round, on 0.0.60 as it was published.** The same side again, the LAN, this time for what a device can do
-to the box's own services without signing in: hold connections open. It was the maintainer's own test too, and it
-looked at the console and at sshd only. Two findings came out, a third while the fixes were tested, and one limit is
-left:
+**A second round, on a development build of 0.0.61.** The same tool, the same side: a device on the LAN that is on
+the list of testers, with three hours and four language models (one of them run locally) as workers in turn under one
+planner. It was the maintainer's own test again. It ran into its time limit, and it had no console account: what is
+behind the sign-in (the pages that change settings, the backup upload, the add-on installs) was not examined, and its
+own report lists that as open. It found no way past the sign-in, no command execution and no file read. Its three
+findings are all about holding connections open without signing in, and 0.0.60 as published has no limit of that
+kind either. A fourth came out while the fixes were tested, and one limit is left:
 
 | Finding | What was done |
 |---|---|
-| One device could keep everybody out of the console: about a thousand connections to port 8443, opened and held, used up every file the console may have open, and each page then answered "Internal Server Error" until they were let go. No sign-in was needed; firewall, DNS and DHCP kept working | Fixed in 0.0.61: the firewall refuses a connection from an address that already holds 64, the console may have 16384 files open, and a request that does not arrive is closed after 20 s (head) or 30 s (a body that stops). The rows are in [the table above](#in-place-root-helper-and-sandboxes) |
-| One device could keep others from signing in over SSH: sshd drops new connections from everyone once ten are open that have not signed in, and one device could hold those ten | Fixed in 0.0.61: `PerSourceMaxStartups 5`, one address gets five |
+| One device could keep everybody out of the console with requests it never finished: 1,008 connections to port 8443, each with a request body that stops, and no page was served for as long as they were held (180 s in the test, no timeout); with 1,007 the console answered. No sign-in was needed; firewall, DNS, SSH and DHCP kept working | Fixed in 0.0.61: the firewall refuses a connection from an address that already holds 64, the console may have 16384 files open, and a request that does not arrive is closed after 20 s (head) or 30 s (a body that stops). The rows are in [the table above](#in-place-root-helper-and-sandboxes) |
+| The same with TLS handshakes it never finished: with 1,500 held the console answered, with 1,600 and more it refused every new connection until they were let go | Fixed in 0.0.61 by the same limit of 64 connections an address; a handshake that does not finish is closed after a minute |
+| One device could keep others from signing in over SSH: with 50 connections held before the sign-in two of three new ones were refused ("Not allowed at this time"), with 200 all of them, and the refusal lasted about 40 s after they were let go | Fixed in 0.0.61: `PerSourceMaxStartups 5`, one address gets five |
 | Found while the fixes were tested: the console kept the memory of every crowd it had served. Fifteen rounds of 2,560 held connections took it from 143 MB to 949 MB, with every connection long gone | Fixed in 0.0.61 as well: the console hands its free pages back to the system (about 230 MB at the peak of such a round, about 95 MB a minute later), and its unit has a ceiling of 512 MB |
 | Many addresses together still fill sshd's waiting room: with twenty addresses holding five connections each, five of six sign-ins from another address were refused during the 30 s the connections could be held | Left as it is, and said in the table above: sessions that are signed in and the console are not affected, and the attacker needs twenty addresses on the LAN |
 
