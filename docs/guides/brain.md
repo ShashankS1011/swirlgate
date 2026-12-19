@@ -1441,6 +1441,12 @@ Reasoning ("thinking") models are supported: the agent asks for room for the thi
 and when a reply is still cut off at that limit it asks once more with twice the room.
 A triage on a model you run yourself can take a minute or two; its budget allows for that.
 
+**What has been tested.** Every attack scenario the project has run so far used one model: the one of
+[the reference setup](#the-reference-setup). The longest of those runs took 36 hours on real hardware, with 47
+scripted attack episodes of 12 kinds: no attack went unanswered, and no device that was not attacking was acted on.
+No other model and no smaller class of model has been measured yet, so there is no list of models that are known
+to be enough.
+
 ```toml
 [brain.model]
 api = "openai"                       # openai | anthropic

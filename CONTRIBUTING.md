@@ -7,6 +7,8 @@ way that does not waste anybody's time.
 
 You do not need to write code to contribute.
 
+- **Ask a question, or say what you built.** [Discussions](https://github.com/swirlgate/swirlgate/discussions) is
+  the place for questions, ideas and setups; an issue is for a bug or a concrete change.
 - **Report a bug.** Say what you did, what you expected and what happened, with the version
   (`dpkg-query -W swirlgate`) and the output of `sudo swirlgate doctor`. Take addresses, names and keys you
   do not want public out of what you paste.
@@ -124,5 +126,6 @@ licensed the same way.
 
 ## The name and the logos
 
-"swirlgate" and its logos are the project's marks. The code is free; the name and the logos are not part of
+"swirlgate" and its logos are the project's marks; the project is not a legal body, so today they belong to its
+maintainer, Orkun Soylu. The code is free; the name and the logos are not part of
 that licence. [`docs/brand/README.md`](docs/brand/README.md) says what you may do with them.

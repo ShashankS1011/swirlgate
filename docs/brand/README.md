@@ -43,7 +43,8 @@ Spelling: **SwirlGate** in the logo, **swirlgate** in running text and commands.
 ## Using the name and the logos
 
 swirlgate's code is free software under the GPL-3.0-or-later. **The name and the logos are not part of that
-licence: they are the project's marks**, so that "swirlgate" always means this project's software.
+licence: they are the project's marks**, so that "swirlgate" always means this project's software. The project is
+not a legal body, so today the marks belong to its maintainer, Orkun Soylu.
 
 You may, without asking:
 

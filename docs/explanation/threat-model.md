@@ -70,7 +70,7 @@ These are real, and they are the price of letting a model act at all.
   under another device's address so that the evidence points at it. This is a denial of service against your
   own devices. It is announced at once, it ends by itself, and you end it early on **Firewall → Actions**.
 - **Call a real attack a false alarm.** The fixed rule for an attack on a protected device isolates the
-  attacker within seconds, unless the model calls it a false alarm. A steered model can say exactly that,
+  attacker in about 40 seconds (measured), unless the model calls it a false alarm. A steered model can say exactly that,
   and can decline to act on an attack only it was asked to judge.
 - **Tell you something untrue.** A report or a digest is the model's writing and can repeat or invent
   things. The lines the brain writes itself, and the firewall's own messages, are the ones to trust.
