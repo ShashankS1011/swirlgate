@@ -366,6 +366,18 @@ def test_sizes_btrfs_prints_are_read_as_bytes():
     assert snapshots.parse_size("?") is None and snapshots.parse_size("") is None
 
 
+def test_fmt_size_pins_todays_output():
+    assert snapshots.fmt_size(None) == "?"
+    assert snapshots.fmt_size(0) == "0 B"
+    assert snapshots.fmt_size(1023) == "1023 B"
+    # No KiB step today: values below 1 MiB print as bytes.
+    assert snapshots.fmt_size(2048) == "2048 B"
+    assert snapshots.fmt_size(1024 ** 2) == "1.0 MiB"
+    assert snapshots.fmt_size(1024 ** 3) == "1.0 GiB"
+    assert snapshots.fmt_size(1024 ** 4) == "1.0 TiB"
+    assert snapshots.fmt_size(1536 * 1024 ** 2) == "1.5 GiB"
+
+
 # --- findmnt ---------------------------------------------------------------------------------------
 
 def test_findmnt_line_gives_the_filesystem_and_the_subvolume():
