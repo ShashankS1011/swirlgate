@@ -271,8 +271,31 @@ def llms_text(root: Path = ROOT) -> str:
     return "\n".join(lines)
 
 
+HEADERS_MARK = "# --- one rule per markdown page (tools/gen_llms.py) ---"
+HEADERS_MAX_RULES = 100             # Cloudflare Pages reads at most 100 rules from `_headers`
+
+
+def _headers_rules(text: str) -> int:
+    """How many rules (path lines) a `_headers` file holds."""
+    return sum(1 for line in text.splitlines() if line.strip() and not line[0].isspace() and not line.startswith("#"))
+
+
+def add_markdown_headers(public: Path, pages: list[str]) -> None:
+    """Give each markdown page the site really has its content type in `public/_headers`. A pattern such as
+    `/docs/*.md` would label the answer for an address that does not exist as well, whose body is the HTML error page,
+    so the rules name the files. More than the host reads is an error here, not a silently ignored tail."""
+    path = public / "_headers"
+    base = path.read_text().split(HEADERS_MARK)[0].rstrip("\n") + "\n" if path.exists() else ""
+    rules = "".join(f"\n/docs/{md_path(page)}\n  Content-Type: text/markdown; charset=utf-8\n" for page in pages)
+    text = base + "\n" + HEADERS_MARK + "\n" + rules
+    if _headers_rules(text) > HEADERS_MAX_RULES:
+        raise SystemExit(f"_headers would hold {_headers_rules(text)} rules; Cloudflare Pages reads {HEADERS_MAX_RULES}")
+    path.write_text(text)
+
+
 def build(public: Path, root: Path = ROOT) -> int:
-    """Write llms.txt and the markdown pages into the built site `public`; the number of pages."""
+    """Write llms.txt and the markdown pages into the built site `public`, and their rules into its `_headers`; the
+    number of pages."""
     published = frozenset(nav_pages(root))
     public.mkdir(parents=True, exist_ok=True)
     (public / "llms.txt").write_text(llms_text(root))
@@ -280,6 +303,7 @@ def build(public: Path, root: Path = ROOT) -> int:
         dest = public / "docs" / md_path(page)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(markdown_for(page, published, root))
+    add_markdown_headers(public, sorted(published))
     return len(published)
 
 

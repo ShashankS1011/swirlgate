@@ -65,18 +65,18 @@ Console blocklists and `console_management` need the Central API: with `communit
 |---|---|
 | **Status**, *Inspection* card | bans, the bans this box decided, alerts of the last 24 hours. **Red:** the engine is not running. **Yellow:** the bouncer is not dropping. |
 | **Add-ons → CrowdSec** | Central API state, the community list's size, this box's bans with **Unban**, alerts per scenario, lines read per source, bouncers |
-| `swirlgate priv crowdsec-status` | the same, as JSON |
+| `sudo swirlgate priv crowdsec-status` | the same, as JSON |
 
 ## When something is not as described
 
 | You see | Read |
 |---|---|
-| `swirlgate doctor` warns `listen` about `127.0.0.1:6092 crowdsec` | [Troubleshooting](crowdsec.md#troubleshooting): a loopback socket the check does not know yet; harmless |
 | You banned yourself | [Troubleshooting](crowdsec.md#troubleshooting): **Unban** on the page, or `sudo swirlgate priv crowdsec-unban <address>` |
 | *Central API: … Forbidden (403)* | [Central API errors](crowdsec.md#central-api-errors): **do not re-register or re-enroll while it lasts** |
-| The install stops with *dpkg returned an error code (1)*, `doctor` says *half-configured* | [Troubleshooting](crowdsec.md#troubleshooting): wait, then `sudo dpkg --configure -a` |
+| The install stops with *dpkg returned an error code (1)*, `doctor` says *half-configured* | [Troubleshooting](crowdsec.md#troubleshooting): wait, then `sudo dpkg --configure -a`; Apply `[crowdsec]` again registers the bouncer |
 | A source reads nothing | [Troubleshooting](crowdsec.md#troubleshooting) |
 | Port scans are never banned | [portscan](crowdsec.md#portscan) and [allow](crowdsec.md#allow) |
+| `doctor` says the bouncer is not registered or has no key | [Troubleshooting](crowdsec.md#troubleshooting): Apply `[crowdsec]` again |
 | The bouncer stopped dropping after its table was deleted | [Troubleshooting](crowdsec.md#troubleshooting) |
 | You want the Console's blocklists | [Console and blocklists](crowdsec.md#console-and-blocklists) |
 | You want CrowdSec off the box | [Apply, rollback, reboot, removal](crowdsec.md#apply-rollback-reboot-removal) |

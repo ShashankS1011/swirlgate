@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 
 from . import log, loop, reports
-from .defense import VERB
+from .defense import VERB, rule_name
 
 TITLE_MAX, BODY_MAX = 120, 8000
 SECTIONS = (("timeline", "Timeline"), ("done", "Done"), ("open", "Open"), ("for_a_person", "For a person"))
@@ -33,11 +33,11 @@ def zone(at: float) -> str:
     return f"UTC{z[:3]}:{z[3:]}" if len(z) == 5 else "local time"
 
 
-def _action(a: dict) -> str:
+def _action(a: dict, rule: str) -> str:
     out = f"{VERB.get(a['kind'], a['kind'])} {a['target']} for {a['minutes']} min"
     if a.get("id"):
         out += f" (action {a['id']})"
-    out += {"rule": ", by the rule ids.severe+ids.spread (no model verdict, or one that took no action)",
+    out += {"rule": f", by the rule {rule} (no model verdict, or one that took no action)",
             "calibration": ", by the rule for attacks on protected hosts (no model verdict, or one that did not act)"}.get(
         a.get("by"), ", by the model's verdict")
     return out + (", released early" if a.get("released") else "")
@@ -76,7 +76,7 @@ def plain(inc, now: float) -> dict:
     if inc.not_done:
         person.append("Some suggested actions were not taken (below): decide whether one is needed.")
     return {"title": f"Incident {inc.id}: {inc.host}, defense report", "timeline": timeline,
-            "done": [_action(a) for a in inc.acted], "open": open_,
+            "done": [_action(a, rule_name(inc)) for a in inc.acted], "open": open_,
             "for_a_person": person or ["Nothing to do: nothing was started."]}
 
 

@@ -268,7 +268,7 @@ def conf(cfg: Config) -> str | None:
     own = box_addresses(cfg)
     lines = [
         HEADER,
-        "# The brain's apt reaches these host names through this box, and nothing else (docs/guides/brain.md).",
+        "# The brain's apt reaches these host names through this box, and nothing else (docs/guides/brain-link.md).",
         "",
         f"http_port {listen}:{_config.BRAIN_PROXY_PORT}",
         "",

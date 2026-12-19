@@ -177,6 +177,9 @@ NAV_JS = """() => [...document.querySelectorAll('header nav a, nav.subnav a')]
                       active: a.classList.contains('active'), i: +a.dataset.shotIndex}; })"""
 
 
+TOUR_SCALE = 2
+
+
 def hover_key(link: dict) -> str:
     return ("sub-" if link["sub"] else "top-") + (page_id(link["href"].split("#")[0]))
 
@@ -219,6 +222,13 @@ def shoot(docs: bool, ui: bool) -> None:
                     pg.screenshot(path=str(DOCS_OUT / f"{name}{suffix}.png"))
                     print(scheme, "docs", name)
             if ui:
+                # The tour's pictures have TOUR_SCALE pixels for each of the page's: the tour shows them as wide as
+                # the reader's window allows, and on a dense screen a picture of one pixel each has soft letters.
+                ctx.close()
+                ctx = b.new_context(viewport={"width": 1280, "height": 860}, color_scheme=scheme,
+                                    timezone_id="UTC", device_scale_factor=TOUR_SCALE)
+                pg = ctx.new_page()
+                login(pg, base)
                 # Breadth-first over the top bar and every sub-bar it reaches.
                 queue, seen = ["/"], {"/"}
                 while queue:
@@ -257,8 +267,8 @@ def shoot(docs: bool, ui: bool) -> None:
                     img.save(UI_OUT / f"{pid}{suffix}.webp", "WEBP", quality=82, method=6)
                     title = pg.locator("h1").first.inner_text() if pg.locator("h1").count() else pid
                     entry = pages.setdefault(pid, {"path": path, "title": title.strip(),
-                                                   "w": img.width, "h": {}, "links": None})
-                    entry["h"][scheme] = img.height
+                                                   "w": img.width // TOUR_SCALE, "h": {}, "links": None})
+                    entry["h"][scheme] = img.height // TOUR_SCALE      # the page's own size: the links are in it
                     if entry["links"] is None:
                         entry["links"] = links
                     print(scheme, "ui", pid, img.size)

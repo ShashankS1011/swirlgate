@@ -11,7 +11,8 @@ more ports) and **zones** (the firewall policy a network is in). This page cover
 
 Each NIC is a `[[port]]`, found by its permanent MAC address, so a name stays with its socket however
 the kernel numbers the NICs. `swirlgate ports` (or the **Ports** page) lists the config's ports with their link
-state, and says `missing` for a port whose NIC is not on this machine.
+state, and says `missing` for a port whose NIC is not on this machine; the verb also lists, below them, the wired
+NICs the config does not name.
 
 ```toml
 [[port]]
@@ -22,10 +23,18 @@ mac = "02:00:00:00:00:02"
 A port you name but put in no network is **taken down**: a cable plugged into an unplanned socket
 must not quietly become a network.
 
-Every port runs with TCP segmentation offload (TSO for IPv4 and IPv6, and GSO) **off**. A router forwards packets
-rather than sending its own, so the offload buys nothing here, and on Intel's I217/I218/I219 NICs
-(the `e1000e` driver, common on mini PCs) it makes the NIC hang under a full-speed upload. The
-setting is in the port's `.link` file, so after an upgrade it takes effect at the next reboot.
+A port runs with TCP segmentation offload (TSO for IPv4 and IPv6, and GSO) **off**. A router forwards packets
+rather than sending its own, so the offload buys nothing on a physical NIC, and on Intel's I217/I218/I219 NICs
+(the `e1000e` driver, common on mini PCs) it makes the NIC hang under a full-speed upload. The one exception is
+a port whose NIC is a virtio network device (a VM): there the offloads stay at the NIC's own setting, which is
+on, because forcing them off halves the routed rate
+([the measurement](../explanation/hardware.md#a-firewall-vm-on-proxmox)). The driver is read from the running
+box and written down per MAC in `/etc/swirlgate/port-drivers.json` once a NIC has been seen (the early boot renders
+the port files before udev has bound a driver that is a module, and the remembered driver keeps the file from
+changing with the moment it is rendered). A port whose NIC has never been seen, or whose driver is any other, stays off. With
+[Suricata](suricata.md) or [Zeek](zeek.md) on, every port stays off, because neither was measured with the
+offloads on. The setting is in the port's `.link` file, so after an upgrade, or after a change of those add-ons, it takes
+effect at the next reboot.
 
 ## A network on one port
 
@@ -91,6 +100,11 @@ name = "printer"
 mac = "02:00:00:00:10:01"
 ip = "192.168.10.20"
 ```
+
+On the DHCP page the static lease's name opens its form, filled in, for the name, the MAC and the address;
+**Save** changes the lease where it stands, staged like any other change. A name, a MAC address or an
+address that another static lease already has is refused (by the add form, by this one and in a file you apply),
+and so is a save from a form that is out of date.
 
 The box answers DNS on every network it hands out addresses on, and gives itself as the DNS server
 and the gateway.

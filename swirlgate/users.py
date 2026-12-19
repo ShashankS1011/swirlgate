@@ -18,7 +18,7 @@ THEMES = ("auto", "light", "dark")   # auto follows the browser; the choice is p
 # The console's languages. 'en' is the source language and needs no catalog; every other code
 # here must have swirlgate/web/locale/<code>/LC_MESSAGES/swirlgate.po next to it.
 LANGUAGES = ("en", "tr")
-USERNAME = re.compile(r"^[a-z][a-z0-9_.-]{1,31}$")
+USERNAME = re.compile(r"^[a-z][a-z0-9_.-]{1,31}\Z")
 # The actor names the firewall writes itself (audit rows, `mode_by`): `swirlgate` its own clocks
 # (the brain reads a mode change by it as the firewall's, not a person's), `brain` its watch, `root` / `cli` /
 # `console` the shell, `sshd` the imported SSH failures. A console user of such a name would be read as them.

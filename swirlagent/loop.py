@@ -33,7 +33,10 @@ Untrusted text: a result may list, under `untrusted`, paths of fields that devic
 prompt (prompts/base.md) says once what that means.
 
 Every run appends one line to `runs.jsonl` in the state directory (rotated at 5 MB, one old file): the
-task, the outcome, the steps, the tool names, the token counts and the seconds. No prompt, no result."""
+task, the outcome, the steps, the tool names, the token counts and the seconds: `seconds` is the whole time from the
+call, `wait_seconds` the part of it spent waiting for the one model slot (before the first step, and between steps
+while a triage went first) and `run_seconds` the rest, the time the task itself ran. A line from an older agent has
+only `seconds`. No prompt, no result."""
 from __future__ import annotations
 
 import json
@@ -132,6 +135,11 @@ def shorten(text: str, limit: int) -> str:
     return room.rstrip() + "…"
 
 
+def when_text(at: float) -> str:
+    """A decision's time for a message, with its date (a time of day alone would hide a stamp far ahead)."""
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at))
+
+
 @dataclass(frozen=True)
 class Budget:
     steps: int
@@ -203,6 +211,7 @@ class _Slot:
 
 
 _LOCK = _Slot()                       # one model call at a time on the brain; triage first
+_mono = time.monotonic
 
 
 def slot_busy() -> bool:
@@ -218,6 +227,7 @@ class Outcome:
     tools: list[str] = field(default_factory=list)
     tokens: dict = field(default_factory=lambda: {"input": 0, "output": 0})
     seconds: float = 0.0
+    waited: float = 0.0                 # of `seconds`, the time spent waiting for the model slot
 
 
 def clean_text(value: str, cap: int = UNTRUSTED_MAX) -> str:
@@ -361,7 +371,8 @@ def record_run(task: str, out: Outcome, *, wall: Callable[[], float] = time.time
     path = runs_file()
     line = json.dumps({"at": int(wall()), "task": task, "ok": out.ok, "why": out.why[:WHY_MAX], "steps": out.steps,
                        "tools": out.tools, "tokens_in": out.tokens["input"], "tokens_out": out.tokens["output"],
-                       "seconds": round(out.seconds, 1)}) + "\n"
+                       "seconds": round(out.seconds, 1), "wait_seconds": round(out.waited, 1),
+                       "run_seconds": round(max(out.seconds - out.waited, 0.0), 1)}) + "\n"
     try:
         try:
             if path.stat().st_size >= RUNS_MAX:
@@ -390,7 +401,10 @@ def run(task: str, packet: dict, *, channel, model: Model, budget: Budget | None
     budget = budget or BUDGETS.get(task) or BUDGETS["checkup"]
     started = clock()
     out = Outcome(False)
-    if not _LOCK.acquire(urgent=task == "triage", timeout=budget.seconds):
+    asked_at = _mono()                  # the real clock, so a task's own `clock` sees no extra reading
+    got = _LOCK.acquire(urgent=task == "triage", timeout=budget.seconds)
+    out.waited = _mono() - asked_at
+    if not got:
         out.why = "busy"
     else:
         if on_slot is not None:
@@ -400,7 +414,9 @@ def run(task: str, packet: dict, *, channel, model: Model, budget: Budget | None
                 pass
         slot = {"held": True}
         try:
-            _run(task, packet, channel, model, budget, out, clock, started, slot)
+            # The budget counts the task's own time: what it spent waiting for the slot was another task's call (whole
+            # seconds: the wait is read on the real clock, the budget on the task's own)
+            _run(task, packet, channel, model, budget, out, clock, started + round(out.waited), slot)
         except Exception as e:                      # nothing may escape: the caller has its own path
             out.ok, out.why = False, f"error: {type(e).__name__}"
         finally:
@@ -443,6 +459,7 @@ def _run(task, packet, channel, model, budget, out, clock, started, slot=None) -
             if waited:
                 log.event("model_slot_given_way", task=task, waited=round(waited, 1))
                 started += waited
+                out.waited += waited
         if out.steps >= budget.steps:
             return _fail(out, "steps")
         if clock() - started > budget.seconds:

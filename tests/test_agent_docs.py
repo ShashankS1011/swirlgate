@@ -202,22 +202,61 @@ def test_the_build_runs_the_generator_after_the_docs_are_in_public():
 
 def test_the_headers_give_the_text_files_their_content_type():
     blocks = header_blocks()
-    assert "Content-Type: text/markdown; charset=utf-8" in blocks["/docs/*.md"]
     assert "Content-Type: text/plain; charset=utf-8" in blocks["/llms.txt"]
+    assert not [k for k in blocks if k.endswith("*.md") or k == "/docs/*"]     # no pattern: it would label the 404 too
+
+
+def test_the_built_headers_label_each_markdown_page_by_name_and_nothing_else(built):
+    rules = {}
+    key = None
+    for line in (built / "_headers").read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        if not line[0].isspace():
+            key = line.strip()
+            rules[key] = []
+        else:
+            rules[key].append(line.strip())
+    on_disk = {"/" + p.relative_to(built).as_posix() for p in (built / "docs").rglob("*.md")}
+    labelled = {k for k, v in rules.items() if "Content-Type: text/markdown; charset=utf-8" in v}
+    assert labelled == on_disk and on_disk
+    assert not [k for k in rules if "*" in k and "markdown" in " ".join(rules[k])]
+    assert gen._headers_rules((built / "_headers").read_text()) <= gen.HEADERS_MAX_RULES
+
+
+def test_too_many_markdown_pages_for_the_hosts_rule_limit_fail_the_build(tmp_path):
+    (tmp_path / "_headers").write_text("/\n  X: y\n")
+    with pytest.raises(SystemExit, match="Cloudflare Pages"):
+        gen.add_markdown_headers(tmp_path, [f"p{i}.md" for i in range(gen.HEADERS_MAX_RULES)])
+
+
+def test_the_markdown_rules_are_written_again_not_added_twice(tmp_path):
+    (tmp_path / "_headers").write_text("/\n  X: y\n")
+    gen.add_markdown_headers(tmp_path, ["guides/mcp.md"])
+    once = (tmp_path / "_headers").read_text()
+    gen.add_markdown_headers(tmp_path, ["guides/mcp.md"])
+    assert (tmp_path / "_headers").read_text() == once and once.count("text/markdown") == 1
 
 
 def test_robots_txt_does_not_mention_llms_txt():
     assert "llms" not in (ROOT / "website" / "robots.txt").read_text()
 
 
-def test_every_page_of_the_site_names_its_markdown_form():
+def test_every_page_of_the_site_names_its_markdown_form(built_docs):
     config = tomllib.loads((ROOT / "zensical.toml").read_text())["project"]
     theme = ROOT / config["theme"]["custom_dir"] / "main.html"
     text = theme.read_text()
     assert 'rel="alternate" type="text/markdown"' in text and '{{ page.canonical_url }}index.md' in text
-    built = ROOT / "site" / "guides" / "mcp" / "index.html"
-    if built.is_file():
-        assert 'rel="alternate" type="text/markdown" href="https://swirlgate.org/docs/guides/mcp/index.md"' in built.read_text()
+    page = (built_docs / "guides" / "mcp" / "index.html").read_text()
+    assert 'rel="alternate" type="text/markdown" href="https://swirlgate.org/docs/guides/mcp/index.md"' in page
+
+
+def test_the_box_build_does_not_carry_the_markdown_hook():
+    box_spec = importlib.util.spec_from_file_location("docs_box", ROOT / "tools" / "docs_box.py")
+    docs_box = importlib.util.module_from_spec(box_spec)
+    box_spec.loader.exec_module(docs_box)
+    box = tomllib.loads(docs_box.derive((ROOT / "zensical.toml").read_text()))
+    assert "custom_dir" not in box["project"]["theme"]
 
 
 # --- the page "For AI agents" --------------------------------------------------------------------------------------

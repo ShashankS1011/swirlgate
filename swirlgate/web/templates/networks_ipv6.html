@@ -26,18 +26,21 @@
   {% if me.is_admin %}
   <tr class="edit">
     <td colspan="6">
+      <details>
+      <summary>{% trans name=n.name %}Edit {{ name }}{% endtrans %}</summary>
       <form method="post" action="/networks/{{ n.name }}/ipv6" class="row">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <select name="ipv6" title="{% trans %}IPv6 mode{% endtrans %}">
+        <label>{% trans %}IPv6 mode{% endtrans %} <select name="ipv6">
           {% for m in modes %}<option value="{{ m }}"{% if m == n.ipv6 %} selected{% endif %}>{{ m }}</option>{% endfor %}
-        </select>
-        <input name="address6" value="{{ n.address6 or "" }}" placeholder="2001:db8:0:10::1/64" title="{% trans %}address with prefix (static only){% endtrans %}">
-        <input name="gateway6" value="{{ n.gateway6 or "" }}" placeholder="fe80::1" title="{% trans %}IPv6 gateway (static uplink only){% endtrans %}">
-        <input name="pd_length" value="{{ n.pd_length or "" }}" size="4" placeholder="56" inputmode="numeric" title="{% trans %}prefix size to ask the provider for, 48-64 (dhcpv6 only){% endtrans %}">
-        <input name="subnet_id" value="{{ n.subnet_id if n.subnet_id is not none else "" }}" size="6" placeholder="1" title="{% trans %}which /64 of the delegated prefix, 0-65535 or 0x… (delegated only){% endtrans %}">
+        </select></label>
+        <label>{% trans %}address with prefix (static only){% endtrans %} <input name="address6" value="{{ n.address6 or "" }}" placeholder="2001:db8:0:10::1/64"></label>
+        <label>{% trans %}IPv6 gateway (static uplink only){% endtrans %} <input name="gateway6" value="{{ n.gateway6 or "" }}" placeholder="fe80::1"></label>
+        <label>{% trans %}prefix size to ask the provider for, 48-64 (dhcpv6 only){% endtrans %} <input name="pd_length" value="{{ n.pd_length or "" }}" size="4" placeholder="56" inputmode="numeric"></label>
+        <label>{% trans %}which /64 of the delegated prefix, 0-65535 or 0x… (delegated only){% endtrans %} <input name="subnet_id" value="{{ n.subnet_id if n.subnet_id is not none else "" }}" size="6" placeholder="1"></label>
         <label class="check"><input type="checkbox" name="antispoof" value="on"{% if n.antispoof %} checked{% endif %}> {% trans %}anti-spoofing{% endtrans %}</label>
         <button class="small">{% trans %}Save{% endtrans %}</button>
       </form>
+      </details>
     </td>
   </tr>
   {% endif %}

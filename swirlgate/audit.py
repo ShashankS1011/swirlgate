@@ -13,6 +13,35 @@ PRUNE_EVERY = 86400            # the day gate: a busy router must not run a DELE
 PRUNED_AT = "audit_pruned_at"  # settings key holding the time of the last prune
 
 
+# The actor of a failed or refused console sign-in. Nobody is signed in, so the name typed into the form is
+# not an identity: it goes into the row's detail (`<address> name: <typed>`), and no account can be called this
+# (user names are lower-case letters, digits and `_.-`).
+NOT_SIGNED_IN = "(not signed in)"
+TYPED_NAME_MAX = 64
+_NAME_MARK = " name: "
+
+
+def login_detail(address: str, typed: str) -> str:
+    """The detail of a `login.fail` / `login.limited` row: the client address, then the typed name with its
+    control characters taken out and cut to TYPED_NAME_MAX."""
+    name = "".join(c for c in typed.strip() if c.isprintable())[:TYPED_NAME_MAX]
+    return f"{address}{_NAME_MARK}{name or '?'}"
+
+
+def login_address(detail: str) -> str:
+    """The client address of a login row, whatever follows it (the typed name, or sshd's `\u00d7<n>`)."""
+    return str(detail or "").split(" ", 1)[0]
+
+
+def login_typed_name(actor: str, detail: str) -> str | None:
+    """The name typed in a console sign-in row: the detail's, or, in a row an older version wrote, the actor.
+    None for a row that is no console sign-in (sshd's)."""
+    if actor == NOT_SIGNED_IN:
+        head, mark, name = str(detail or "").partition(_NAME_MARK)
+        return name if mark else "?"
+    return None if actor == "sshd" else actor
+
+
 def record(conn: sqlite3.Connection, actor: str, action: str, detail: str = "") -> None:
     now = int(time.time())
     conn.execute("INSERT INTO audit (at, actor, action, detail) VALUES (?, ?, ?, ?)",

@@ -6,7 +6,7 @@
 <h1>{% trans %}Certificate{% endtrans %}</h1>
 {% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
 {% if notice %}<p class="ok">{{ gettext(notice) }}</p>{% endif %}
-<p class="muted">{% trans %}The certificate the console presents on port 8443. By default it is a self-signed one made when swirlgate was installed, which browsers warn about. Here it can be a trusted one from Let's Encrypt, proved through your DNS provider (nothing is opened on the internet side), or a certificate and key of your own from any CA. The settings are staged until you apply them on the <a href="/changes">Changes</a> page; the token and Renew now act at once on what is applied. The console keeps its own private key through every renewal and between the first two ways.{% endtrans %}{% if "ai" in installed_addons %} {% trans %}The MCP endpoint is on the same port and uses it too, and because the key stays, a paired brain stays paired.{% endtrans %}{% endif %}</p>
+<p class="muted">{% trans %}The certificate the console presents on port 8443. The default is self-signed, which browsers warn about. Use a Let's Encrypt certificate (proved through your DNS provider; nothing is opened on the internet side) or your own certificate and key. Settings are staged until you apply them on the <a href="/changes">Changes</a> page; the token and Renew now act at once on what is applied.{% endtrans %}{% if "ai" in installed_addons %} {% trans %}The MCP endpoint is on the same port and uses it too, and because the key stays, a paired brain stays paired.{% endtrans %}{% endif %}</p>
 
 {% if not st %}
 <p class="error">{% trans %}The root helper did not answer: what is shown below may be out of date.{% endtrans %}</p>
@@ -74,6 +74,9 @@
       <input name="email" type="email" value="{{ console.email or '' }}" placeholder="you@example.net"></label>
     <label class="check"><input type="checkbox" name="staging" value="on"{% if console.staging %} checked{% endif %}>
       {% trans %}Use Let's Encrypt's staging service (its certificates are not trusted by browsers; for trying the setup without rate limits){% endtrans %}</label>
+    <label>{% trans %}DNS API token (optional){% endtrans %}
+      <input type="password" name="token" autocomplete="new-password" maxlength="256"></label>
+    <p class="help">{% trans %}A token typed here is stored on this box as soon as you press Save (root only), never in the config, its history, a backup listing or a page, and never shown back; the settings wait for Apply. While the console is not yet using Let's Encrypt, a discard or a rollback of the change removes the token again. Leave the field empty to keep the stored token; a new one replaces it at once, and a discard or a rollback does not bring the old one back.{% endtrans %}</p>
     <p class="help">{% trans %}swirlgate proves it owns the name by a record it asks your DNS provider to publish, so the console needs no port open to the internet. certbot and the provider's plugin must be installed (apt install certbot python3-certbot-dns-cloudflare), and the token below stored.{% endtrans %}</p>
   </fieldset>
   <fieldset>
@@ -92,7 +95,7 @@
 <form method="post" action="/certificate/token" class="narrow">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <label>{% trans provider=provider_title %}Token for {{ provider }}{% endtrans %}
-    <input type="password" name="token" autocomplete="off" required></label>
+    <input type="password" name="token" autocomplete="new-password" required></label>
   <button>{% if st and st.secret_set %}{% trans %}Replace token{% endtrans %}{% else %}{% trans %}Set token{% endtrans %}{% endif %}</button>
 </form>
 {% if st and st.secret_set %}

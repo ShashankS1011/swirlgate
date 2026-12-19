@@ -104,7 +104,7 @@ def test_empty_line_removes_the_secret(box, monkeypatch, capsys):
     assert priv.main(["notify-secret", "hook"], paths=box, run=Runner()) == 0
     assert json.loads(capsys.readouterr().out) == {"set": False, "channel": "hook"}
     assert not secret_file(box, "hook").exists()
-    stdin(monkeypatch, "")                                  # nothing there already: still fine
+    stdin(monkeypatch, "\n")                                # nothing there already: still fine
     assert priv.main(["notify-secret", "hook"], paths=box, run=Runner()) == 0
 
 

@@ -1,3 +1,4 @@
+import re
 import subprocess
 from pathlib import Path
 
@@ -22,10 +23,91 @@ def test_golden():
     assert_same(suricata.MODULE.render(cfg), golden("suricata", "/run/swirlgate/suricata"))
 
 
-def test_home_net_is_the_internal_networks_and_not_in_the_include():
+def home_net_of(include: str) -> str:
+    return next(l.split(": ", 1)[1].strip('"') for l in include.splitlines() if l.strip().startswith("HOME_NET:"))
+
+
+def vars_of(include: str) -> dict[str, dict[str, str]]:
+    """The two-level `vars:` section of a rendered include (the only nested mapping of plain `key: "value"`
+    lines in it, so no YAML parser is needed)."""
+    out: dict[str, dict[str, str]] = {}
+    lines = include.splitlines()
+    for line in lines[lines.index("vars:") + 1:]:
+        if not line.startswith("  "):
+            break
+        if not line.startswith("    "):
+            group = out.setdefault(line.strip().rstrip(":"), {})
+        else:
+            key, value = line.strip().split(": ", 1)
+            group[key] = value.strip('"')
+    return out
+
+
+def test_home_net_is_the_internal_networks_in_the_env_file_and_in_the_include():
     out = suricata.MODULE.render(load(ON)[0])
     assert "HOME_NET=[192.168.30.0/24,192.168.40.0/24,192.168.50.0/24]\n" in out[suricata.ENV]   # not the wan /30
-    assert "vars:" not in out[suricata.PATH]       # an include that sets vars wipes Debian's other vars
+    assert home_net_of(out[suricata.PATH]) == env_value(out[suricata.ENV], "HOME_NET")
+
+
+def stock_vars() -> dict[str, dict[str, str]]:
+    """The `vars:` block of Debian 13's packaged /etc/suricata/suricata.yaml (Suricata 7.0.10), as the same two-level
+    mapping `vars_of` reads. Debian writes some port numbers as bare integers and some values in quotes; both are
+    taken as the text of the value."""
+    out: dict[str, dict[str, str]] = {}
+    for line in (REPO / "tests/fixtures/debian13-suricata-vars.yaml").read_text().splitlines():
+        if not line.strip() or line.strip().startswith("#") or line == "vars:":
+            continue
+        if not line.startswith("    "):
+            group = out.setdefault(line.strip().rstrip(":"), {})
+        else:
+            key, value = line.strip().split(": ", 1)
+            group[key] = str(value.strip('"'))
+    return out
+
+
+def test_the_include_carries_the_complete_variable_set():
+    """An include replaces `vars:` whole, so every variable the rules name must be in it: the address groups
+    and port groups of the stock configuration Debian ships, with the same names and values (HOME_NET is the
+    box's inside networks instead)."""
+    doc = {"vars": vars_of(suricata.MODULE.render(load(ON)[0])[suricata.PATH])}
+    stock = stock_vars()
+    assert list(doc["vars"]) == list(stock) == ["address-groups", "port-groups"]
+    for group in stock:
+        assert set(doc["vars"][group]) == set(stock[group])
+        for name, value in stock[group].items():
+            if name != "HOME_NET":
+                assert str(doc["vars"][group][name]) == value, name
+
+
+def test_every_variable_a_value_refers_to_is_defined():
+    doc = vars_of(suricata.MODULE.render(load(ON)[0])[suricata.PATH])
+    defined = set(doc["address-groups"]) | set(doc["port-groups"])
+    for group in doc.values():
+        for value in group.values():
+            assert set(re.findall(r"\$([A-Z_]+)", value)) <= defined
+
+
+def test_home_net_in_the_include_follows_the_inside_networks():
+    one = suricata.MODULE.render(load('\n[suricata]\nenabled = true\nnetworks = ["iot"]\n')[0])
+    assert home_net_of(one[suricata.PATH]) == "[192.168.30.0/24,192.168.40.0/24,192.168.50.0/24]"
+    assert home_net_of(one[suricata.PATH]) == env_value(one[suricata.ENV], "HOME_NET")
+
+
+def test_the_vars_block_takes_a_network_of_either_family_verbatim():
+    """The config only has IPv4 inside networks today; the block does not depend on that."""
+    block = suricata.vars_block(["192.0.2.0/24", "2001:db8:30::/64"])
+    assert '    HOME_NET: "[192.0.2.0/24,2001:db8:30::/64]"' in block
+
+
+def test_the_drop_in_for_the_released_unit_still_matches_the_unit():
+    """The hand-made drop-in the guide gives is the unit's ExecStart plus the three options, so it stays in
+    step with the unit's own command line."""
+    unit = next(l for l in (REPO / "packaging/systemd/swirlgate-suricata.service").read_text().splitlines()
+                if l.startswith("ExecStart="))
+    guide = (REPO / "docs/guides/suricata.md").read_text()
+    drop_in = next(l for l in guide.splitlines() if l.startswith("ExecStart=/usr/bin/suricata"))
+    assert drop_in == unit.removesuffix("$EXCEPTIONS") + " ".join(
+        f"--set {k}={v}" for k, v in suricata.EXCEPTIONS)
 
 
 def test_bridge_is_captured_on_its_bridge_device():
@@ -82,9 +164,83 @@ def test_the_unit_uses_the_env_file_split_on_spaces():
     would be one argument holding a space, which suricata would refuse."""
     text = (REPO / "packaging" / "systemd" / "swirlgate-suricata.service").read_text()
     execstart = [l for l in text.splitlines() if l.startswith("ExecStart=")][0]
-    assert execstart.endswith("$CAPTURE") and "${CAPTURE}" not in execstart
+    assert execstart.endswith("$CAPTURE $EXCEPTIONS")
+    assert "${CAPTURE}" not in execstart and "${EXCEPTIONS}" not in execstart
     assert "--af-packet" not in execstart                  # it comes from the env file
     assert "EnvironmentFile=/run/swirlgate/suricata.env" in text
+
+
+# --- what a restart does to the flows that are open, in ips mode ----------------------------------
+
+POLICY_SETS = ("stream.midstream-policy=pass-flow", "stream.memcap-policy=pass-flow",
+               "stream.reassembly.memcap-policy=pass-flow")
+
+
+def env_value(text: str, name: str) -> str | None:
+    return next((l.split("=", 1)[1] for l in text.splitlines() if l.startswith(name + "=")), None)
+
+
+def test_ips_sets_the_exception_policies_through_the_command_line(monkeypatch):
+    """A flow whose start Suricata did not see is passed, not dropped; a full stream or reassembly memory
+    passes the flow instead of dropping it. They go through `--set` (a per-key override) because an
+    --include replaces whole top-level keys and would reset Debian's other stream settings."""
+    monkeypatch.setattr(suricata, "cpu_count", lambda: 2)
+    out = suricata.MODULE.render(load(IPS)[0])
+    assert env_value(out[suricata.ENV], "EXCEPTIONS") == " ".join(f"--set {s}" for s in POLICY_SETS)
+    for key in ("stream", "exception-policy", "flow:", "defrag", "app-layer", "midstream"):
+        assert key not in out[suricata.PATH]
+
+
+def test_ips_golden(monkeypatch):
+    monkeypatch.setattr(suricata, "cpu_count", lambda: 4)
+    assert_same(suricata.MODULE.render(load(IPS)[0]), golden("suricata_ips", "/run/swirlgate/suricata"))
+
+
+def test_ids_renders_no_exception_policy():
+    out = suricata.MODULE.render(load(ON)[0])
+    assert env_value(out[suricata.ENV], "EXCEPTIONS") is None
+    assert "policy" not in out[suricata.ENV]
+
+
+def test_the_other_exception_policies_stay_what_the_engine_chooses():
+    """Only a drop that is the box's own limit or a lost start is turned into a pass: decode errors, defrag
+    and flow limits, application errors, invalid streams keep the engine's inline default."""
+    got = suricata.MODULE.render(load(IPS)[0])[suricata.ENV]
+    for kept in ("defrag", "flow.memcap", "app-layer", "error-policy", "exception-policy", "drop-invalid",
+                 "midstream=true", "stream.midstream "):
+        assert kept not in got
+
+
+def test_the_exception_policies_follow_the_mode_only():
+    """The same section in ips mode always renders the same policies, whatever the networks."""
+    a = suricata.MODULE.render(load(IPS)[0])[suricata.ENV]
+    b = suricata.MODULE.render(load('\n[suricata]\nenabled = true\nnetworks = ["srv"]\nmode = "ips"\n')[0])[suricata.ENV]
+    assert env_value(a, "EXCEPTIONS") == env_value(b, "EXCEPTIONS")
+
+
+# --- restart versus reload: what restarts the engine and what does not --------------------------------
+
+def test_only_a_change_of_the_rendered_files_restarts_the_engine():
+    """The engine's own files are the one restart trigger in the apply: new rules, new sources and new tuning
+    lists are handed over by a rule reload."""
+    restart = [["systemctl", "restart", "swirlgate-suricata.service"]]
+    assert suricata.MODULE.reload({suricata.PATH}) == restart
+    assert suricata.MODULE.reload({suricata.ENV}) == restart
+    for changed in ({suricata.SOURCES_LIST}, set(suricata.CONF.values()), {suricata.CONF["drop"]}):
+        assert ["systemctl", "restart", "swirlgate-suricata.service"] not in suricata.MODULE.reload(changed)
+
+
+def test_the_rule_update_path_reloads_and_never_restarts():
+    """The daily update, the sources helper and the unit all hand a new ruleset over with the reload signal
+    (USR2), which keeps the engine's flow table."""
+    unit = (REPO / "packaging/systemd/swirlgate-suricata.service").read_text()
+    assert "ExecReload=/bin/kill -USR2 $MAINPID" in unit
+    for name in ("packaging/systemd/swirlgate-suricata-update.service", "packaging/systemd/swirlgate-suricata-update.timer",
+                 "packaging/lib/suricata-sources"):
+        code = [l for l in (REPO / name).read_text().splitlines() if not l.lstrip().startswith("#")]
+        assert not [l for l in code if "restart" in l], name
+    update = (REPO / "packaging/systemd/swirlgate-suricata-update.service").read_text()
+    assert "systemctl reload swirlgate-suricata.service" in update
 
 
 def test_validation():

@@ -20,7 +20,8 @@ can make incidents can fill that, so the agent's answer to the limit is to wait,
   was down did not deliver.
 - Any other refusal (a bad argument, the tool not granted) is final: logged, not kept.
 - What waits is in memory only (a restart of the agent drops it); at most KEEP of each sort wait, the oldest
-  give way.
+  give way, and the oldest informational ones first: a report that gives way is never dropped silently, the next
+  report the firewall takes says how many were dropped and which (their titles).
 
 `notify` is a separate tool with its own cap: it is never sent through here, so a refused report never holds
 a notification back."""
@@ -35,6 +36,8 @@ from .channel import ChannelDown, ToolRefused
 HOLD_S = 3600                 # after a limit refusal, non-urgent reports wait this long
 LOG_EVERY_S = 60              # one report_refused line per kind in this time
 KEEP = 30                     # at most this many urgent reports and this many non-urgent ones wait
+LOST_MAX = 20                 # titles of dropped reports the next one names (older ones are only counted)
+LOST_NOTE_MAX = 1500          # characters of the note
 BACKOFF_S, BACKOFF_MAX_S = 300, 1200     # after a limit refusal, kept urgent ones wait 5, 10, 20, 20 … minutes
 FOLD_EVERY_S = 3600           # one folded report of signals-only incidents an hour
 FOLD_MAX = 40                 # lines in it
@@ -55,6 +58,8 @@ class _State:
         self.backoff = 0.0
         self.fold: dict[str, str] = {}            # incident id -> its signals-only line, oldest first
         self.fold_sent_at: float | None = None
+        self.lost: list[str] = []                 # titles of the reports that gave way, oldest first
+        self.lost_count = 0                       # how many gave way (the titles are the newest LOST_MAX)
 
 
 _S = _State()
@@ -99,10 +104,30 @@ def _log(kind: str, why: str, now: float) -> None:
     log.event("report_refused", kind=kind, why=why)
 
 
+def _lost_note() -> tuple[str, int]:
+    """What gave way while the limit held reports back, for the next report that goes, and how many reports it names."""
+    with _S.lock:
+        count, titles = _S.lost_count, list(_S.lost)
+    if not count:
+        return "", 0
+    more = count - len(titles)
+    return (f"\n\n{count} earlier report{'s' if count != 1 else ''} did not fit in the firewall's hourly report limit "
+            "and were dropped: " + "; ".join(titles) + (f"; and {more} older" if more > 0 else "") + ".")[:LOST_NOTE_MAX], count
+
+
+def _drop(args: dict) -> None:
+    """A report gives way to a newer one (the caller holds the lock): its title is kept for the note."""
+    _S.lost_count += 1
+    _S.lost.append(str(args.get("title") or args.get("kind") or "a report")[:120])
+    del _S.lost[:-LOST_MAX]
+
+
 def _call(channel, args: dict, now: float) -> tuple[bool, Exception | None]:
     """One `report` call: (taken, the error). A limit refusal starts the hold (an hour from the first refusal)."""
+    note, named = _lost_note()
+    sent = {**args, "body": (str(args.get("body", ""))[:max(0, 8000 - len(note))] + note)} if note else args
     try:
-        channel.call("report", args)
+        channel.call("report", sent)
     except (ToolRefused, ChannelDown) as e:
         why = ("channel down: " if isinstance(e, ChannelDown) else "") + " ".join(str(e).split())[:100]
         _log(str(args.get("kind")), why, now)
@@ -116,6 +141,12 @@ def _call(channel, args: dict, now: float) -> tuple[bool, Exception | None]:
         return False, e
     with _S.lock:
         _S.backoff, _S.retry_at = 0.0, 0.0
+        if note:
+            # Only what the sent note named: a report that gave way while the call was in flight is for the next note
+            # (the titles are oldest first, so the newest `later` stay).
+            later = max(0, _S.lost_count - named)
+            _S.lost_count = later
+            _S.lost = _S.lost[len(_S.lost) - min(later, len(_S.lost)):] if later else []
     return True, None
 
 
@@ -151,13 +182,15 @@ def _keep(args: dict) -> None:
     with _S.lock:
         if urgent(args):
             _S.urgent = [(r, a) for r, a in _S.urgent if a != args] + [(_S.rounds, args)]
+            for _, gone in _S.urgent[:-KEEP]:
+                _drop(gone)
             del _S.urgent[:-KEEP]
         else:
             key = (args.get("kind"), args.get("incident"))
             _S.waiting.pop(key, None)
             _S.waiting[key] = args
             while len(_S.waiting) > KEEP:
-                _S.waiting.pop(next(iter(_S.waiting)))
+                _drop(_S.waiting.pop(next(iter(_S.waiting))))
 
 
 def send(channel, args: dict) -> bool:

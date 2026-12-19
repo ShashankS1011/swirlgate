@@ -67,6 +67,7 @@ def paths(tmp_path):
     p = Paths(tmp_path)
     p.running.parent.mkdir(parents=True)
     p.running.write_text(GOOD)
+    apply.record_confirmed(p, GOOD)          # the box confirmed GOOD earlier
     apply.boot(p, [FakeModule()])
     return p
 
@@ -114,7 +115,7 @@ def test_confirm_promotes_and_keeps_history(paths):
     apply.confirm(paths, run)
     assert paths.running.read_text() == OTHER
     assert not paths.pending.exists()
-    assert len(list(paths.history.iterdir())) == 1
+    assert len(list(paths.history.glob("*.toml"))) == 1
     assert ["systemctl", "stop", "swirlgate-rollback.timer"] in run.calls
     assert apply.read_state(paths)["state"] == "idle"
 
@@ -510,6 +511,23 @@ def test_suricata_is_tested_once_per_change_of_what_it_reads(tmp_path, monkeypat
     assert tests() == 5
 
 
+def test_the_suricata_test_gets_the_same_overrides_as_the_unit(tmp_path, monkeypatch):
+    """`suricata -T` runs with HOME_NET and the exception policies the unit will pass, and a change of the
+    policies tests again."""
+    _, suricata = _suricata_paths(tmp_path, monkeypatch)
+    stamp = tmp_path / "suricata-checked"
+    run = Runner()
+    env = lambda pol: {suricata.PATH: "a", suricata.ENV: f"HOME_NET=[192.0.2.0/24]\nCAPTURE=-q 0\nEXCEPTIONS={pol}\n"}
+    apply.check(env("--set stream.midstream-policy=pass-flow --set stream.memcap-policy=pass-flow"), run, stamp=stamp)
+    argv = next(a for a in run.calls if a[:2] == ["suricata", "-T"])
+    assert argv[-4:] == ["--set", "stream.midstream-policy=pass-flow", "--set", "stream.memcap-policy=pass-flow"]
+    assert "vars.address-groups.HOME_NET=[192.0.2.0/24]" in argv
+    apply.check(env("--set stream.midstream-policy=pass-flow --set stream.memcap-policy=pass-flow"), run, stamp=stamp)
+    assert sum(1 for a in run.calls if a[:2] == ["suricata", "-T"]) == 1
+    apply.check(env("--set stream.midstream-policy=drop-flow"), run, stamp=stamp)
+    assert sum(1 for a in run.calls if a[:2] == ["suricata", "-T"]) == 2
+
+
 def test_a_refused_suricata_test_is_not_remembered(tmp_path, monkeypatch):
     _, suricata = _suricata_paths(tmp_path, monkeypatch)
     stamp = tmp_path / "suricata-checked"
@@ -733,7 +751,10 @@ def test_every_install_path_keeps_the_egress_record(paths, monkeypatch, path):
 def test_swirlgate_rollback_with_nothing_pending_says_so_and_changes_nothing(paths, monkeypatch, capsys):
     """With nothing on trial `swirlgate rollback` is refused like `confirm` (rc 2): a person undoing a
     confirmed change must not believe it undone."""
-    from swirlgate import cli
+    from swirlgate import cli, priv
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setattr(priv, "_audit", lambda *a, **k: True)            # the console's database is not in play here
+
     class Here(Paths):
         def __init__(self, *a, **k):
             super().__init__(paths.root)
@@ -746,11 +767,13 @@ def test_swirlgate_rollback_with_nothing_pending_says_so_and_changes_nothing(pat
     assert "/var/lib/swirlgate/history" in err and called == []
     apply.apply(OTHER, paths, Runner(), modules=[FakeModule()])             # a change on trial: it rolls back
     assert cli.main(["rollback"]) == 0 and len(called) == 1
-    assert "rolled back: the running config is the one before the last apply" in capsys.readouterr().out
+    assert "the change on trial was rolled back" in capsys.readouterr().out
 
 
 def test_swirlgate_rollback_still_recovers_a_pending_state_whose_file_is_gone(paths, monkeypatch):
-    from swirlgate import cli
+    from swirlgate import cli, priv
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setattr(priv, "_audit", lambda *a, **k: True)
 
     class Here(Paths):
         def __init__(self, *a, **k):
@@ -837,6 +860,7 @@ def test_a_running_config_that_breaks_a_newer_mac_rule_still_boots_reactivates_a
     text = _mac_rule_text(case)
     assert config.loads(text)[1] == []                      # validate (boot, rollback, reactivate) takes it
     paths.running.write_text(text)
+    apply.record_confirmed(paths, text)
     apply.boot(paths, [FakeModule()])
     apply.reactivate(paths, Runner(), modules=[FakeModule()])
     apply.apply(text + "\n# a comment\n", paths, Runner(),

@@ -6,7 +6,7 @@ import pytest
 
 from swirlgate import db, mcp, notify
 from swirlgate.mcp_tokens import SCOPES, Client
-from tests.conftest import EXAMPLE
+from tests.conftest import EXAMPLE, name_rows
 
 
 class Sent:
@@ -125,6 +125,7 @@ def started(conn, actor="brain:test", ago=60, kind="isolate_device", target="02:
     now = int(time.time())
     cur = conn.execute("INSERT INTO actions (kind, target, created_at, expires_at, actor, reason) VALUES (?, ?, ?, ?, ?, ?)",
                        (kind, target, now - ago, now - ago + minutes * 60, actor, "x"))
+    name_rows(conn)
     return cur.lastrowid
 
 
@@ -280,6 +281,7 @@ def test_an_action_the_brain_started_is_an_urgent_message_from_the_firewall_with
     title, text = actions.announcement("action.add", a)
     assert title == "Isolated 02:00:00:aa:bb:cc for 30 min (the brain)"
     assert "20251128-002: scanning the protected host" in text and "Release it on the Actions page." in text
+    assert "for 30 min; it ends by itself" in text and " until " not in text   # no wall-clock end time
     person = actions.Action(**{**a.__dict__, "actor": "alice"})
     assert actions.severity("action.add", person) == "warn" and actions.severity("action.release", a) == "info"
 

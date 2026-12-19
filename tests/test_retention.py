@@ -181,7 +181,7 @@ def test_confirm_with_full_history_prunes(paths):
     _history_files(paths)
     apply.apply(OTHER, paths, Runner(), modules=[FakeModule()])
     assert apply.confirm(paths, Runner())["state"] == "idle"
-    files = {p.name for p in paths.history.iterdir()}
+    files = {p.name for p in paths.history.iterdir() if p.suffix == ".toml"}
     assert len(files) == 53            # newest 50 (new file + 49) + the first of Jan, Feb and Mar
     assert "20200102-120000.toml" not in files and "20200101-120000.toml" in files
 

@@ -90,7 +90,7 @@ Debian-based | x86 | console for you | optional read-only MCP for agents$`\color
 - Optional: a second box for the [brain](docs/guides/brain-overview.md): the `swirlagent` package, one package
   for Debian, Ubuntu and Raspberry Pi OS on x86-64 or ARM (a Raspberry Pi 4 is enough; the firewall itself is
   x86-64 only), watching or managing the firewall. The model can be on that machine, on an inference server on your
-  network, or hosted. → [Where the agent runs](docs/guides/brain.md#where-the-agent-runs)
+  network, or hosted. → [Where the agent runs](docs/guides/brain-install.md#where-the-agent-runs)
 
 - Runs as a VM too: on Proxmox, put inference, storage and management on separate bridges and let one
   swirlgate VM route and filter between them. → [Guide and measurements](docs/guides/proxmox.md)
@@ -121,9 +121,13 @@ Later changes go the same way: edit, review the diff on **Changes**, apply, conf
 
 On an existing Debian 13: add the project's apt repository, `apt.swirlgate.org`, as
 [OS updates](docs/guides/updates.md#where-swirlgate-itself-comes-from) shows, and
-`sudo apt install swirlgate`; then write a config starting from
-[`examples/example.toml`](examples/example.toml) (on the box: `/usr/share/doc/swirlgate/example.toml`), check it
-with `swirlgate validate` and apply it. [Install](docs/install.md) has the steps one by one.
+`sudo apt install swirlgate`. The console then listens on every address until a config is applied
+(`sudo systemctl stop swirlgate-web.service` holds it back). `swirlgate ports` lists the machine's wired NICs with
+their MACs, before any config exists; `swirlgate factory-config --mgmt <NIC>` prints a starting config for them
+(`<NIC>` is a current name, a MAC or `nic0`); check it with `swirlgate validate`, apply it, confirm, and reboot
+once so the NICs take their names: [the steps](docs/install.md#on-an-existing-debian-13), one by one. To write the
+config by hand, start from [`examples/example.toml`](examples/example.toml) (on the box:
+`/usr/share/doc/swirlgate/example.toml`).
 
 <br>
 
@@ -131,7 +135,7 @@ with `swirlgate validate` and apply it. [Install](docs/install.md) has the steps
 
 <br>
 
-Read it at https://swirlgate.org, or on any box at `https://<box>:8443/docs/` without signing in. The source is
+Read it at https://swirlgate.org, or on any box at `https://<box>:8443/docs/` once you are signed in to its console. The source is
 in [`docs/`](docs/index.md) (`make docs` builds it).
 
 | | |
@@ -143,7 +147,7 @@ in [`docs/`](docs/index.md) (`make docs` builds it).
 | **Inspection** | [Add-ons](docs/guides/addons.md) · [Suricata](docs/guides/suricata.md) · [Zeek](docs/guides/zeek.md) · [CrowdSec](docs/guides/crowdsec.md) |
 | **Models and agents** | [MCP](docs/guides/mcp.md) · [For AI agents](docs/guides/agents.md) · [The brain](docs/guides/brain-overview.md) · [Notifications](docs/guides/notifications.md) |
 | **Keeping it running** | [Backup](docs/guides/backup.md) · [Snapshots](docs/guides/snapshots.md) · [OS updates](docs/guides/updates.md) · [Logs and disk writes](docs/guides/logs.md) |
-| **Reference** | [Configuration](docs/reference/configuration.md) · [Command line](docs/reference/cli.md) · [Health checks](docs/reference/doctor.md) · [Release notes](docs/releases/0.0.60.md) |
+| **Reference** | [Configuration](docs/reference/configuration.md) · [Command line](docs/reference/cli.md) · [Health checks](docs/reference/doctor.md) · [Release notes](docs/releases/0.0.61.md) |
 | **How it works** | [Apply and rollback](docs/explanation/how-it-works.md) · [Hardening](docs/explanation/hardening.md) · [Hardware](docs/explanation/hardware.md) |
 | **Before you trust it** | [How it is built and tested](docs/explanation/how-it-is-built.md) · [Threat model: prompt injection](docs/explanation/threat-model.md) · [Compared with OPNsense, VyOS and OpenWrt](docs/explanation/compared.md) |
 

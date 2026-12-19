@@ -22,6 +22,7 @@ def test_a_syntax_error_is_one_line_with_file_line_and_column(tmp_path, capsys, 
 def test_apply_says_the_same_and_applies_nothing(tmp_path, capsys, monkeypatch):
     f = tmp_path / "s.toml"
     f.write_text('[system]\nhostname = \n')
+    monkeypatch.setattr("os.geteuid", lambda: 0)
     called = []
     monkeypatch.setattr(apply, "apply", lambda *a, **k: called.append(a))
     assert cli.main(["apply", str(f)]) == 2

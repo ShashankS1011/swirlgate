@@ -9,7 +9,7 @@ what it sees and, only if you allow it, blocks an address or isolates a device f
 
 </div>
 
-This page is the short version. The [full guide](brain.md) has every detail.
+This page is the short version. The [full guide](brain.md) is a set of pages with every detail; it opens with a map.
 
 ![Add-ons → Brain](../images/console/brain.png#gh-light-mode-only)
 ![Add-ons → Brain](../images/console/brain-dark.png#gh-dark-mode-only)
@@ -17,7 +17,7 @@ This page is the short version. The [full guide](brain.md) has every detail.
 ## What it is
 
 - **A second box** running swirlgate's agent, `swirlagent`: one package for Debian, Ubuntu and Raspberry Pi OS,
-  on x86-64 or ARM; a Raspberry Pi 4 is enough ([where the agent runs](brain.md#where-the-agent-runs)). It ships no
+  on x86-64 or ARM; a Raspberry Pi 4 is enough ([where the agent runs](brain-install.md#where-the-agent-runs)). It ships no
   model; you bring one, on that machine, on an inference server on your network, or hosted.
 - **It reads the firewall's own evidence** through the firewall's MCP endpoint, with a credential of its own:
   health and doctor checks, Suricata, Zeek and CrowdSec alerts, the audit trail and, if you grant them, DHCP
@@ -54,7 +54,7 @@ tools of its current mode.
 
 The brain may raise its own mode only up to the ceiling you set (`may_enter`). Defense falls back to
 monitoring by itself unless it is renewed. A new brain starts in `management`.
-[Modes and permissions](brain.md#modes-and-permissions) has the details.
+[Modes and permissions](brain-permissions.md#modes-and-permissions) has the details.
 
 ## What happens in an attack
 
@@ -80,8 +80,8 @@ Set these before you allow `block` or `isolate`:
 | `[brain] may_enter` | The highest mode the brain may switch itself to. `monitoring` means a person decides about defense. |
 | `[brain] fallback = "notify"` | The fixed rules only tell you, they do not act. |
 
-The firewall refuses a tester target itself, whatever the brain asks, and a protected one as far as the list reaches: an address or prefix stops `block_ip`, a MAC stops `isolate_device`.
-[Testers and attacks on protected hosts](brain.md#testers-and-attacks-on-protected-hosts) has the rest.
+The firewall refuses a protected or tester target itself, whatever the brain asks, by address or by MAC (it ties the two through its leases, `[[host]]` entries and neighbour table).
+[Testers and attacks on protected hosts](brain-defense.md#testers-and-attacks-on-protected-hosts) has the rest.
 
 ## Where the model runs
 
@@ -95,7 +95,7 @@ privacy. The firewall decides by the model URL's host:
 | anywhere else, **every host name included** | What the brain sends goes to that provider. The console first shows you what would be sent. |
 
 We recommend a model on your own network: defending the network should not depend on the internet being up.
-See [Choosing a model](brain.md#choosing-a-model).
+See [Choosing a model](brain-model.md#choosing-a-model).
 
 ## Setting it up
 
@@ -103,21 +103,21 @@ See [Choosing a model](brain.md#choosing-a-model).
 2. **Connect the brain box.** Start on a `lan` link (the brain is a host on one of your networks) while you
    try models; move to a `direct` link (a port of the firewall for the brain alone) once you have settled on
    one. On a `lan` link any device on that network can silence or impersonate the brain.
-   [Two ways to connect](brain.md#two-ways-to-connect).
+   [Two ways to connect](brain-link.md#two-ways-to-connect).
 3. **Install the agent** on the brain box: `sudo apt install ./swirlagent_<version>_all.deb`.
-   [Installing the agent](brain.md#installing-the-agent).
+   [Installing the agent](brain-install.md#installing-the-agent).
 4. **Pair it:** **Add-ons → Brain → Pair a brain** shows a code; run `sudo swirlagent pair` on the brain
-   box, compare the fingerprint, give it the code. [Pair](brain.md#pair).
+   box, compare the fingerprint, give it the code. [Pair](brain-install.md#pair).
 5. **Set the model and tick the permissions**, then **Changes → Apply**. The first checkup comes right
-   after pairing, urgent things first. [The first checkup](brain.md#the-first-checkup).
-6. **Give the model's key, if it wants one.** The key is not part of the configuration, so it is a step of its
-   own: after the Apply, **Add-ons → Brain → Set key**. A model server that asks for a key answers nothing
-   until then, and the brain says *the model did not answer* (it still checks and reports, without words).
-   The agent picks a new key up within a few minutes. [The API key](brain.md#the-api-key).
+   after pairing, urgent things first. [The first checkup](brain-running.md#the-first-checkup).
+6. **Give the model's key, if it wants one.** The key is not part of the configuration; the model's form takes it
+   and stores it on the box as soon as you press the button, the model itself waits for the Apply. A model server
+   that asks for a key answers nothing until then, and the brain says *the model did not answer* (it still checks and reports, without words).
+   The agent picks a new key up within a few minutes. [The API key](brain-model.md#the-api-key).
 7. **Add a notification channel** on **System → Notifications**, or the brain's messages stay in the console.
-   Here too the secret comes after the Apply: [Add a channel](notifications.md#add-a-channel).
+   The channel's secret goes in the same form: [Add a channel](notifications.md#add-a-channel).
 
-## Known limits in 0.0.60
+## Known limits
 
 - **The daily digest is the model's writing.** The model writes it from the firewall's records, without the
   brain's own incident notes. It can describe an isolation the brain declined on purpose as a failure, or
@@ -138,19 +138,19 @@ See [Choosing a model](brain.md#choosing-a-model).
   can happen when a second device takes the address of an isolated one and then misbehaves itself.
 - **A verdict that names only a device the incident did not see is not carried out.** The report says
   "Suggested, not done … not a device this incident saw"; the rules still act on their own conditions.
-- **A scan below the scan signal's threshold is not caught** (10 hosts, or 50 ports of one host, in 10 minutes).
+- **A scan below the scan signal's threshold you set is not caught** (by default 10 hosts, or 50 ports of one host, in 10 minutes).
 - **An attacker that never stops is isolated again every 30 minutes**, not for longer.
 - **Below defense, one step up can come before the brain sees** that the evidence belongs to an isolated
   device. Only 4 entries into defense an hour are told; later ones are in the audit trail only.
-- **Without a model, the fallback rule acts only on a severe alert together with a spreading pattern,** not on
+- **Without a model, the fallback rule acts only on a severe alert together with a spreading pattern or a scan,** not on
   a later scan alone.
 - **A step of the firewall's clock of more than about 2.5 seconds is not followed:** keep NTP on the firewall.
 - **Upgrade the firewall together with the brain:** with an older firewall the brain falls back to weaker checks.
 
-The full guide lists every limit of this version.
+The [full guide](brain-troubleshooting.md#known-limits) lists every limit of this version.
 
 ## Read on
 
-- [The full brain guide](brain.md): everything on one page.
-- [What you see on the phone](brain.md#what-you-see-on-the-phone) · [How to undo it](brain.md#how-to-undo-it)
-  · [The limits](brain.md#the-limits) · [What the model does and does not do](brain.md#what-the-model-does-and-does-not-do)
+- [The full brain guide](brain.md): the map of its pages.
+- [What you see on the phone](brain-messages.md#what-you-see-on-the-phone) · [How to undo it](brain-messages.md#how-to-undo-it)
+  · [The limits](brain-permissions.md#the-limits) · [What the model does and does not do](brain-model.md#what-the-model-does-and-does-not-do)

@@ -2,10 +2,15 @@
 
 What goes in, with owners and modes kept (restore with `tar --numeric-owner -xpzf … -C /`):
   etc/swirlgate/                     swirlgate.toml and the secrets: WireGuard keys, the PPPoE password,
-                                 the notification channels' secrets (notify/*.secret), the brain's model key
+                                 the notification channels' secrets (notify/*.secret), the brain's model key,
+                                 port-drivers.json, initramfs-links and appliance (small state files kept there)
   var/lib/swirlgate/history/         the confirmed configs
+  var/lib/swirlgate/confirmed.toml   the last confirmed config, what a rollback goes back to
   var/lib/swirlgate/console/swirlgate.db the console's accounts, tokens and audit log — copied through
                                  SQLite's backup API, so a write in progress never tears it
+  var/lib/swirlgate/console/tls.crt, tls.key; var/lib/swirlgate/console-keys/selfsigned.crt, selfsigned.key
+                                 the console's certificate and its private key: a paired brain pins that key,
+                                 so a restored box must serve the same one
 Not in it: /run (rendered from swirlgate.toml), the blocklist caches (downloaded again), leases.
 
 The archive holds secrets: it is written 0600, root-owned, and the directory is the admin's to
@@ -22,6 +27,8 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+
+from swirlgate import safefs
 
 PATH = Path("/run/swirlgate/backup.json")          # rendered by modules/backup.py when [backup] is set
 PREFIX = "swirlgate-"
@@ -41,6 +48,13 @@ def _add_tree(tar: tarfile.TarFile, root: Path, rel: str) -> None:
         tar.add(src, arcname=rel, recursive=True)
 
 
+# The console's certificate files next to its database (swirlgate/console_cert.py). Named one by one: the
+# directory also holds the database's journal files, which the backup API image replaces.
+CONSOLE_TLS = ("tls.crt", "tls.key", "selfsigned.crt", "selfsigned.key")
+# The saved install-time pair lives where only root can write (swirlgate/console_cert.py KEEP_DIR).
+KEPT_TLS = ("selfsigned.crt", "selfsigned.key")
+
+
 def _db_bytes(db: Path) -> bytes:
     """The console database as one consistent image, never touching a disk: SQLite's backup API into
     memory, then serialised. A write in progress never tears it."""
@@ -58,18 +72,37 @@ def _write(tar: tarfile.TarFile, root: Path) -> None:
     """The archive's members: the one place that decides what a backup holds (CLI, nightly, console)."""
     _add_tree(tar, root, "etc/swirlgate")
     _add_tree(tar, root, "var/lib/swirlgate/history")
+    _add_tree(tar, root, "var/lib/swirlgate/confirmed.toml")
     db = root / "var/lib/swirlgate/console/swirlgate.db"
-    if db.exists():
+    if safefs.is_plain(db):            # the console's user writes that directory: a link there is not followed
         image = _db_bytes(db)
         info = tarfile.TarInfo("var/lib/swirlgate/console/swirlgate.db")
         st = db.stat()
         info.size, info.mtime = len(image), int(time.time())
         info.uid, info.gid, info.mode = st.st_uid, st.st_gid, st.st_mode & 0o7777
         tar.addfile(info, io.BytesIO(image))
+    for n in CONSOLE_TLS:
+        if safefs.is_plain(root / f"var/lib/swirlgate/console/{n}"):
+            _add_tree(tar, root, f"var/lib/swirlgate/console/{n}")
+    for n in KEPT_TLS:
+        _add_tree(tar, root, f"var/lib/swirlgate/console-keys/{n}")
     meta = json.dumps({"made": int(time.time()), "host": socket.gethostname()}).encode()
     info = tarfile.TarInfo("swirlgate-backup.json")
     info.size, info.mtime, info.mode = len(meta), int(time.time()), 0o600
     tar.addfile(info, io.BytesIO(meta))
+
+
+def after_restore(root: Path, members: list[str]) -> bool:
+    """The step after extracting an archive over a box: a restore is the owner's choice of config, so what a rollback
+    returns to must be the restored file. An archive made by a version that kept no confirmed copy brings none, and the
+    box's own copy (of the config it ran before the restore) would stay next to the restored /etc; it is removed, and the
+    rule for a box with no copy (swirlgate/apply.py `_basis`) takes the restored file. Returns whether it was removed."""
+    if "var/lib/swirlgate/confirmed.toml" in members or "./var/lib/swirlgate/confirmed.toml" in members:
+        return False
+    copy = root / "var/lib/swirlgate/confirmed.toml"
+    existed = copy.exists()
+    copy.unlink(missing_ok=True)
+    return existed
 
 
 def make(root: Path, out: Path) -> Path:
@@ -131,7 +164,7 @@ def prune(directory: Path, host: str, keep: int) -> list[Path]:
     '.' and '-' (`my_host`, `my-host`) share one name, and so one set of archives."""
     parts = {safe_host(host), host} - {""}
     pat = re.compile(rf"^{re.escape(PREFIX)}(?:{'|'.join(re.escape(x) for x in sorted(parts))})"
-                     rf"-(\d{{8}}-\d{{6}}){re.escape(SUFFIX)}$")
+                     rf"-(\d{{8}}-\d{{6}}){re.escape(SUFFIX)}\Z")
     found = [(m.group(1), p) for p in directory.iterdir() if p.is_file() and (m := pat.match(p.name))]
     mine = [p for _, p in sorted(found, key=lambda t: (t[0], t[1].name))]
     gone = mine[:-keep] if len(mine) > keep else []

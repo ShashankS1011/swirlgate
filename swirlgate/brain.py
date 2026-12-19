@@ -36,7 +36,6 @@ import hashlib
 import hmac
 import ipaddress
 import json
-import os
 import re
 import secrets
 import socket
@@ -47,13 +46,13 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from swirlgate import audit, brain_reports, config, mcp_tokens, notify
+from swirlgate import actions, audit, brain_reports, config, fsio, mcp_tokens, notify
 from swirlgate.mcp_tokens import Client
 from swirlgate.setup_code import ALPHABET
 
 PREFIX = "swirlgate_brain_"
-NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
-VERSION_RE = re.compile(r"^[ -~]{0,32}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}\Z")
+VERSION_RE = re.compile(r"^[ -~]{0,32}\Z")
 CODE_KEY = "brain_pair_code"
 CODE_TTL = 10 * 60               # seconds
 MAX_TRIES = 5
@@ -91,7 +90,9 @@ class Throttle:
 
     def allow(self, key: str, limit: int, now: float, window: float = 60.0) -> bool:
         with self._lock:
-            hits = [t for t in self._at.get(key, []) if now - t < window]
+            # A hit dated after now (the clock was set back since) counts from now: a brake holds for its window, not
+            # until the date comes.
+            hits = [min(t, now) for t in self._at.get(key, []) if now - t < window]
             ok = len(hits) < limit
             if ok:
                 hits.append(now)
@@ -515,8 +516,9 @@ def _mode_changes_told(conn: sqlite3.Connection, actor: str) -> tuple[int, int]:
     every other change). Told apart by the "old → new" head the firewall writes (a renewal has old == new),
     never by the brain's reason, which could end in "(renewed)" to hide a change."""
     entries = others = 0
-    for (detail,) in conn.execute("SELECT detail FROM audit WHERE actor = ? AND action = 'brain.mode' AND at > ?",
-                                  (actor, int(time.time()) - 3600)):
+    now = int(time.time())          # a row dated after now is of a clock set back since: it is not in the last hour
+    for (detail,) in conn.execute("SELECT detail FROM audit WHERE actor = ? AND action = 'brain.mode' AND at > ? "
+                                  "AND at <= ?", (actor, now - 3600, now + actions.SLACK)):
         old, _, rest = str(detail).partition(" → ")
         new = rest.split(" — ", 1)[0]
         if new != old:
@@ -592,12 +594,7 @@ def wake_file(state_dir: Path | None = None) -> Path:
 def request_wake(mac: str, state_dir: Path | None = None) -> None:
     """Ask swirlgate-brain-wake.service (through its .path unit) to wake `mac`: the MAC in a file, atomically.
     The console and the watch have no network of their own to send it with."""
-    path = wake_file(state_dir)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
-    with os.fdopen(fd, "w") as f:
-        f.write(mac.lower() + "\n")
-    os.replace(tmp, path)
+    fsio.atomic_write(wake_file(state_dir), mac.lower() + "\n", mode=0o640)
 
 
 def magic_packet(mac: str) -> bytes:

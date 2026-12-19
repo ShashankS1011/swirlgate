@@ -3,7 +3,7 @@
 How the project's packages get from a build to `apt.swirlgate.org`, who holds what, and what to do when it
 goes wrong. The tool: `tools/apt-repo.sh`
 (`tools/apt-repo.sh` with no verb prints its usage). User-facing text: `docs/guides/updates.md`,
-`docs/install.md`, `docs/guides/brain.md`.
+`docs/install.md`, `docs/guides/brain-install.md`.
 
 ## Two machines
 
@@ -14,8 +14,8 @@ goes wrong. The tool: `tools/apt-repo.sh`
 | never holds | the signing key, the R2 token | — |
 
 The signing key must stay out of reach of whatever runs on the build machine; that is the whole point
-of the split. The signing machine needs a checkout of the repository (for the script and
-`packaging/apt/swirlgate.gpg`) and only these packages: `sudo apt install apt-utils gnupg gpgv rclone
+of the split. The signing machine needs the script, `packaging/apt/swirlgate.gpg` and `packaging/apt/index.html` (a git checkout is one way; a plain
+copy of those three paths in the layout below is enough) and only these packages: `sudo apt install apt-utils gnupg gpgv rclone
 xz-utils curl` (dpkg, coreutils and util-linux are on every Debian). The script names the package to
 install when a tool is missing.
 
@@ -26,10 +26,18 @@ pulling from the signing machine (`scp build:…`); the build machine needs no w
 
 ## Setup on the signing machine (once)
 
+The script finds the trust anchor next to itself: it must run as `<dir>/tools/apt-repo.sh` with
+`<dir>/packaging/apt/swirlgate.gpg` in place (`SWIRLGATE_APT_PUBKEY` names another path). A git checkout gives
+that, and so does the repository's source archive of the commit being released, which needs no git. Take it
+from the repository itself, not from the build machine: the archive key and the script that signs are what the
+split keeps out of the build machine's reach. `<dir>` below is `~/swirlgate-apt-src`. While the repository is private the URL needs a token; use a
+checkout, or `gh api repos/swirlgate/swirlgate/tarball/<commit>` in its place.
+
 ```
-git clone https://github.com/swirlgate/swirlgate.git ~/src/swirlgate
+mkdir -p ~/swirlgate-apt-src && curl -fsSL https://github.com/swirlgate/swirlgate/archive/<commit>.tar.gz \
+    | tar -xz --strip-components=1 -C ~/swirlgate-apt-src
 mkdir -p ~/.config/swirlgate
-cp ~/src/swirlgate/tools/apt-repo.env.example ~/.config/swirlgate/apt-repo.env
+cp ~/swirlgate-apt-src/tools/apt-repo.env.example ~/.config/swirlgate/apt-repo.env
 $EDITOR ~/.config/swirlgate/apt-repo.env        # SWIRLGATE_APT_KEY=<fingerprint>, SWIRLGATE_APT_REMOTE=swirlgate-apt:swirlgate-apt
 ```
 
@@ -47,7 +55,7 @@ every write verb pulls first, and `upload` refuses when the bucket changed under
 - `packaging/apt/swirlgate.gpg` is the trust anchor: binary, exactly one key. The script signs only when
   `SWIRLGATE_APT_KEY` is that key (primary or a subkey of it) and keeps a signature only when `gpgv` checks it
   against that file alone. A subkey the file does not carry is refused.
-- The fingerprint is published in `docs/install.md`, `docs/guides/brain.md`, `SECURITY.md`, every
+- The fingerprint is published in `docs/install.md`, `docs/guides/brain-install.md`, `SECURITY.md`, every
   release's notes, and one of the maintainer's public profiles.
 
 ## Maintainer steps
@@ -65,7 +73,7 @@ gpg -K "$FPR"                                                               # mu
 gpg --export "$FPR" > swirlgate.gpg                                         # binary; hand it and $FPR to the agent
 ```
 The agent commits `swirlgate.gpg` as `packaging/apt/swirlgate.gpg` with the fingerprint in the docs;
-`git pull` on the signing machine before the first `add`.
+bring the signing machine's copy of the repository up to that commit before the first `add`.
 
 **O2. Cloudflare** (~40 min; the `swirlgate.org` zone is in the maintainer's account):
 1. R2 → Create bucket `swirlgate-apt`. Settings → Public access → Custom Domains → Connect Domain
@@ -112,7 +120,8 @@ tools/apt-repo.sh sums dist/swirlgate_<v>_all.deb dist/swirlagent_<v>_all.deb   
 # signing machine
 mkdir -p ~/swirlgate-debs/<v> && cd ~/swirlgate-debs/<v>
 scp build:<checkout>/dist/swirlgate_<v>_all.deb build:<checkout>/dist/swirlagent_<v>_all.deb build:<checkout>/dist/SHA256SUMS .
-cd ~/src/swirlgate && git pull
+# refresh the script from the commit being released first (the archive step above, with that commit)
+cd ~/swirlgate-apt-src
 tools/apt-repo.sh add testing ~/swirlgate-debs/<v>/swirlgate_<v>_all.deb ~/swirlgate-debs/<v>/swirlagent_<v>_all.deb
 tools/apt-repo.sh verify local
 tools/apt-repo.sh upload
@@ -174,12 +183,31 @@ uploader for such a registry.
 
 `upload` checks the whole tree first (signatures against `packaging/apt/swirlgate.gpg`, every index by name
 and by hash, every listed package's size and SHA256), refuses when the bucket's `InRelease` is not the one
-this tree was built on, and then copies in six steps: pool → `swirlgate.gpg` → by-hash → `Packages*` →
-`Release` + `Release.gpg` → `InRelease`. Pool and by-hash files are `--immutable` (a different file under
+this tree was built on, and then copies in six steps: pool → `swirlgate.gpg` (and, right after it, the landing
+page, see below) → by-hash → `Packages*` → `Release` + `Release.gpg` → `InRelease`. Pool and by-hash files are `--immutable` (a different file under
 the same name fails the upload). A reader at any moment gets an `InRelease` whose by-hash files and
 packages are already there. An upload that dies halfway leaves the old `InRelease` in place: run it
 again. At the end it fetches `https://apt.swirlgate.org/dists/*/InRelease` and fails (exit 2) when the CDN
 serves an old one: purge the cache, or fix the cache rule (O2.5).
+
+## The landing page
+
+The root of `apt.swirlgate.org` shows a small page (what the address is, how to add the repository, the key's
+fingerprint). Its source is `packaging/apt/index.html`, beside the key file; it holds `@FINGERPRINT@` where the
+fingerprint goes, and the tool fills in the primary key's fingerprint from `swirlgate.gpg`, so it is never typed
+twice. Every write (`add`, `promote`, `refresh`, `rollback`) and `upload` render it into the tree as `index.html`;
+`upload` sends it as `text/html; charset=utf-8` right after the key and replaces whatever page is in the bucket,
+also one put there by hand. `SWIRLGATE_APT_INDEX` names another source.
+
+`verify local` and `status` accept exactly one file at the root of the tree besides `dists/`, `pool/` and
+`swirlgate.gpg`: `index.html`. Any other name fails both, and `upload` refuses to go on. A page that is not the one the
+source makes is accepted with a note (the next upload replaces it).
+
+The storage does not serve a directory index, so `https://apt.swirlgate.org/` alone answers an error: the page
+needs a rewrite rule at the CDN, once. Rules → Transform Rules → Rewrite URL → Create, name `apt landing page`: when
+`(http.host eq "apt.swirlgate.org" and http.request.uri.path eq "/")`, rewrite the path to the static value
+`/index.html`. Check it with `curl -sI https://apt.swirlgate.org/` → `200`, `content-type: text/html`; the rule must
+not touch `/dists/` or `/pool/`.
 
 ## Go-live checklist (in order)
 

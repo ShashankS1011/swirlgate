@@ -174,7 +174,7 @@ def test_the_page_shows_the_form_the_warning(env):
     client, csrf, *_ = env
     page = client.get("/backup").text
     assert 'action="/backup/download"' in page and 'name="password"' in page
-    assert "Download a backup" in page and "WireGuard private keys" in page and "brain" not in page.lower() and "javascript" not in page.lower()
+    assert "Download a backup" in page and "WireGuard keys" in page and "brain" not in page.lower() and "javascript" not in page.lower()
     assert "<script" not in page
 
 

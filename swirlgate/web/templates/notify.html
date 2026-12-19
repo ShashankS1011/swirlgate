@@ -4,9 +4,9 @@
 {% block title %}{% trans %}Notifications · swirlgate{% endtrans %}{% endblock %}
 {% block main %}
 <h1>{% trans %}Notifications{% endtrans %}</h1>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
-{% if notice %}<p class="ok">{{ notice }}</p>{% endif %}
-<p class="muted">{% trans %}These are the channels swirlgate tells its owner things through: a Telegram chat, or a webhook of your own. A message waits in a spool until a channel takes it, and the sender runs on its own, without an apply. A channel's secret — a Telegram bot token, or a webhook's optional bearer token — is not in the config: it is stored on this box, is never in a backup listing, and this page never shows it back. The channels themselves are staged; they start with the next apply.{% endtrans %}</p>
+{% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
+{% if notice %}<p class="ok">{{ gettext(notice) }}</p>{% endif %}
+<p class="muted">{% trans %}Channels swirlgate notifies you through: a Telegram chat or a webhook of your own. A channel's secret (bot token or optional bearer token) is stored on this box, never in the config or a backup listing, and is never shown again. The channels are staged and start with the next apply.{% endtrans %}</p>
 {% if state %}
 <p>{% trans waiting=state.spool %}The spool holds {{ waiting }} message(s) now.{% endtrans %}
 {% if state.spool_dropped %}{% trans dropped=state.spool_dropped %}{{ dropped }} message(s) were dropped because the spool was full.{% endtrans %}{% endif %}</p>
@@ -40,6 +40,7 @@
     <td colspan="8">
       <form method="post" action="/notifications/{{ c.name }}/edit" class="row">
         <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="was" value="{{ c | was }}">
         <select name="kind" title="{% trans %}Kind{% endtrans %}">
           <option value="telegram"{% if c.kind == "telegram" %} selected{% endif %}>telegram</option>
           <option value="webhook"{% if c.kind == "webhook" %} selected{% endif %}>webhook</option>
@@ -51,18 +52,22 @@
         </select>
         <label class="check"><input type="checkbox" name="enabled" value="on"{% if c.enabled %} checked{% endif %}> {% trans %}on{% endtrans %}</label>
         <span class="row">{% for e in events %}<label class="check"><input type="checkbox" name="events" value="{{ e }}"{% if e in c.events %} checked{% endif %}> {{ e }}</label>{% endfor %}
+        <input type="password" name="secret" autocomplete="new-password" maxlength="256" placeholder="{% trans %}new secret (optional){% endtrans %}" title="{% trans %}Secret: leave empty to keep the stored one{% endtrans %}">
         <button class="small">{% trans %}Save{% endtrans %}</button></span>
       </form>
-      <form method="post" action="/notifications/{{ c.name }}/secret" class="row">
+      <div class="actions">
+      <form method="post" action="/notifications/{{ c.name }}/secret" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <input type="password" name="secret" autocomplete="off" placeholder="{% trans %}secret{% endtrans %}" required>
+        <input type="password" name="secret" autocomplete="new-password" placeholder="{% trans %}secret{% endtrans %}" required>
         <button class="small">{% if st.secret %}{% trans %}Replace secret{% endtrans %}{% else %}{% trans %}Set secret{% endtrans %}{% endif %}</button>
       </form>
-      {% if st.secret %}<form method="post" action="/notifications/{{ c.name }}/secret/remove" class="row">
+      {% if st.secret %}<form method="post" action="/notifications/{{ c.name }}/secret/remove" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <button class="small">{% trans %}Remove secret{% endtrans %}</button>
       </form>{% endif %}
-      <p class="help">{% trans name=c.name %}The secret is stored on this box right away (root only, <code>/etc/swirlgate/notify/{{ name }}.secret</code>), never in the config, its history or a page, and never shown back. A channel that is only staged has nowhere to store it yet: apply it first.{% endtrans %}</p>
+      </div>
+      <p class="help">{% trans name=c.name %}The secret is stored on this box right away (root only, <code>/etc/swirlgate/notify/{{ name }}.secret</code>), never in the config, its history or a page, and never shown back. A channel that is only staged takes its secret too: the channel starts with the next apply, and the secret is removed again if the channel never does.{% endtrans %}</p>
+      <p class="help">{% trans %}Leave the secret in the Save form empty to keep the stored one. A new one replaces it as soon as you press Save, and a discard or a rollback does not bring the old one back.{% endtrans %}</p>
     </td>
   </tr>
   {% endif %}
@@ -80,6 +85,8 @@
   <label>{% trans %}Chat id (telegram only){% endtrans %} <input name="chat" placeholder="-100200300"></label>
   <label>{% trans %}URL (webhook only){% endtrans %} <input name="url" placeholder="https://example.net/hook"></label>
   <label>{% trans %}Lowest severity{% endtrans %} <select name="min_severity">{% for s in severities %}<option value="{{ s }}">{{ s }}</option>{% endfor %}</select></label>
+  <label>{% trans %}Secret (bot token or bearer token, optional){% endtrans %} <input type="password" name="secret" autocomplete="new-password" maxlength="256"></label>
+  <p class="help">{% trans %}The secret is stored on this box as soon as you send this form (root only), never in the config, its history, a backup listing or a page, and never shown back. The channel itself waits for Apply. If the change is discarded or rolled back, the secret is removed with it.{% endtrans %}</p>
   <p class="help">{% trans %}Messages can contain device names and addresses, and they are delivered by Telegram's servers.{% endtrans %}</p>
   <p class="help">{% trans %}http:// is accepted only for a private address (a box on your own network); anything else needs https://.{% endtrans %}</p>
   <p>{% trans %}Message classes:{% endtrans %}

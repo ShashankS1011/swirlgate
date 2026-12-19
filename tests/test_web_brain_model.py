@@ -24,8 +24,8 @@ def post_model(admin, **data):
 
 
 def spans(html):
-    """The household groups the confirmation lists, in page order."""
-    return re.findall(r'<span class="household" data-group="(\w+)">', html)
+    """The activity groups the confirmation lists, in page order."""
+    return re.findall(r'<span class="activity" data-group="(\w+)">', html)
 
 
 def test_the_model_section_with_no_model_offers_the_form(brain_env):
@@ -75,7 +75,7 @@ def test_an_external_model_without_the_confirmation_is_not_staged(brain_env):
     assert 'id="confirm-external"' not in admin.get("/brain").text
 
 
-def test_the_confirmation_lists_exactly_the_granted_household_groups_per_mode(brain_env):
+def test_the_confirmation_lists_exactly_the_granted_activity_groups_per_mode(brain_env):
     admin, bc, conn, sent = brain_env
     stage = admin.app.state.staging
     ticked = {"management": ["health", "notify"], "monitoring": ["health", "dns"], "defense": ["alerts", "traffic", "block"]}
@@ -88,14 +88,14 @@ def test_the_confirmation_lists_exactly_the_granted_household_groups_per_mode(br
     assert "device names and addresses" not in page
     mode_lines = re.findall(r"<li><strong>(\w+)</strong>:", page)
     assert mode_lines == ["management", "monitoring", "defense"]
-    assert "comes back from there too" in page                       # what the model answers
+    assert "what the brain asks the model goes to that provider" in page
 
 
-def test_the_confirmation_with_every_household_group_granted(brain_env):
+def test_the_confirmation_with_every_activity_group_granted(brain_env):
     admin, bc, conn, sent = brain_env                                      # the grants: monitoring and defense hold all three
     page = post_model(admin, **HOSTED).text
     assert spans(page) == ["devices", "dns", "traffic"] * 2
-    assert 'data-group="devices">device names and addresses</span>, <span class="household" data-group="dns">' in page
+    assert 'data-group="devices">device names and addresses</span>, <span class="activity" data-group="dns">' in page
 
 
 def test_with_no_grants_the_confirmation_says_nothing_is_read(env):
@@ -213,14 +213,22 @@ def apply_model(admin, fields):
 
 # --- the key form -----------------------------------------------------------------------------------------
 
-def test_the_key_form_waits_for_the_model_to_be_applied(brain_env):
+def test_the_key_form_takes_a_key_for_a_model_that_is_only_staged(brain_env):
     admin, bc, conn, sent = brain_env
     post_model(admin, **LOCAL)
     page = admin.get("/brain").text
-    assert "Apply the model first" in page and "Set key" not in page
+    assert "Set key" in page and "Apply the model first" not in page
     priv = admin.app.state.staging.priv
     r = admin.post("/brain/model/key", data={"csrf": csrf_of(admin), "key": KEY})
-    assert r.status_code == 400 and "apply the model first" in r.text
+    assert r.status_code == 200 and "the key is stored on this box" in r.text and KEY not in r.text
+    assert priv.inputs[-1] == ("brain-model-key", KEY + "\n")
+
+
+def test_the_key_form_refuses_a_key_when_no_model_is_staged(brain_env):
+    admin, bc, conn, sent = brain_env
+    priv = admin.app.state.staging.priv
+    r = admin.post("/brain/model/key", data={"csrf": csrf_of(admin), "key": KEY})
+    assert r.status_code == 400 and "set the model first" in r.text
     assert "brain-model-key" not in str(priv.calls) and KEY not in r.text
 
 
@@ -279,7 +287,7 @@ def grants_form(admin, ticked, **extra):
 NARROW = {"management": ["health"], "monitoring": ["health"], "defense": ["health"]}
 
 
-def test_granting_household_data_to_an_external_model_shows_the_list_first(brain_env):
+def test_granting_activity_data_to_an_external_model_shows_the_list_first(brain_env):
     admin, bc, conn, sent = brain_env
     stage = admin.app.state.staging
     grants_form(admin, NARROW)
@@ -296,12 +304,12 @@ def test_granting_household_data_to_an_external_model_shows_the_list_first(brain
     assert stage.load()[0].brain.grants.monitoring == ["health", "devices", "dns"]
 
 
-def test_a_grant_that_adds_no_household_data_or_a_local_model_needs_no_confirmation(brain_env):
+def test_a_grant_that_adds_no_activity_data_or_a_local_model_needs_no_confirmation(brain_env):
     admin, bc, conn, sent = brain_env
     grants_form(admin, NARROW)
     post_model(admin, **HOSTED, confirm="on")
     assert grants_form(admin, {**NARROW, "management": ["health", "config", "notify"]}).status_code == 303
-    # ... and household data already granted before is not asked again
+    # ... and activity data already granted before is not asked again
     assert grants_form(admin, {**NARROW, "monitoring": ["health", "traffic"]}, confirm_external="on").status_code == 303
     assert grants_form(admin, {**NARROW, "monitoring": ["health", "traffic"], "defense": ["health", "block"]}).status_code == 303
     admin.post("/brain/model/remove", data={"csrf": csrf_of(admin)})

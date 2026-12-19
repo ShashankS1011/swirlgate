@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from swirlgate import db, notify, priv, privsock
+from swirlgate import actions, db, notify, priv, privsock
 from swirlgate.apply import Paths
 from tests.conftest import EXAMPLE
 
@@ -245,6 +245,7 @@ def test_an_action_that_ended_by_itself_announces_nothing(box, capsys):
     call(box, Nft(), "action-add", stdin=add_req(), capsys=capsys)
     conn = db.connect()
     conn.execute("UPDATE actions SET expires_at = 1")
+    conn.execute("DELETE FROM settings WHERE key = ?", (actions.CLOCK_KEY,))        # no look has seen it: its own end counts
     conn.close()
     code, out = call(box, Nft(), "action-release", "1", capsys=capsys)
     assert code == 2 and "ended by itself" in out["error"]
@@ -332,3 +333,57 @@ def test_the_helper_writes_the_netdev_table_too_when_the_ruleset_has_it(box, cap
     assert call(box, run, "action-release", "1", stdin="carol\n", capsys=capsys)[0] == 0
     assert run.scripts == ["delete element inet swirlgate act_isolate { 02:00:00:aa:bb:cc }\n"
                            "delete element netdev swirlgate act_isolate { 02:00:00:aa:bb:cc }\n"]
+
+
+# --- a protected list that is applied but not confirmed yet --------------------------------------------
+
+def _on_trial(box, protected: str | None):
+    """A change waiting for its confirmation: the running config as it is, the change's own `[actions]`."""
+    extra = f'\n[actions]\nprotected = [{protected}]\n' if protected is not None else ""
+    box.pending.parent.mkdir(parents=True, exist_ok=True)
+    box.state_file.parent.mkdir(parents=True, exist_ok=True)
+    box.pending.write_text(EXAMPLE.read_text() + extra)
+    box.state_file.write_text(json.dumps({"state": "pending"}))
+
+
+def test_a_target_protected_on_trial_is_refused_at_once(box, capsys):
+    _on_trial(box, '"203.0.113.7"')
+    code, out = call(box, Nft(), "action-add", stdin=add_req(), capsys=capsys)
+    assert code == 2 and "[actions] protected" in out["error"] and "on trial" in out["error"]
+
+
+def test_a_target_whose_protection_is_removed_on_trial_stays_protected_until_the_confirm(box, capsys):
+    box.running.write_text(EXAMPLE.read_text() + '\n[actions]\nprotected = ["203.0.113.7"]\n')
+    _on_trial(box, None)
+    code, out = call(box, Nft(), "action-add", stdin=add_req(), capsys=capsys)
+    assert code == 2 and "[actions] protected" in out["error"] and "on trial" not in out["error"]
+
+
+def test_a_rollback_ends_the_protection_that_was_only_on_trial(box, capsys):
+    _on_trial(box, '"203.0.113.7"')
+    box.pending.unlink()
+    box.state_file.write_text(json.dumps({"state": "idle"}))
+    code, out = call(box, Nft(), "action-add", stdin=add_req(), capsys=capsys)
+    assert code == 0 and out["action"]["target"] == "203.0.113.7"
+
+
+def test_a_pending_file_left_after_the_state_went_idle_protects_nothing(box, capsys):
+    _on_trial(box, '"203.0.113.7"')
+    box.state_file.write_text(json.dumps({"state": "idle"}))
+    code, _ = call(box, Nft(), "action-add", stdin=add_req(), capsys=capsys)
+    assert code == 0
+
+
+def test_a_forced_request_still_goes_past_a_protection_on_trial(box, capsys):
+    _on_trial(box, '"203.0.113.7"')
+    code, _ = call(box, Nft(), "action-add", stdin=add_req(force=True), capsys=capsys)
+    assert code == 0
+
+
+def test_a_confirm_makes_the_protection_the_running_one(box, capsys):
+    _on_trial(box, '"203.0.113.7"')
+    box.running.write_text(box.pending.read_text())
+    box.pending.unlink()
+    box.state_file.write_text(json.dumps({"state": "idle"}))
+    code, out = call(box, Nft(), "action-add", stdin=add_req(), capsys=capsys)
+    assert code == 2 and "on trial" not in out["error"]

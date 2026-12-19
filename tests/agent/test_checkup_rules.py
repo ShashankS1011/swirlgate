@@ -133,10 +133,23 @@ def test_timed_actions_running_are_counted_as_info():
     assert f["actions.live"].severity == "info" and f["actions.live"].title.startswith("2 timed")
 
 
-def test_a_mode_other_than_management_is_info_with_since_and_why():
-    f = found(mode_get=lambda d: d.update(mode="monitoring", reason="watching a scan", by="brain:b1"))
+def test_a_mode_other_than_management_is_info_with_how_long_and_why():
+    f = found(mode_get=lambda d: d.update(mode="monitoring", reason="watching a scan", by="brain:b1",
+                                          now="2026-11-26T10:30:00Z"))
     m = f["mode.monitoring"]
-    assert m.severity == "info" and "2026-11-26" in m.detail and "watching a scan" in m.detail
+    assert m.severity == "info" and "for 30 min" in m.detail and "watching a scan" in m.detail
+    assert "2026" not in m.detail and "2026" not in m.model_detail
+
+
+def test_the_mode_never_prints_a_clock_time_even_when_the_firewalls_clock_is_a_year_ahead():
+    f = found(mode_get=lambda d: d.update(mode="defense", since="2027-11-26T10:00:00Z", now="2027-11-26T10:05:00Z"))
+    assert "for 5 min" in f["mode.defense"].detail and "2027" not in f["mode.defense"].detail
+
+
+def test_the_mode_says_nothing_of_time_when_the_firewall_gives_no_clock_or_the_order_is_wrong():
+    for edit in (dict(), dict(now="2026-11-26T09:00:00Z")):
+        f = found(mode_get=lambda d: d.update(mode="monitoring", **edit))
+        assert "for " not in f["mode.monitoring"].detail and "2026" not in f["mode.monitoring"].detail
 
 
 def test_a_tool_that_is_not_granted_becomes_a_note_and_the_rest_goes_on():

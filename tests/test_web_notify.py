@@ -13,7 +13,7 @@ a string of the right shape and nothing more.
 import re
 from pathlib import Path
 
-from tests.web_util import PASSWORD, env, viewer  # noqa: F401,E402
+from tests.web_util import PASSWORD, env, viewer, was  # noqa: F401,E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -95,7 +95,7 @@ def test_edit_and_delete_stage(env):
     client, csrf, stage, priv, _ = env
     _stage_channels(stage, priv)
     r = client.post("/notifications/phone/edit", data={
-        "csrf": csrf, "kind": "telegram", "chat": "100200300", "url": "",
+        "csrf": csrf, "was": was(stage, "notify", "phone"), "kind": "telegram", "chat": "100200300", "url": "",
         "min_severity": "urgent", "events": ["brain"], "enabled": ""}, follow_redirects=False)
     assert r.status_code == 303, r.text
     phone = next(c for c in stage.load()[0].notify if c.name == "phone")
@@ -103,7 +103,7 @@ def test_edit_and_delete_stage(env):
         ("100200300", "urgent", ["brain"], False)
     # kind webhook: the chat field goes, the url belongs
     r = client.post("/notifications/hook/edit", data={
-        "csrf": csrf, "kind": "webhook", "chat": "100200300", "url": "https://example.net/other",
+        "csrf": csrf, "was": was(stage, "notify", "hook"), "kind": "webhook", "chat": "100200300", "url": "https://example.net/other",
         "min_severity": "warn", "events": ["system"], "enabled": "on"}, follow_redirects=False)
     assert r.status_code == 303, r.text
     hook = next(c for c in stage.load()[0].notify if c.name == "hook")
@@ -293,7 +293,26 @@ def test_a_tr_user_reads_the_page_in_turkish(env, tmp_path, monkeypatch):
     page = client.get("/notifications").text
     assert "<h1>Bildirimler</h1>" in page and "<h1>Notifications</h1>" not in page
     assert ">Sil<" in page and ">Ekle<" in page and ">Kaydet<" in page
-    assert "Kanal</th>" in page and "Gizli anahtar</th>" in page
+    assert "Kanal</th>" in page and "Sır</th>" in page
     assert "Son hata</th>" in page and "Son başarı</th>" in page
     assert "Telegram'ın sunucuları" in page
     assert "notify-secret" not in page and "notify-test" not in page   # the verbs are not words on the page
+
+
+def test_two_tabs_cannot_overwrite_a_channel(env):
+    client, csrf, stage, priv, _ = env
+    _stage_channels(stage, priv)
+    opened = was(stage, "notify", "phone")                       # both tabs opened the form here
+    mine = {"csrf": csrf, "was": opened, "kind": "telegram", "chat": "100200300", "min_severity": "urgent",
+            "events": ["brain"], "enabled": "on"}
+    assert client.post("/notifications/phone/edit", data=mine, follow_redirects=False).status_code == 303
+    r = client.post("/notifications/phone/edit", data={**mine, "min_severity": "info"})
+    assert r.status_code == 400 and "changed since the page was loaded" in r.text
+    assert next(c for c in stage.load()[0].notify if c.name == "phone").min_severity == "urgent"
+    assert client.post("/notifications/phone/edit", data={**mine, "was": ""}).status_code == 400
+
+
+def test_the_edit_forms_carry_the_digest(env):
+    client, csrf, stage, priv, _ = env
+    _stage_channels(stage, priv)
+    assert f'name="was" value="{was(stage, "notify", "phone")}"' in client.get("/notifications").text

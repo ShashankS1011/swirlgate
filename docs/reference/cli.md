@@ -6,7 +6,7 @@
 
 ## `validate`
 
-Check a config: the file's own rules and every module's, judged against the running config as apply judges it (default /etc/swirlgate/swirlgate.toml)
+Check a config: the file's own rules and every module's, judged against the running config as apply judges it (default /etc/swirlgate/swirlgate.toml); a port whose MAC no NIC of this machine carries is a warning, not a refusal
 
 ```
 swirlgate validate [-h] [file]
@@ -26,22 +26,25 @@ swirlgate render [-h] [file]
 
 ## `ports`
 
-The ports, the network each is in, its zone and link state
+The ports the config names (MAC, network, zone, link) and, below them, the wired NICs it does not; with no config, the wired NICs alone
 
 ```
-swirlgate ports [-h]
+swirlgate ports [-h] [--json]
 ```
+
+- `--json`: The same, as JSON
 
 ## `apply`
 
 (root) Apply FILE; confirm within the window or it is rolled back
 
 ```
-swirlgate apply [-h] [--window WINDOW] file
+swirlgate apply [-h] [--window WINDOW] [--allow-unmatched-ports] file
 ```
 
 - `file`
 - `--window`: Seconds to confirm
+- `--allow-unmatched-ports`: Apply even when no [[port]] of the file is a wired NIC of this machine (without it that is refused: the file was made for another machine); a port that is missing while others are here only warns
 
 ## `confirm`
 
@@ -51,9 +54,20 @@ swirlgate apply [-h] [--window WINDOW] file
 swirlgate confirm [-h]
 ```
 
+## `config`
+
+(root) `repair`: rewrite the config in /etc in its plain form (a line break around a value, 9.0 for 9, 0 for false: the forms an earlier release accepted) and name every value this version refuses, with its line; nothing is guessed
+
+```
+swirlgate config [-h] [--check] {repair}
+```
+
+- `action`
+- `--check`: Only say what would be done
+
 ## `rollback`
 
-Put the running config back while an apply waits for its confirmation (no arguments), or roll the OS back to a snapshot (N / --cancel)
+(root) Put the running config back while an apply waits for its confirmation (no arguments), or roll the OS back to a snapshot (N / --cancel)
 
 ```
 swirlgate rollback [-h] [--cancel] [--yes] [number]
@@ -61,17 +75,20 @@ swirlgate rollback [-h] [--cancel] [--yes] [number]
 
 - `number`: The snapshot to boot again instead of the current system
 - `--cancel`: Undo a staged OS rollback before the reboot
-- `--yes`: Do not ask
+- `--yes`: Do not ask (an edited file nobody applied is replaced by the confirmed text)
 
 ## `brain`
 
-(root) The brain: pair-code prints a one-time pairing code (the console's Add-ons > Brain makes the same one; needs the AI add-on); online and offline switch the paired brain as the page's switch does; status prints its state
+(root) The brain: pair-code prints a one-time pairing code (the console's Add-ons > Brain makes the same one; needs the AI add-on); online and offline switch the paired brain as the page's switch does; status prints its state; unpair deletes the pairing
 
 ```
-swirlgate brain [-h] {pair-code,online,offline,status,proxy-install}
+swirlgate brain [-h] [--limit LIMIT] [--kind {checkup,incident,digest,note}] {pair-code,online,offline,status,unpair,proxy-install,reports,report} [id]
 ```
 
-- `verb`: One of: pair-code (a pairing code, valid 10 minutes, once); online, offline (switch the paired brain, audited as cli; online also sends the Wake-on-LAN packet when [brain] wake_mac is set); status (one line: its state, since when and by whom (silent: since its last heartbeat, no one), the mode and the last heartbeat); proxy-install (squid for a direct link's update proxy, Debian's own squid.service masked first)
+- `verb`: One of: pair-code (a pairing code, valid 10 minutes, once); online, offline (switch the paired brain, audited as cli; online also sends the Wake-on-LAN packet when [brain] wake_mac is set); status (one line: its state, since when and by whom (silent: since its last heartbeat, no one), the mode and the last heartbeat); unpair (delete the pairing: the brain's token stops working, audited and notified as the page's Unpair button does; refused when nothing is paired); proxy-install (squid for a direct link's update proxy, Debian's own squid.service masked first); reports (the brain's stored reports, newest first, one line each: id, time, severity, kind, title; --limit and --kind narrow it); report ID (one report in full)
+- `id`: Report: the id `reports` printed in its first column
+- `--limit`: Reports: how many, newest first (1-200, default 20)
+- `--kind`: Reports: only this kind
 
 ## `setup-code`
 
@@ -133,6 +150,14 @@ swirlgate suricata-source-secret [-h] name
 
 - `name`: The source, as suricata-update list-sources names it (et/pro, scwx/ti)
 
+## `suricata-stats`
+
+(root) The newest inline packet counters of Suricata (ips mode) and why packets were dropped, read from its eve.json
+
+```
+swirlgate suricata-stats [-h]
+```
+
 ## `ipsec-psk`
 
 (root) Store an IPsec tunnel's pre-shared key (asked for, or read from stdin)
@@ -153,18 +178,21 @@ Print the factory config (the installer runs this)
 swirlgate factory-config [-h] [--mgmt MGMT] [--hostname HOSTNAME] [--keymap KEYMAP]
 ```
 
-- `--mgmt`: The NIC the box was installed through (only checked: it must be wired)
+- `--mgmt`: The NIC the box was installed through (only checked: it must be wired). Its current name (eth0), its MAC address, or its place in the order factory-config names the NICs in (nic0 is the first); run without it to see them
 - `--hostname`
 - `--keymap`: The keyboard layout the install was typed on (us, de, tr:f …)
 
 ## `doctor`
 
-Check the box's hardening (run as root)
+(root) Check the box's hardening; `accept CHECK` marks the warning a check has now as one you live with, `withdraw CHECK` takes that back
 
 ```
-swirlgate doctor [-h] [--json]
+swirlgate doctor [-h] [--reason REASON] [--json] [{accept,withdraw}] [check]
 ```
 
+- `verb`: Accept: a warning you have read and decided to keep (never a failing check; it stays listed, marked ACCEPT, and is a warning again when the finding changes); withdraw: list it as a warning again
+- `check`: Accept and withdraw: the check's name, as doctor prints it
+- `--reason`: Accept: why, in plain words (200 characters; shown with it)
 - `--json`
 
 ## `wg-psk`
@@ -201,11 +229,24 @@ swirlgate snapshots [-h]
 (root) Swirlgate.toml, history, secrets and accounts in one tar.gz
 
 ```
-swirlgate backup [-h] [--out OUT] [--scheduled]
+swirlgate backup [-h] [--out OUT] [--scheduled] [--after-restore FILE]
 ```
 
 - `--out`: The archive to write (default ./swirlgate-&lt;host&gt;-&lt;time&gt;.tar.gz)
 - `--scheduled`: The nightly run: into [backup] dir, keep pruned
+- `--after-restore`: After extracting FILE over the box: make the restored config what a rollback returns to when the archive (made by an older version) has no confirmed copy of its own
+
+## `addon-remove`
+
+(root) Remove an add-on; its settings and data stay unless --delete-data
+
+```
+swirlgate addon-remove [-h] [--delete-data] [--yes] name
+```
+
+- `name`: The add-on, as `swirlgate priv addons` lists it
+- `--delete-data`: Also delete the add-on's data (keys, certificates, rules, logs, databases): lists what exists, then asks
+- `--yes`: With --delete-data: do not ask
 
 ## `priv`
 

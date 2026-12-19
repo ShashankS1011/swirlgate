@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SUFFIXES = {".py", ".sh", ".toml", ".md", ".html", ".css", ".js", ".po", ".service", ".timer", ".socket",
             ".path", ".conf", ".cfg", ".rules", ".yml", ".yaml", ".nft", ".j2", ".in", ""}
 SKIP_DIRS = ("tests/fixtures/", "tests/golden/", "dev/sizing/runs/", "docs/images/", "docs/brand/",
-             "website/console/shots/", "site/", "public/")
+             "website/console/shots/", "site/", "site-box/", "public/")
 # Release notes name versions and candidates on purpose.
 SKIP_FILES = {"tests/test_tree_hygiene.py", "LICENSE"}
 SKIP_PREFIXES = ("docs/releases/",)
@@ -78,6 +78,7 @@ ALLOWED = [
     ("tests/vm/", re.compile(r"^\s+print\(")),                             # helpers the bench runs on the box: what they print is their answer
     ("dev/APT-REPOSITORY.md", re.compile(r"\bthe matrix\b")),               # the page names it (`tools/apt-repo-matrix.sh`) in the same section
     ("dev/APT-REPOSITORY.md", re.compile(r"\brc\b|~rc|<rc>", re.I)),   # the publish path for candidates
+    ("pyproject.toml", re.compile(r'^version = "')),                       # a candidate build stamps its own version here
 ]
 
 TEST_FILE = re.compile(r"^test_(?:rc\d|lab_|bench_|review_|r\d+_|b\d+_|(?!ipv[46]_|v[46]_|nic\d_)[a-z]{1,3}\d{1,3}_)")

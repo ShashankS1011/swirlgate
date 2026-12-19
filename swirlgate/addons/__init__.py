@@ -51,6 +51,15 @@ class Addon:
     builtin: bool = False
     # the console page the Add-ons list links an installed add-on to (default /<name>)
     page: str = ""
+    # Units the add-on's own package ships (not swirlgate's): stopped and cleared of a "failed" state when the
+    # package is removed, because their unit files go with it and a failed timer would keep systemd degraded.
+    package_units: tuple[str, ...] = ()
+    # Where the add-on's settings and data live (absolute paths): a plain removal never deletes them
+    # (`apt remove`, not purge; the owner's keys, certificates, rules and logs are not the add-on's to throw away)
+    # and says which of them exist on the box. "Also delete its data" deletes exactly these and nothing else, so
+    # every secret that swirlgate stores for the add-on must lie under one of them. A path that the owner writes
+    # by hand (Suricata's local rules) is deliberately not listed.
+    keeps: tuple[str, ...] = ()
 
 
 REGISTRY: dict[str, Addon] = {
@@ -65,16 +74,18 @@ REGISTRY: dict[str, Addon] = {
         # when a tunnel is applied (modules/ipsec's reload), so the unit is enabled, never started here.
         mask=(),
         units=("strongswan.service",),
+        keeps=("/etc/swirlgate/ipsec", "/etc/swanctl"),
     ),
     "suricata": Addon(
         name="suricata",
         title="Suricata",
-        summary="Signature-based intrusion detection on the networks you choose (AF_PACKET, IDS only).",
+        summary="Signature-based intrusion detection, and prevention if you choose, on the networks you pick.",
         packages=("suricata", "suricata-update"),
         mask=("suricata.service",),
         units=("swirlgate-suricata.service",),
         timers=("swirlgate-suricata-update.timer",),
         after_install=(("suricata-update", "--no-reload"),),
+        keeps=("/etc/suricata", "/var/lib/suricata", "/var/log/suricata", "/etc/swirlgate/sources/suricata"),
     ),
     "zeek": Addon(
         name="zeek",
@@ -94,6 +105,7 @@ REGISTRY: dict[str, Addon] = {
             key_fingerprint="F9FA0223B56B116C363737EF5DA57BDD6DD785CA",
         ),
         after_install=(("/usr/lib/swirlgate/zeek-setup",),),
+        keeps=("/opt/zeek",),
     ),
     "crowdsec": Addon(
         name="crowdsec",
@@ -121,6 +133,8 @@ REGISTRY: dict[str, Addon] = {
         # the postinst registers with the Central API unless told not to; swirlgate registers only when
         # [crowdsec] community is share or receive (swirlgate/crowdsec_sync.py)
         debconf=("crowdsec crowdsec/capi boolean false",),
+        package_units=("crowdsec-hubupdate.timer", "crowdsec-hubupdate.service"),
+        keeps=("/etc/crowdsec", "/var/lib/crowdsec", "/etc/swirlgate/sources/crowdsec"),
     ),
     "openvpn": Addon(
         name="openvpn",
@@ -131,6 +145,7 @@ REGISTRY: dict[str, Addon] = {
         # on /run/swirlgate/openvpn/server.conf (swirlgate/modules/openvpn.py)
         mask=("openvpn.service",),
         units=("swirlgate-openvpn.service",),
+        keeps=("/etc/swirlgate/openvpn", "/etc/openvpn"),
     ),
     "ai": Addon(
         name="ai",

@@ -18,6 +18,22 @@ def home() -> config.Config:
 
 
 @pytest.fixture(autouse=True)
+def _clock_not_synchronised(monkeypatch):
+    """The ledger of timed actions takes the time a box was off off its actions only at a look at which the clock is set
+    by a time source; whatever this machine's clock is, the tests start with one that is not, and the tests of the
+    downtime say when it is (`actions._synced`)."""
+    from swirlgate import actions
+    monkeypatch.setattr(actions, "_synced", lambda: False)
+
+
+@pytest.fixture(autouse=True)
+def _any_console_host(monkeypatch):
+    """The console tests ask under whatever name their client has; the Host check has its own tests
+    (test_web_hostcheck.py), which switch the escape off."""
+    monkeypatch.setenv("SWIRLGATE_CONSOLE_ANY_HOST", "1")
+
+
+@pytest.fixture(autouse=True)
 def ai_addon(monkeypatch):
     """The MCP and brain tests run with the AI add-on on; the tests of the off state switch it."""
     AI.on = True
@@ -46,11 +62,37 @@ def squid(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def addon_files(monkeypatch):
+    """Suricata, Zeek, CrowdSec and OpenVPN are on the box in every test; the tests of the refusal name what is
+    missing (`addon_files.missing = {"zeek"}`)."""
+    from swirlgate.addons import needs
+    from tests.ai_switch import ADDON_FILES
+    ADDON_FILES.missing = set()
+    monkeypatch.setattr(needs, "installed", lambda name, root=Path("/"): name not in ADDON_FILES.missing)
+    yield ADDON_FILES
+    ADDON_FILES.missing = set()
+
+
+@pytest.fixture(autouse=True)
 def _no_dns_for_the_proxys_names(monkeypatch):
     """The doctor and the upgrade notice resolve the update proxy's names; in tests nothing resolves unless a test
     says what (monkeypatch brain_proxy.resolve_v4)."""
     from swirlgate.modules import brain_proxy
     monkeypatch.setattr(brain_proxy, "resolve_v4", lambda host: [])
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_device_lookup: the test needs actions.device_addresses as it is")
+
+
+@pytest.fixture(autouse=True)
+def _devices_the_firewall_has_seen(request, monkeypatch):
+    """A MAC the tests isolate is a device the firewall has seen, at an address outside any list a test protects
+    (the real helper reads the leases, the `[[host]]` entries and the neighbour table). The lookup itself is
+    tested with the marker `real_device_lookup`, which leaves it alone."""
+    if request.node.get_closest_marker("real_device_lookup") is None:
+        from swirlgate import actions
+        monkeypatch.setattr(actions, "device_addresses", lambda mac, cfg, root, run: {"100.64.0.250"})
 
 
 @pytest.fixture(autouse=True)
@@ -99,3 +141,40 @@ def pytest_runtest_teardown(item, nextitem):
     changed = agent_state.changed_tables()
     if changed:
         pytest.fail(f"the test changed what the import made (patch with monkeypatch): {changed}", pytrace=False)
+
+
+@pytest.fixture(scope="session")
+def built_docs(tmp_path_factory) -> Path:
+    """The documentation site as `zensical build` makes it, built once per process from the tree's own sources
+    into a directory of its own. The repository's `site/` is a build product that `make docs` deletes and
+    rewrites, so a test never reads it. Skipped, with the reason, where the docs generator is not installed."""
+    import shutil
+    import subprocess
+    exe = ROOT / ".venv-docs" / "bin" / "zensical"
+    found = str(exe) if exe.is_file() else shutil.which("zensical")
+    if found is None:
+        pytest.skip("the docs generator (zensical) is not installed: `make docs` creates .venv-docs")
+    project = tmp_path_factory.mktemp("docs-project")
+    shutil.copytree(ROOT / "docs", project / "docs")
+    shutil.copytree(ROOT / "tools" / "docs-theme", project / "tools" / "docs-theme")
+    shutil.copy(ROOT / "zensical.toml", project / "zensical.toml")
+    done = subprocess.run([found, "build", "--clean"], cwd=project, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return project / "site"
+
+
+def name_rows(conn, now=None):
+    """Make the ledger's directly inserted rows known to the look as a version that wrote its own record would have:
+    each row not yet named has its time read from the wall clock (`now`), once, and is marked over when that has
+    passed."""
+    import time as _time
+    from swirlgate import actions
+    now = _time.time() if now is None else now
+    tick = actions._tick(conn)
+    named = set(tick.get("left", {})) | set(tick.get("ended", ()))
+    adopt, end = {}, set()
+    for r in conn.execute("SELECT id, created_at, expires_at FROM actions WHERE released_at IS NULL"):
+        key = actions._key(r)
+        if key not in named:
+            (adopt.__setitem__(key, r["expires_at"] - now) if r["expires_at"] > now else end.add(key))
+    actions._note(conn, now, None, None, False, adopt, end)

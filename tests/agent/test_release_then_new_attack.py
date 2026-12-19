@@ -352,20 +352,15 @@ def test_mode_changed_and_done_come_before_a_long_verdicts_words():
     assert lines[2].startswith("The model's words: \"A long assessment.")
 
 
-# --- the checkup's mode time is local --------------------------------------------------------
+# --- the checkup's mode time is a duration -----------------------------------------------------
 
-def test_the_checkup_gives_the_mode_time_in_local_time(monkeypatch):
+def test_the_checkup_gives_how_long_the_mode_has_been_held_and_marks_a_since_it_cannot_read():
     from swirlagent import checkup
-    monkeypatch.setenv("TZ", "Africa/Nairobi")
-    time.tzset()
-    try:
-        [f] = checkup._mode({"mode": "monitoring", "since": "2026-11-29T23:13:29Z", "by": "admin"})
-        assert "since 2026-11-30 02:13" in f.detail and "Z" not in f.detail.split("by")[0]
-        [g] = checkup._mode({"mode": "monitoring", "since": "yesterday"})
-        assert "since <untrusted>yesterday</untrusted>" in g.model_detail and 'since "yesterday"' in g.detail
-    finally:
-        monkeypatch.delenv("TZ")
-        time.tzset()
+    [f] = checkup._mode({"mode": "monitoring", "since": "2026-11-29T23:13:29Z", "now": "2026-11-30T01:13:29Z",
+                         "by": "admin"})
+    assert f.detail.startswith("for 2 h") and "2026" not in f.detail
+    [g] = checkup._mode({"mode": "monitoring", "since": "yesterday"})
+    assert "since <untrusted>yesterday</untrusted>" in g.model_detail and 'since "yesterday"' in g.detail
 
 
 # --- a person's mode change holds what defense owed older incidents ---------

@@ -36,6 +36,7 @@ RTT_MAX = 3.0           # a sample with a longer round trip is none (its error u
 HYSTERESIS = 1.5        # seconds: the offset in use changes only when the median moved this far from it
 SAMPLES = 7
 FUTURE_S = 300          # a time this far ahead of the firewall's now is not believed (as incidents.Book.add's bound)
+FRESH_S = 30            # a measure older than this (two heartbeats of the daemon's 15 s) says nothing about the clock of now
 
 
 def sample(fw_time, sent: float, received: float, whole_seconds: bool = True):
@@ -54,15 +55,20 @@ class FwClock:
     def __init__(self) -> None:
         self.offset = 0                         # firewall minus agent, whole seconds, the one in use this round
         self._samples: list[float] = []
+        self._times: list[float | None] = []    # the agent's time of each sample (None: not known), as long as _samples
 
-    def add(self, value) -> None:
-        """A measured sample (seconds, a float); the offset in use changes only at `begin_round`."""
+    def add(self, value, at: float | None = None) -> None:
+        """A measured sample (seconds, a float) taken at the agent's time `at`; the offset in use changes only at
+        `begin_round`."""
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             return
+        stamp = float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
         self._samples = (self._samples + [float(value)])[-SAMPLES:]
+        self._times = (self._times + [stamp])[-SAMPLES:]
 
     def observe(self, fw_time, sent, received=None, whole_seconds: bool = True) -> None:
-        self.add(sample(fw_time, sent, sent if received is None else received, whole_seconds))
+        received = sent if received is None else received
+        self.add(sample(fw_time, sent, received, whole_seconds), at=received)
 
     def begin_round(self) -> int:
         """The offset for this round (one per round, never changed inside it)."""
@@ -73,7 +79,7 @@ class FwClock:
                 # Three samples in a row that agree are a step of the firewall's clock: followed now,
                 # not after the median of seven turns (jitter of equal clocks never makes three agree on a new value)
                 med = statistics.mean(last)
-                self._samples = list(last)
+                self._samples, self._times = list(last), self._times[-3:]
             # From 0, an offset is taken only at |median| >= SKEW_IGNORED + 0.5 (a constant 1-2 s offset with loaded jitter
             # would flip 0 <-> +-2); back to 0 below 1 s.
             leave = SKEW_IGNORED + 0.5 if self.offset == 0 else SKEW_IGNORED
@@ -97,13 +103,26 @@ class FwClock:
         gap = self._gap()
         return min(gap, FUTURE_S) if gap >= SKEW_IGNORED else 0.0
 
+    def reading(self, agent_time) -> float | None:
+        """The firewall's clock at an agent-clock time as the newest two measures agree on it, or None while they do not
+        (a step is under way, or there is no measure yet) or the newest is not fresh (no older than FRESH_S, and its
+        time known): a clock that stepped since a measure is not what that measure says. Then nothing is concluded
+        about the firewall's clock."""
+        if (isinstance(agent_time, bool) or not isinstance(agent_time, (int, float)) or len(self._samples) < 2
+                or abs(self._samples[-1] - self._samples[-2]) >= SKEW_IGNORED):
+            return None
+        newest = self._times[-1] if self._times else None
+        if newest is None or abs(agent_time - newest) > FRESH_S:
+            return None
+        return agent_time + (self._samples[-1] + self._samples[-2]) / 2
+
     def set_offset(self, offset) -> None:
         """Tests and callers that know the offset exactly: it is the offset in use at once."""
         if isinstance(offset, bool) or not isinstance(offset, (int, float)):
             return
         off = int(round(offset))
         self.offset = off if abs(off) >= SKEW_IGNORED else 0
-        self._samples = [float(self.offset)]
+        self._samples, self._times = [float(self.offset)], [None]
 
     def fw(self, agent_time):
         """An agent-clock time on the firewall's clock."""

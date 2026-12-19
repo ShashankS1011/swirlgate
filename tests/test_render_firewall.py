@@ -779,3 +779,36 @@ def test_nft_accepts_the_ruleset_with_its_egress_blocks(tmp_path, home):
     if r.returncode != 0 and "nft" not in r.stderr.split(":", 1)[0] and "Error:" not in r.stderr:
         pytest.skip(f"cannot run nft as root here: {r.stderr.strip()[:80]}")
     assert r.returncode == 0, r.stderr
+
+
+# --- the console's connections per address ----------------------------------------------------
+
+def test_one_address_cannot_hold_every_connection_of_the_console(home):
+    text = firewall.MODULE.render(home)[NFT]
+    inp = chain_body(text, "input").splitlines()
+    cap = [l.strip() for l in inp if "console: connections per address" in l]
+    assert cap == [
+        f"tcp dport {config.CONSOLE_PORT} ct state new add @console_conn_v4 "
+        f"{{ ip saddr ct count over {config.CONSOLE_CONNECTIONS_PER_ADDRESS} }} reject with tcp reset "
+        'comment "console: connections per address"',
+        f"tcp dport {config.CONSOLE_PORT} ct state new add @console_conn_v6 "
+        f"{{ ip6 saddr ct count over {config.CONSOLE_CONNECTIONS_PER_ADDRESS} }} reject with tcp reset "
+        'comment "console: connections per address"']
+    # before anything in input that accepts a new connection: a zone, a rule or the brain's link
+    first_cap = next(i for i, l in enumerate(inp) if "console: connections per address" in l)
+    later = [l for l in inp[:first_cap] if " accept" in l or " jump " in l]
+    assert all("ct state established" in l or 'iif "lo"' in l or "DHCP only" in l for l in later), later
+    for v, kind in ((4, "ipv4_addr"), (6, "ipv6_addr")):
+        assert f"\tset console_conn_v{v} {{\n\t\ttype {kind}\n\t\tsize 65535\n\t\tflags dynamic\n\t}}" in text
+
+
+def test_the_console_may_open_more_files_than_one_address_can_hold_connections():
+    unit = (Path(__file__).resolve().parent.parent / "packaging/systemd/swirlgate-web.service").read_text()
+    limit = next(int(l.split("=")[1]) for l in unit.splitlines() if l.startswith("LimitNOFILE="))
+    assert limit >= 100 * config.CONSOLE_CONNECTIONS_PER_ADDRESS
+
+
+def test_a_console_that_outgrows_its_memory_is_ended_alone_and_started_again():
+    unit = (Path(__file__).resolve().parent.parent / "packaging/systemd/swirlgate-web.service").read_text().splitlines()
+    assert "MemoryMax=512M" in unit
+    assert "Restart=on-failure" in unit     # a unit the kernel ended for memory counts as failed

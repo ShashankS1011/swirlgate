@@ -16,6 +16,7 @@ finding's title; it goes into `detail`, wrapped by `mark_untrusted`, so a model 
 from the agent's own words."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -34,6 +35,7 @@ BACKUP_STALE_S = 3 * 86400
 SECURITY_UPDATES_WARN_S = 7 * 86400       # used only when `updates` ever tells how long they have waited
 INTERVAL = 6 * 3600                       # the daemon's period
 RETRY = 300                               # after a failed run (the channel was down): try again soon
+COALESCE_S = 600                          # a run with nothing new this soon after the last report is not reported again
 NOTIFY_TEXT_MAX = 1000                    # the firewall's own limit on a notification's text
 TITLE_MAX = 120
 BODY_MAX = 8000
@@ -53,6 +55,8 @@ class Finding:
     fix: str = ""
     as_of: float | None = None  # a result read from an earlier run (the brain's own doctor): when
     model_detail: str | None = None  # the detail as the MODEL reads it (fenced); `detail` is the owner's
+    accepted: dict | None = None  # a warning the owner accepted: {"by", "at", "reason"}; never acted on or notified
+    key: str = ""             # what the firewall says the finding is (a doctor check's own key), whatever its wording
 
 
 def mark_untrusted(text) -> str:
@@ -71,6 +75,7 @@ def _slug(text) -> str:
 class Checkup:
     findings: list[Finding] = field(default_factory=list)
     unread: dict = field(default_factory=dict)      # tool -> why it could not be read this time
+    accepted: list[Finding] = field(default_factory=list)   # warnings the owner accepted: listed, not findings
 
     @property
     def nothing_read(self) -> bool:
@@ -104,9 +109,11 @@ class Checkup:
         perhaps) is never the model's "Do this first"; the report lists it with its time."""
         now = self.current
         return {"worst": max((f.severity for f in now), key=RANK.__getitem__) if now else "none",
+                "report_title_counts": _summary(self.findings) or "nothing found",
                 "counts": {s: sum(1 for f in now if f.severity == s) for s in reversed(SEVERITIES)},
                 "findings": [{k: (f.model_detail if k == "detail" and f.model_detail is not None else v)
-                              for k, v in asdict(f).items() if k not in ("as_of", "model_detail")} for f in now]}
+                              for k, v in asdict(f).items() if k not in ("as_of", "model_detail", "accepted", "key")}
+                             for f in now]}
 
 
 def _sorted(findings: list[Finding]) -> list[Finding]:
@@ -131,11 +138,23 @@ def _doctor(d: dict) -> list[Finding]:
         label = "unnamed" if odd else name
         rest = str(c.get("detail") or "")
         detail = (_owner_quoted(name) + " " if odd else "") + rest
+        taken = accepted_of(c) if level == "warn" else None      # a failing check is never accepted
         out.append(Finding("urgent" if level == "fail" else "warn", f"doctor.{label}",
                            f"Doctor check '{label}' {'fails' if level == 'fail' else 'warns'}",
                            detail, str(c.get("fix") or ""),
-                           model_detail=(mark_untrusted(name) + " " + rest) if odd else None))
+                           model_detail=(mark_untrusted(name) + " " + rest) if odd else None, accepted=taken,
+                           key=c["key"][:64] if isinstance(c.get("key"), str) else ""))
     return out
+
+
+def accepted_of(check: dict) -> dict | None:
+    """Who accepted a doctor warning and when, from the check's `accepted` field; None for a firewall that sends
+    none (an older one) or a shape that is not {by, at}: such a warning stays a warning."""
+    a = check.get("accepted")
+    if not isinstance(a, dict) or not isinstance(a.get("by"), str) or not isinstance(a.get("at"), (int, float)) \
+            or isinstance(a.get("at"), bool):
+        return None
+    return {"by": a["by"][:64], "at": float(a["at"]), "reason": str(a.get("reason") or "")[:200]}
 
 
 def _status(d: dict) -> list[Finding]:
@@ -260,14 +279,25 @@ def _owner_quoted(value) -> str:
     return quoted(re.sub(r"[<>]+", " ", str(value)), UNTRUSTED_MAX)     # (no markup, as the fence strips it too)
 
 
-def _local_since(value, fence=None) -> str:
-    """The firewall's UTC stamp in this box's local time, as the digest writes times;
-    anything that does not parse as it came, marked as the firewall's text (`fence`: the model's form)."""
+def _held_for(value, now, fence=None) -> str:
+    """How long the mode has been held, from the firewall's own `since` and `now`: a duration, never a clock time (a
+    firewall whose clock was wrong would print a date of the wrong year, and a date says nothing about "how long").
+    Nothing when either is missing or the order is wrong; a `since` that does not parse as it came, marked as the
+    firewall's text (`fence`: the model's form)."""
     from .digest import parse_iso
-    t = parse_iso(value)
+    t, end = parse_iso(value), parse_iso(now)
     if t is None:
-        return (fence or _owner_quoted)(str(value))
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+        return f"since {(fence or _owner_quoted)(str(value))}"
+    if end is None or end < t:
+        return ""
+    seconds = int(end - t)
+    if seconds < 90:
+        return f"for {seconds} s"
+    if seconds < 5400:
+        return f"for {seconds // 60} min"
+    if seconds < 2 * 86400:
+        return f"for {seconds // 3600} h"
+    return f"for {seconds // 86400} days"
 
 
 def _mode(d: dict) -> list[Finding]:
@@ -276,7 +306,7 @@ def _mode(d: dict) -> list[Finding]:
         return []
     known = mode in ("monitoring", "defense")
     def parts(fence):
-        return ", ".join(p for p in [f"since {_local_since(d.get('since'), fence)}" if d.get("since") else "",
+        return ", ".join(p for p in [_held_for(d.get("since"), d.get("now"), fence) if d.get("since") else "",
                                      f"by {fence(d['by'])}" if d.get("by") else "",
                                      f"why: {fence(d['reason'])}" if d.get("reason") else ""] if p)
     return [Finding("info", f"mode.{mode if known else 'other'}",
@@ -361,7 +391,8 @@ def run(channel, doctor_path: Path | None = None) -> Checkup:
                                     "the answer had an unexpected shape"))
             unread[tool] = "the answer had an unexpected shape"
     findings.extend(brain_findings(doctor_path))
-    return Checkup(_sorted(findings), unread)
+    accepted = [f for f in findings if f.accepted]
+    return Checkup(_sorted([f for f in findings if not f.accepted]), unread, accepted)
 
 
 def load_known(path: Path | None = None) -> dict | None:
@@ -378,6 +409,17 @@ def load_known(path: Path | None = None) -> dict | None:
         return None
 
 
+def known_age(path: Path | None = None, now: float | None = None) -> float | None:
+    """Seconds since the last checkup was remembered; None without a usable file."""
+    try:
+        at = json.loads((path or paths.checkup_file()).read_text())["at"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    return (time.time() if now is None else now) - at
+
+
 def source_of(code: str) -> str | None:
     """The read tool a finding's code comes from (None: the brain's own doctor, or a read.* note)."""
     return next((tool for tool, prefix in PREFIX.items() if code.startswith(prefix)), None)
@@ -392,12 +434,39 @@ def kept(checkup: Checkup, known: dict | None) -> dict:
     return {k: v for k, v in known.items() if k not in now_codes and source_of(k) in checkup.unread}
 
 
+FIRST_STEP_MAX = 300
+
+
+def findings_key(checkup: Checkup) -> str:
+    """A hash of this run's findings as a set (code, severity and what distinguishes the finding from another of the
+    same code: the firewall's own key for it where it sends one, else a digest of its detail): the same set gives the
+    same key, and a doctor check that warns about something else is another finding."""
+    rows = sorted(f"{f.code}|{f.severity}|{f.key or hashlib.sha256(f.detail.encode()).hexdigest()[:12]}"
+                  for f in checkup.current)
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:32]
+
+
+def load_first_step(path: Path | None = None) -> dict | None:
+    """The model's first step kept with the findings it was given for ({"key", "text"}); None when there is none,
+    or the file is not one that carries it (a file an earlier version wrote has none)."""
+    try:
+        step = json.loads((path or paths.checkup_file()).read_text())["first_step"]
+        if isinstance(step, dict) and isinstance(step.get("key"), str) and isinstance(step.get("text"), str) \
+                and step["text"].strip():
+            return {"key": step["key"], "text": step["text"][:FIRST_STEP_MAX]}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def save_known(checkup: Checkup, path: Path | None = None, now: float | None = None,
-               keep: dict | None = None) -> None:
+               keep: dict | None = None, first_step: dict | None = None) -> None:
     path = path or paths.checkup_file()
     body = {"at": int(time.time() if now is None else now),
             "findings": {**(keep or {}),
                          **{f.code: {"severity": f.severity, "title": f.title} for f in checkup.findings}}}
+    if first_step is not None:
+        body["first_step"] = first_step
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
     try:
@@ -432,7 +501,8 @@ def compare(checkup: Checkup, known: dict | None) -> Delta:
         return Delta(list(checkup.findings), [], True)
     new = [f for f in checkup.findings
            if f.code not in known or RANK[f.severity] > RANK[known[f.code]["severity"]]]
-    now_codes = {f.code for f in checkup.findings}
+    # An accepted warning is no finding now, and it is not "resolved" either: it is still there
+    now_codes = {f.code for f in checkup.findings} | {f.code for f in checkup.accepted}
     held = kept(checkup, known)
     return Delta(new, [v["title"] for k, v in known.items() if k not in now_codes and k not in held], False,
                  [v["title"] for v in held.values()])
@@ -474,6 +544,65 @@ def _fit(lines: list[str], limit: int) -> str:
 
 DID_NOT_ANSWER = "The model did not answer: this is the plain checkup."
 
+_NUMBERS = {"no": 0, "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+            "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+_COUNT = r"(\d+|" + "|".join(w for w in _NUMBERS if w != "no") + r")"
+# What a count of findings names, as the report's title words it: "warnings", "urgent" (a finding or two), "failures".
+# "failed" counts only when nothing follows it, since "10 failed logins" is a count of something else.
+_KINDS = {"urgent": r"(?:(?:urgent|critical)(?:\s+(?:findings?|issues?|items?|problems?|ones?|failures?))?"
+                    r"|failures?|fails?|failed)",
+          "warn": r"warnings?"}
+# What may follow the noun for the number to be about all of that kind: the end of the clause, or a word that ends the
+# phrase ("3 warnings and 1 failure", "2 warnings total"). A noun, or "about / in / for / from …" (a count of some of
+# them) is no claim: "3 failed backups", "3 warnings about updates".
+_END = r"(?=\s*(?:$|[.,;:!?)\]]|(?:and|or|but|so|which|that|are|is|were|was|need|needs|remain|remains|found|detected|" \
+       r"open|pending|still|now|today|total|overall|altogether|in total|in all|at all)\b))"
+_END_NO = r"(?=\s*(?:$|[.,;:!?)\]]|(?:and|or|but|at all|this time|found|detected|were|was|are|is|today|now|left|remain|remains)\b))"
+_COUNT_BEFORE = {k: re.compile(rf"\b{_COUNT}\s+{w}{_END}", re.I) for k, w in _KINDS.items()}
+_NONE_BEFORE = {k: re.compile(rf"\bno\s+{w}{_END_NO}", re.I) for k, w in _KINDS.items()}
+# "Warnings: 3" at the start of a clause; "Backups failed: 3" is about backups
+_COUNT_AFTER = {k: re.compile(rf"(?:^|[.;!?\n]\s*|\(\s*){w}\s*[:(=]\s*(\d+)", re.I) for k, w in _KINDS.items()}
+# A number that is not an exact count ("at least 3 warnings") is no claim
+_APPROX = re.compile(r"(?:at least|at most|more than|fewer than|less than|over|under|up to|about|around|roughly|nearly|"
+                     r"almost|approximately)\s*$", re.I)
+
+
+def _said(summary: str, kind: str):
+    """Every count of this kind the summary states: the number, as an int."""
+    for m in _COUNT_BEFORE[kind].finditer(summary):
+        if not _APPROX.search(summary[:m.start()]):
+            said = m.group(1).lower()
+            yield int(said) if said.isdigit() else _NUMBERS[said]
+    for m in _NONE_BEFORE[kind].finditer(summary):
+        yield 0
+    for m in _COUNT_AFTER[kind].finditer(summary):
+        yield int(m.group(1))
+
+
+def contradicts(summary, findings: list[Finding]) -> bool:
+    """Does the model's summary state another count of warnings or of urgent findings (failures) than the findings
+    have: a number before the title's own word for them ("3 warnings", "two urgent findings", "no failures") or after
+    it at the start of a clause ("warnings: 3")? Only a number that is about all of that kind counts: one with
+    another noun between or after ("10 failed logins", "3 failed backups"), one about some of them ("no warnings about
+    updates", "two new warnings") and one that is not exact ("at least 3") are not read. A count it does not state is no
+    contradiction; when in doubt the summary stands."""
+    if not isinstance(summary, str):
+        return False
+    for kind in ("urgent", "warn"):
+        have = sum(1 for f in findings if f.severity == kind)
+        if any(n != have for n in _said(summary, kind)):
+            return True
+    return False
+
+
+def settle_words(checkup: Checkup, words):
+    """The model's words when its summary agrees with the report's title; else the title's own summary line stands
+    in for the model's summary and only the model's first step is kept (`own_summary` says so)."""
+    if isinstance(words, dict) and contradicts(words.get("summary"), checkup.findings):
+        log.event("checkup_summary_replaced")
+        return {**words, "own_summary": _summary(checkup.findings) or "nothing found"}
+    return words
+
 
 def report_args(checkup: Checkup, delta: Delta, words=None) -> dict:
     """`words`: None the plain report; a dict {summary, first_step} puts "Summary" and "Do this first" in
@@ -499,8 +628,11 @@ def model_words(words) -> list[str]:
     if not isinstance(words, dict):
         return []
     from .loop import quoted
-    return ["The model's words (a suggestion, not the brain's checks):",
-            f"Summary: {quoted(words.get('summary', ''), 400)}", f"Do this first: {quoted(words.get('first_step', ''), 300)}"]
+    own = words.get("own_summary")
+    return ([f"Summary (the report's own count): {own}."] if own else []) + [
+        "The model's words (a suggestion, not the brain's checks):"] + (
+        [] if own else [f"Summary: {quoted(words.get('summary', ''), 400)}"]) + [
+        f"Do this first: {quoted(words.get('first_step', ''), 300)}"]
 
 
 def notify_args(delta: Delta, words=None) -> dict | None:
@@ -509,7 +641,9 @@ def notify_args(delta: Delta, words=None) -> dict | None:
         return None
     new = _sorted(delta.new)
     worst = max((f.severity for f in new), key=RANK.__getitem__)
-    tail = model_words(words)[:2]                   # the findings first, the model's words marked
+    # the findings first, the model's words marked; a summary that gave way to the report's own count is left out (the
+    # title has the count) and so is the first step, as ever
+    tail = [] if isinstance(words, dict) and words.get("own_summary") else model_words(words)[:2]
     room = NOTIFY_TEXT_MAX - sum(len(h) + 1 for h in tail)
     text = _fit([line(f) for f in new], room) + ("\n" + "\n".join(tail) if tail else "")
     return {"severity": worst, "title": f"Checkup: {_summary(new)} new"[:TITLE_MAX - 8], "text": text}
@@ -527,10 +661,13 @@ def tell(channel, checkup: Checkup, delta: Delta, words=None) -> dict:
     return {"reported": reported, "notified": sent}
 
 
-def cycle(channel, *, send: bool = True, state_path: Path | None = None, words=None) -> tuple[Checkup, Delta]:
+def cycle(channel, *, send: bool = True, state_path: Path | None = None, words=None,
+          coalesce: bool = False) -> tuple[Checkup, Delta]:
     """run → compare with the last run → tell → remember. With `send=False` nothing is told or remembered.
     `words` (words.provider) is called with (channel, checkup) after the run and answers what `report_args`
-    takes; it never raises."""
+    takes; it never raises. `coalesce` (the daemon's runs): a run that finds nothing new and nothing resolved within
+    COALESCE_S of the last remembered one reports nothing (a brain switched offline and online again and again would
+    spend the hour's reports on the same checkup); `swirlagent checkup` never coalesces."""
     checkup = run(channel)
     known = load_known(state_path)
     delta = compare(checkup, known)
@@ -540,15 +677,27 @@ def cycle(channel, *, send: bool = True, state_path: Path | None = None, words=N
         log.event("checkup_nothing_read", why=next(iter(checkup.unread.values()), "")[:100])
         delta.resolved, delta.new = [], []
         return checkup, delta
+    if send and coalesce and not delta.first and not (delta.new or delta.resolved or delta.kept) \
+            and (age := known_age(state_path)) is not None and 0 <= age < COALESCE_S:
+        log.event("checkup_coalesced", since_last_s=int(age))
+        return checkup, delta
     if send:
-        delta.told = tell(channel, checkup, delta, words(channel, checkup) if words else None)
+        said = words(channel, checkup) if words else None
+        known_step = load_first_step(state_path)
+        step = None                                     # what is kept for the set of findings
+        if isinstance(said, dict) and isinstance(said.get("first_step"), str) and said["first_step"].strip():
+            key = findings_key(checkup)
+            if known_step is not None and known_step["key"] == key:
+                said = {**said, "first_step": known_step["text"]}       # the same findings: the same first step
+            step = {"key": key, "text": said["first_step"][:FIRST_STEP_MAX]}
+        delta.told = tell(channel, checkup, delta, settle_words(checkup, said))
         # A checkup that could read nothing it is for (paired before the Permissions were saved) is not done: nothing is
         # remembered, and the job asks again in RETRY seconds instead of six hours. A refused `notify` alone still counts as
         # done (the report went; a mode that never grants `notify` must not be asked every five minutes).
         undone = checkup.read_little
         if not undone:
             try:
-                save_known(checkup, state_path, keep=kept(checkup, known))
+                save_known(checkup, state_path, keep=kept(checkup, known), first_step=step or known_step)
             except OSError as e:
                 log.event("checkup_state_not_written", error=type(e).__name__)
         log.event("checkup", findings=len(checkup.findings), worst=checkup.worst, new=len(delta.new), sent=send)

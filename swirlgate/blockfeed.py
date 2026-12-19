@@ -34,7 +34,7 @@ MAX_BYTES = 20 * 1024 * 1024
 MAX_ENTRIES = 1_000_000
 CHUNK = 5000
 FEED_NAME = config.FEED_NAME_RE
-MAC_RE = re.compile(r"^([0-9a-f]{2})([:-][0-9a-f]{2}){5}$")
+MAC_RE = re.compile(r"^([0-9a-f]{2})([:-][0-9a-f]{2}){5}\Z")
 ZERO8 = ipaddress.ip_network("0.0.0.0/8")
 
 

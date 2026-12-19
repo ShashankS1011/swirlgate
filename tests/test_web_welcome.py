@@ -739,7 +739,23 @@ def test_ticked_twice_moves_nothing_again(fresh):
     assert r.status_code == 303 and stage.text() == once
     assert client.app.state.staging.load()[0].network("lan").ports == ["lan3", "lan1"]
     # and the step says the port is already part of the LAN
-    assert "already part of" in client.get("/welcome/5").text
+    page = client.get("/welcome/5").text
+    assert "already part of" in page
+    assert 'name="move"' not in page and "Move management onto the LAN" not in page
+    assert "After you apply this" not in page and "no longer on a separate management port" not in page
+    r = client.post("/welcome/5", data={"csrf": csrf}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/welcome/6"
+
+
+def test_step_five_offers_nothing_when_there_is_no_separate_management_network(fresh):
+    client, csrf, stage, *_ = fresh
+    cfg, _ = stage.load()
+    cfg.networks = [n for n in cfg.networks if n.name != "mgmt"]
+    cfg.zones = [z for z in cfg.zones if z.name != "mgmt"]
+    stage.save(cfg)
+    page = client.get("/welcome/5").text
+    assert "already part of" in page
+    assert 'name="move"' not in page and "After you apply this" not in page
 
 
 def test_moving_without_a_staged_lan_is_refused(fresh):
@@ -868,6 +884,16 @@ def test_a_refused_apply_stays_on_the_review_with_the_reason(fresh):
     assert stage.staged_path.exists()                    # nothing lost
     assert not done(client)
     assert "refused" in client.get("/audit").text
+
+
+def test_an_unreachable_helper_is_not_recorded_as_pending(fresh):
+    client, csrf, stage, priv, _ = fresh
+    run_all_steps(client, csrf)
+    priv.apply_answer = (1, {"error": "the root helper is not reachable (/run/swirlgate/priv.sock): refused"})
+    r = client.post("/welcome/6/apply", data={"csrf": csrf})
+    assert r.status_code == 502 and "not reachable" in r.text
+    assert not done(client)                             # the wizard is not finished by an apply that never ran
+    assert "failed: the root helper is not reachable" in client.get("/audit").text
 
 
 def test_apply_with_nothing_staged_applies_nothing(fresh):

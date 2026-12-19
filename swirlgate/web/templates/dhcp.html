@@ -34,11 +34,23 @@
 </table></div>
 
 <h2>{% trans %}Static leases{% endtrans %}</h2>
+{% if form %}
+<form method="post" action="/dhcp/hosts/{{ editing }}/edit" class="row">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="was" value="{{ form.was }}">
+  <strong>{% trans name=editing %}Edit {{ name }}{% endtrans %}</strong>
+  <input name="name" value="{{ form.name }}" placeholder="{% trans %}name{% endtrans %}" required>
+  <input name="mac" value="{{ form.mac }}" placeholder="aa:bb:cc:dd:ee:ff" required>
+  <input name="ip" value="{{ form.ip }}" placeholder="192.168.10.10" required>
+  <button class="small">{% trans %}Save{% endtrans %}</button>
+  <a href="/dhcp">{% trans %}Cancel{% endtrans %}</a>
+</form>
+{% endif %}
 <div class="table-wrap"><table>
   <thead><tr><th>{% trans %}Name{% endtrans %}</th><th>{% trans %}MAC{% endtrans %}</th><th>{% trans %}IP{% endtrans %}</th>{% if me.is_admin %}<th></th>{% endif %}</tr></thead>
   <tbody>
   {% for x in hosts %}
-  <tr><td>{{ x.name }}</td><td><code>{{ x.mac }}</code></td><td>{{ x.ip }}</td>
+  <tr><td>{% if me.is_admin %}<a href="/dhcp?edit={{ x.name | urlencode }}">{{ x.name }}</a>{% else %}{{ x.name }}{% endif %}</td><td><code>{{ x.mac }}</code></td><td>{{ x.ip }}</td>
     {% if me.is_admin %}<td>
       <form method="post" action="/dhcp/hosts/{{ x.name }}/delete">
         <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small danger">{% trans %}Remove{% endtrans %}</button>

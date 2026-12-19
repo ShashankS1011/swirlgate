@@ -63,6 +63,42 @@ def test_a_server_error_is_channel_down(firewall):
         make(firewall).call("heartbeat")
 
 
+REFUSED_NAME = (b"421 Misdirected Request\nThis name is not one the console answers to. Add the name the client asked "
+                b"for to [console] allowed_hosts in swirlgate.toml and apply the change.\n")
+
+
+def test_a_client_error_with_a_short_text_body_says_what_the_body_says(firewall):
+    firewall.status, firewall.status_body = 421, REFUSED_NAME
+    with pytest.raises(channel.ChannelDown) as e:
+        make(firewall).call("heartbeat")
+    assert "HTTP 421" in str(e.value) and "allowed_hosts" in str(e.value) and "Misdirected" not in str(e.value)
+
+
+@pytest.mark.parametrize("body", [
+    b"<!doctype html><html><body><h1>Bad</h1> allowed_hosts</body></html>",
+    b"<p>nope</p>", b"x" * 5000, b"\xff\xfe\x00bad", b"", b"\n \n\t\n"])
+def test_a_body_that_is_html_long_binary_or_empty_adds_nothing(firewall, body):
+    firewall.status, firewall.status_body = 421, body
+    with pytest.raises(channel.ChannelDown) as e:
+        make(firewall).call("heartbeat")
+    assert str(e.value).endswith("HTTP 421 and no JSON-RPC message")
+
+
+def test_the_bodys_text_is_stripped_of_control_characters_and_cut(firewall):
+    firewall.status, firewall.status_body = 400, b"\x1b[31mred\x07 " + b"a" * 400 + b"\n"
+    with pytest.raises(channel.ChannelDown) as e:
+        make(firewall).call("heartbeat")
+    text = str(e.value)
+    assert "\x1b" not in text and "\x07" not in text and "red" in text and len(text) < 300
+
+
+def test_a_server_error_body_is_not_quoted(firewall):
+    firewall.status, firewall.status_body = 503, b"upstream is down\n"
+    with pytest.raises(channel.ChannelDown) as e:
+        make(firewall).call("heartbeat")
+    assert "upstream" not in str(e.value)
+
+
 def test_a_timeout_is_channel_down(firewall, monkeypatch):
     monkeypatch.setattr(channel, "READ_TIMEOUT", 0.3)
     firewall.delay = 5

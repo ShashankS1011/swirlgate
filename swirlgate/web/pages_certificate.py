@@ -18,9 +18,9 @@ import sqlite3
 from fastapi import Depends, FastAPI, Form, Request
 from fastapi.responses import HTMLResponse
 
-from swirlgate import audit, config, users
+from swirlgate import acme_secret, audit, config, users
 from swirlgate.config import Config, Console
-from swirlgate.web.pages import FormError, editor
+from swirlgate.web.pages import FormError, SecretStep, editor
 
 DONE = {"issued": "A certificate was issued and is in use; the console restarts in a few seconds to load it (you stay signed in).",
         "renewed": "The certificate was renewed and is in use; the console restarts in a few seconds to load it (you stay signed in).",
@@ -69,13 +69,25 @@ def register(app: FastAPI) -> None:
     @app.post("/certificate/settings", dependencies=[Depends(check_origin)])
     def cert_save(request: Request, csrf: str = Form(""), tls: str = Form("self-signed"), name: str = Form(""),
                   provider: str = Form("cloudflare"), staging: str = Form(""), email: str = Form(""),
-                  cert: str = Form(""), key: str = Form(""),
+                  cert: str = Form(""), key: str = Form(""), token: str = Form(""),
                   session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         def fn(cfg: Config):
             if tls not in config.CONSOLE_TLS:
                 raise FormError("choose how the console gets its certificate")
+            # not certificate settings: kept as they were
+            docs_public = bool(cfg.console and cfg.console.docs_public)
+            allowed_hosts = list(cfg.console.allowed_hosts) if cfg.console else []
             cfg.console = console_from_form(tls, name, provider, staging, email, cert, key)
-        return edit(request, session, conn, csrf, "console.tls", fn, "/certificate", fail(request, session))
+            if docs_public or allowed_hosts:
+                cfg.console = cfg.console or Console()
+                cfg.console.docs_public = docs_public
+                cfg.console.allowed_hosts = allowed_hosts
+        # The token typed with the settings: only for Let's Encrypt, stored for the provider the form names.
+        value, chosen = token.strip(), provider or "cloudflare"
+        if value and tls != "acme":
+            return cert_page(request, session, 400, "a DNS API token belongs to Let's Encrypt: choose it, or leave the token empty")
+        step = SecretStep("acme-secret", (chosen,), value, lambda v: acme_secret.check(chosen, v), ("cert.token", chosen))
+        return edit(request, session, conn, csrf, "console.tls", fn, "/certificate", fail(request, session), step)
 
     @app.post("/certificate/token", dependencies=[Depends(check_origin)])
     def cert_token(request: Request, csrf: str = Form(""), token: str = Form(""),

@@ -45,7 +45,7 @@ the maintainer checks it by reading; the other checks are tests or the code itse
 | A server-rendered page | A Jinja template and a `register(app)` function. No JavaScript framework, no build step, no web fonts. A page that is not installed leads back to Add-ons. | [`CONTRIBUTING.md`](../CONTRIBUTING.md); `tests/test_web_openvpn.py:test_not_installed_goes_to_install` |
 | Texts can be translated | Every sentence in the template is in `{% trans %}`, so the Turkish catalogue can carry it. A string with no catalogue entry shows in English. | `tests/test_web_i18n.py:test_every_msgid_in_the_tr_catalog_is_used` |
 | A doctor check | `swirlgate doctor` says whether what the config promises is true: running, not about to expire. It skips when the add-on is not configured. | `swirlgate/doctor.py:check_openvpn`; `tests/test_doctor.py:test_a_hardened_box_is_all_ok` |
-| Clean removal | Taking the add-on out stops its units, removes its packages and drops its vendor source, key and apt preference, and leaves nothing running or blocking. A config that still names a removed add-on is refused with a message. See "Where today's add-ons fall short" below. | `swirlgate/addons/install.py:remove`; `tests/test_addons.py:test_remove_drops_the_source`; proposal |
+| Clean removal | Taking the add-on out stops its units, removes its packages and drops its vendor source, key and apt preference, and leaves nothing running or blocking. A config that still names a removed add-on is refused with a message. See "Where today's add-ons fall short" below. | `swirlgate/addons/install.py:remove`; `tests/test_addons.py:test_remove_drops_the_source`; `tests/test_addon_remove.py`; proposal |
 | The firewall is x86-64 and Debian only | No ARM builds of the firewall, no other distribution. (The brain's agent, `swirlagent`, also runs on Ubuntu and Raspberry Pi OS, x86-64 and arm64; add-ons are part of the firewall.) | [`CONTRIBUTING.md`](../CONTRIBUTING.md) |
 | Licence | The add-on's software is installed by apt and never copied into swirlgate's tree. Its licence must let it run next to GPL-3.0-or-later code, and it gets a row in the add-ons table of the third-party page. | [`docs/explanation/third-party.md`](../docs/explanation/third-party.md); proposal |
 | The cost is stated | The proposal gives the memory and CPU it adds. An add-on that reads every packet gets a scenario for the sizing tool (`tools/sizing/scenarios/zeek.toml` is the smallest) and a line on the [hardware page](../docs/explanation/hardware.md). | proposal |
@@ -103,7 +103,7 @@ a fixed list of verbs.
 
 | Piece | File and what to copy | Fails without it |
 |---|---|---|
-| The entry | `swirlgate/addons/__init__.py:REGISTRY`, the `"openvpn"` entry: `name`, `title`, `summary`, `packages`, `mask` (the distribution's unit), `units` (swirlgate's own unit, enabled for boot and never started by the install), `timers` if any. Adding the entry puts the add-on on **Add-ons → Install** and makes `[name]` a known section (`swirlgate/addons/__init__.py:SECTIONS`). | `tests/test_priv.py:test_addons_lists_the_registry` pins the list, so add yours there |
+| The entry | `swirlgate/addons/__init__.py:REGISTRY`, the `"openvpn"` entry: `name`, `title`, `summary`, `packages`, `mask` (the distribution's unit), `units` (swirlgate's own unit, enabled for boot and never started by the install), `timers` if any, `keeps` (where its settings and data live: removal leaves them and names them; "also delete its data" deletes exactly these, so every secret swirlgate stores for the add-on must lie under one), `package_units` (units of the package itself that would stay failed once it is gone). Adding the entry puts the add-on on **Add-ons → Install** and makes `[name]` a known section (`swirlgate/addons/__init__.py:SECTIONS`). | `tests/test_priv.py:test_addons_lists_the_registry` pins the list, so add yours there |
 | A vendor source | `swirlgate/addons/__init__.py:Source`, as in the `"zeek"` entry: `uri`, `suite` (`"/"` for a flat repository), `key_url`, `key_fingerprint` (uppercase, no spaces), `components`. Comment where the fingerprint came from and the date you checked it. | `tests/test_addons.py:test_zeek_manifest_pins_obs_and_core_packages` is the model for your own |
 | After-install steps | `after_install`, a tuple of argv tuples run as root once the packages are in. Keep them short and offline; a step that needs the add-on's own service to answer can hang the install. Ship the script in `packaging/lib/` and add it to `packaging/build-deb.sh`, as `zeek-setup` is. | `tests/test_addons.py:test_suricata_masks_the_debian_unit_before_installing` shows how an install is traced |
 | Debconf answers | `debconf`, lines fed to `debconf-set-selections` before apt runs (CrowdSec uses it to refuse registering with the vendor's service). | `tests/test_crowdsec.py` |
@@ -127,6 +127,7 @@ source and its apt preference, runs `apt-get update`, then `apt-get install --no
 | The module | `swirlgate/modules/openvpn.py`: a class with `name`, `validate(cfg)`, `render(cfg)` and `reload(changed)`, and `MODULE = Class()` at the end. The table is `cfg.extra["name"]`, a plain dict the module owns. `validate` returns `ConfigError("name.key", "what is wrong")` for each problem and names unknown keys. `render` returns absolute paths under `/run/swirlgate/<name>/` and returns `{}` when the table is absent or off. `reload` returns argv lists; when the file goes away it must stop the unit (OpenVPN does it in one `sh -c`). | `tests/test_openvpn_config.py:test_each_mistake_on_its_path`, `tests/test_openvpn_render.py:test_udp_exact_text`, `tests/test_openvpn_render.py:test_reload_restarts_or_stops` |
 | A key list | `KEYS`, a tuple or set of the table's keys. The reference generator reads it. | `tests/test_docs_reference.py:test_every_config_key_has_a_description_and_none_is_stale` |
 | Registered | `swirlgate/modules/__init__.py:all_modules`: import the module and put `MODULE` in the list. The order matters when one module needs another's files first; comment why. | the module's own tests call `MODULE` directly, so they do not notice a module that is not registered; check by hand that `swirlgate validate` reports your table's mistakes |
+| Missing add-on | A table that needs the add-on is refused with the install command when the package is absent: add the add-on to `swirlgate/addons/needs.py` (`PROBES`, `wanted`), so `swirlgate validate`, apply and the console list it with the others. A switched-off table needs nothing. | `tests/test_addon_needs.py` |
 | Golden files | A fixed config rendered and compared with `tests/golden/<case>/`, as `tests/test_zeek.py:test_golden` does. | the golden test itself |
 | Files that are not under `/run/swirlgate/` | Only `/run/swirlgate/` is swept when a file is no longer rendered. A file anywhere else must be listed in `swirlgate/apply.py:Paths.managed`, as IPsec's and CrowdSec's are. | `tests/test_zeek.py:test_files_in_the_subdirectory_are_managed_and_reload` shows what to assert |
 | The add-on is missing | The core refuses an apply that renders for a program that is not installed: `swirlgate/apply.py:check` has a branch for `/run/swirlgate/openvpn/server.conf`. Copy it. | `tests/test_openvpn_render.py:test_apply_refuses_without_the_addon` |
@@ -212,7 +213,10 @@ Zeek is the model. The differences from OpenVPN:
   looks at it.
 - A package that installs under `/opt` (Zeek) is wired to the rendered files by a script in `packaging/lib/`
   (`zeek-setup`) that links the vendor's config paths to `/run/swirlgate/<name>/`. The script must be safe to
-  run twice and must keep the vendor's own file as `.dist`.
+  run twice and must keep the vendor's own file as `.dist`. A link must point at a file whenever the package is
+  installed, the add-on on or off: the vendor's maintainer scripts act on what it points at, and a dangling link
+  leaves the package half-configured. The module renders a placeholder while off, and a marker file that exists
+  only while on gates the unit.
 
 ## A worked skeleton
 
@@ -319,18 +323,18 @@ what the add-on costs. That is the bench: a Debian 13 VM that [`dev/BENCH.md`](B
 Aim for the rules above. These are the places where the existing add-ons do not fully meet them, read from the
 code, so a new add-on should not copy them:
 
-- **Removal is `apt remove`, not purge.** `swirlgate/addons/install.py:remove` stops and disables the units,
-  removes the packages and drops the vendor's source, key and preference. It does not unmask a unit the install
-  masked (Suricata's and OpenVPN's stay masked), and it leaves the package's configuration, data and databases
-  (CrowdSec's hub, database and credentials, OpenVPN's CA under `/etc/swirlgate/openvpn`, IPsec's key files,
-  and whatever the vendor's package keeps, such as Zeek's logs). [CrowdSec's guide](../docs/guides/crowdsec.md) says so for CrowdSec.
-  This is a known gap; a new add-on should state in its proposal what it leaves.
+- **Removal is `apt remove`, not purge, on purpose.** `swirlgate/addons/install.py:remove` stops and disables the
+  units, removes the packages, drops the vendor's source, key and preference, unmasks what the install masked
+  (`mask`) and clears the failed state of the package's own units (`package_units`). It keeps the package's
+  settings, data and databases (CrowdSec's hub, database and credentials, OpenVPN's CA under
+  `/etc/swirlgate/openvpn`, IPsec's key files, Suricata's rules, Zeek's logs), and says which of them exist on the
+  box (`keeps`, the answer's `kept`, the Add-ons page). Packages that came in as dependencies stay until the owner
+  runs `apt autoremove`. A new add-on lists its own `keeps` and `package_units`, and states in its proposal what
+  else it leaves.
 - **Only some add-ons refuse a config that names them after removal.** An `[openvpn]` or `[suricata]` apply says
   the add-on is not installed (`swirlgate/apply.py:check`); the other add-ons have no such check of their own.
 - **Not every add-on has its own doctor check.** OpenVPN and IPsec do, Suricata has two, CrowdSec's covers only
   its Console management setting, and Zeek has none of its own (only `check_listen` knows its sockets).
-- **Nothing tests that the unit a registry entry names exists** in `packaging/systemd/`. A typo fails on the
-  bench, at `systemctl enable`, not in the suite.
 - **The vendor repository's packages are not updated by the nightly run.** Zeek and CrowdSec come from a vendor,
   and Debian's unattended upgrades do not touch them.
 

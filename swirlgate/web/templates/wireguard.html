@@ -8,7 +8,20 @@
 
 {% for r in rows %}
 <section class="panel wide">
-  <h2>{{ r.wg.name }} {% if r.up %}<span class="ok">{% trans %}up{% endtrans %}</span>{% else %}<span class="muted">{% trans %}not running{% endtrans %}</span>{% endif %}</h2>
+  <h2>{% if me.is_admin %}<a href="/wireguard?edit={{ r.wg.name | urlencode }}">{{ r.wg.name }}</a>{% else %}{{ r.wg.name }}{% endif %} {% if r.up %}<span class="ok">{% trans %}up{% endtrans %}</span>{% else %}<span class="muted">{% trans %}not running{% endtrans %}</span>{% endif %}</h2>
+  {% if form and editing == [r.wg.name] %}
+  <form method="post" action="/wireguard/{{ r.wg.name }}/edit" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="was" value="{{ form.was }}">
+    <strong>{% trans name=r.wg.name %}Edit {{ name }}{% endtrans %}</strong>
+    <input name="address" value="{{ form.address }}" placeholder="10.8.0.1/24" required>
+    <select name="zone" required>{% for z in zones %}<option{% if z == form.zone %} selected{% endif %}>{{ z }}</option>{% endfor %}</select>
+    <input name="listen_port" value="{{ form.listen_port }}" placeholder="51820" size="6" inputmode="numeric" title="{% trans %}UDP port; empty = dial out only{% endtrans %}">
+    <button class="small">{% trans %}Save{% endtrans %}</button>
+    <a href="/wireguard">{% trans %}Cancel{% endtrans %}</a>
+  </form>
+  <p class="help">{% trans %}The name stays: the key made on this box and the peers' configuration are tied to it.{% endtrans %}</p>
+  {% endif %}
   <p>{% trans address=r.wg.address, zone=r.wg.zone %}Address <code>{{ address }}</code> · zone <strong>{{ zone }}</strong> ·{% endtrans %}
     {% if r.wg.listen_port %}{% trans port=r.wg.listen_port %}listens on UDP {{ port }}{% endtrans %}{% else %}<span class="muted">{% trans %}no listen port (dials out only){% endtrans %}</span>{% endif %}</p>
   <p>{% trans %}Public key:{% endtrans %}
@@ -20,7 +33,7 @@
     <tbody>
     {% for x in r.peers %}
     <tr>
-      <td>{{ x.peer.name }}</td>
+      <td>{% if me.is_admin %}<a href="/wireguard?edit={{ r.wg.name | urlencode }}&amp;peer={{ x.peer.name | urlencode }}">{{ x.peer.name }}</a>{% else %}{{ x.peer.name }}{% endif %}</td>
       <td><code title="{{ x.peer.public_key }}">{{ x.peer.public_key[:2] }}…{{ x.peer.public_key[-4:] }}</code></td>
       <td>{{ x.peer.allowed_ips | join(", ") }}</td>
       <td>{% if x.peer.endpoint %}{{ x.peer.endpoint }}{% if x.peer.keepalive %} <span class="muted">{% trans seconds=x.peer.keepalive %}(keepalive {{ seconds }} s){% endtrans %}</span>{% endif %}
@@ -39,6 +52,23 @@
   </table></div>
 
   {% if me.is_admin %}
+  {% if form and editing | length == 2 and editing[0] == r.wg.name %}
+  <form method="post" action="/wireguard/{{ r.wg.name }}/peers/{{ editing[1] }}/edit" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="was" value="{{ form.was }}">
+    <strong>{% trans name=editing[1] %}Edit {{ name }}{% endtrans %}</strong>
+    <input name="peer" value="{{ form.name }}" placeholder="{% trans %}name (phone){% endtrans %}" required>
+    <input name="public_key" value="{{ form.public_key }}" placeholder="{% trans %}peer public key{% endtrans %}" size="46" required>
+    <input name="allowed_ips" value="{{ form.allowed_ips }}" placeholder="10.8.0.2/32" required title="{% trans %}the peer's tunnel address; networks behind it, comma-separated{% endtrans %}">
+    <input name="endpoint" value="{{ form.endpoint }}" placeholder="{% trans %}host:port (optional){% endtrans %}" title="{% trans %}only for a peer this box dials{% endtrans %}">
+    <input name="keepalive" value="{{ form.keepalive }}" placeholder="{% trans %}keepalive s{% endtrans %}" size="6" inputmode="numeric" title="{% trans %}optional, for a peer behind NAT{% endtrans %}">
+    {% if form.preshared_key %}<span class="muted">{% trans %}preshared key: on (kept){% endtrans %}</span>
+    {% else %}<label class="inline"><input type="checkbox" name="preshared_key">{% trans %}preshared key{% endtrans %}</label>{% endif %}
+    <button class="small">{% trans %}Save{% endtrans %}</button>
+    <a href="/wireguard">{% trans %}Cancel{% endtrans %}</a>
+  </form>
+  <p class="help">{% trans %}The public key is the peer's identity: changing it means the device must be given the new one. A preshared key is never shown and an edit leaves it as it is.{% endtrans %}</p>
+  {% endif %}
   <form method="post" action="/wireguard/{{ r.wg.name }}/peers/add" class="row">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input name="peer" placeholder="{% trans %}name (phone){% endtrans %}" required>

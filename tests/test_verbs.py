@@ -13,6 +13,40 @@ def test_every_verb_is_documented_in_swirlgate_priv():
     assert documented == set(verbs.VERBS)
 
 
+def usage_rows(text: str) -> dict[str, tuple[list[str], str]]:
+    """The usage text's verb lines: name -> (argument names, description)."""
+    out = {}
+    for m in re.finditer(r"^  swirlgate-priv (\S+)((?: [A-Z]+)*)\s{2,}(\S.*)$", text, re.M):
+        out[m[1]] = (m[2].split(), m[3])
+    return out
+
+
+def test_the_usage_text_is_the_table_and_cannot_drift_from_it():
+    rows = usage_rows(priv.USAGE)
+    served = {n: ([], d) for n, d in verbs.SERVE}
+    assert rows == {n: (list(v.argnames), v.desc) for n, v in verbs.VERBS.items()} | served
+    assert priv.__doc__ == priv.USAGE and "{verbs}" not in priv.USAGE
+
+
+def test_every_row_says_what_it_does_and_names_its_arguments():
+    for n, v in verbs.VERBS.items():
+        assert v.desc.strip() == v.desc and len(v.desc) > 8 and "\n" not in v.desc, n
+        assert all(re.fullmatch(r"[A-Z]+", a) for a in v.argnames), n
+        assert v.args == len(v.argnames)
+
+
+def test_the_usage_column_is_aligned_and_has_no_internal_labels():
+    lines = [line for line in verbs.usage().splitlines()]
+    starts = {len(re.match(r"^  swirlgate-priv \S+(?: [A-Z]+)*\s+", line)[0]) for line in lines}
+    assert len(starts) == 1
+    assert not re.search(r"\b[A-Z]\d\b|0\.0\.\d+|TODO|FIXME", priv.USAGE)
+
+
+def test_a_wrong_argument_count_prints_the_usage(capsys):
+    assert priv.main(["wg-psk", "wg0"]) == 2
+    assert "swirlgate-priv wg-psk IFACE PEER" in capsys.readouterr().err
+
+
 def test_every_verb_has_a_branch_in_swirlgate_priv():
     body = PRIV_SRC[PRIV_SRC.index("def main("):]
     # "state" is the fall-through at the end of main

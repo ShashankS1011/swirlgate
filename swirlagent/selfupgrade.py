@@ -40,7 +40,7 @@ _VALUE_RE = re.compile(r"^[A-Za-z0-9._~+:/@ -]{1,128}$")
 _VERSION_RE = re.compile(r"^\s*(?:\*\*\*)?\s+(\S+)\s+(-?\d+)\s*$")
 _SOURCE_RE = re.compile(r"^\s+(-?\d+)\s+(\S.*\S)\s*$")
 HEADER = ("// written by swirlagent: new swirlagent versions install by themselves from the source that offers them "
-          "(docs/guides/brain.md)\n")
+          "(docs/guides/brain-link.md)\n")
 
 
 def _policy(*args: str) -> str | None:

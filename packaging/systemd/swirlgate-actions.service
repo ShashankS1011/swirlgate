@@ -11,16 +11,28 @@
 [Unit]
 Description=swirlgate: put the running timed actions back into their nft sets
 DefaultDependencies=no
+# A unit without default dependencies is stopped at shutdown only through what it requires, and the root file system's
+# mount unit is never stopped: on a box whose /var/lib/swirlgate is not a mount of its own the look below would never
+# run. These two are what a service gets by default; they make the shutdown stop this unit before it is over.
+Conflicts=shutdown.target
+Before=shutdown.target
 RequiresMountsFor=/var/lib/swirlgate
 After=swirlgate-firewall.service
 Before=network-pre.target
 Wants=network-pre.target
 ConditionPathExists=/run/swirlgate/nftables.nft
+# A boot that could not render the config loads a locked ruleset that has none of the sets the ledger fills.
+ConditionPathExists=!/run/swirlgate-boot-failed
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/python3 -m swirlgate.actions load
+# When the box stops, one more look at the ledger: an action that ended since the last one must not be put back by
+# a boot whose clock is wrong. It is stopped before the file system it writes to is unmounted (RequiresMountsFor)
+# and before the ruleset's unit (After=swirlgate-firewall.service).
+ExecStop=/usr/bin/python3 -m swirlgate.actions look
+TimeoutStopSec=30
 
 [Install]
 WantedBy=sysinit.target

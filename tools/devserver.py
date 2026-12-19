@@ -407,6 +407,11 @@ class DemoPriv:
                 _write(marker(args[0], SYSROOT).parent, args[0], "")
             self.installed.add(args[0])
             return 0, {"name": args[0], "installed": True}
+        if verb == "addon-data":
+            return 0, {"name": args[0], "paths": ["/etc/swirlgate/%s" % args[0]], "blocked": None}
+        if verb == "addon-remove-data":
+            self.installed.discard(args[0])
+            return 0, {"name": args[0], "installed": False, "deleted": ["/etc/swirlgate/%s" % args[0]], "left": []}
         if verb == "addon-remove":
             marker(args[0], SYSROOT).unlink(missing_ok=True)
             self.installed.discard(args[0])

@@ -6,6 +6,7 @@ them at once next to the field they belong to. Only a file that is not TOML at a
 """
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import re
 import tomllib
@@ -14,18 +15,18 @@ from pathlib import Path
 
 import tomli_w
 
-from swirlgate import netparse, sshkeys
+from swirlgate import confignorm, fsio, netparse, sshkeys
 
 DEFAULT_PATH = Path("/etc/swirlgate/swirlgate.toml")
 
-NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,9}$")       # fits IFNAMSIZ with a "br-" prefix
-MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
-HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-PORTSPEC_RE = re.compile(r"^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*$")
-RULE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")   # lands in nft comments: no quotes
-TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,9}\Z")       # fits IFNAMSIZ with a "br-" prefix
+MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}\Z")
+HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+PORTSPEC_RE = re.compile(r"^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*\Z")
+RULE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}\Z")   # lands in nft comments: no quotes
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d\Z")
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-PORTRANGE_RE = re.compile(r"^\d{1,5}(-\d{1,5})?$")
+PORTRANGE_RE = re.compile(r"^\d{1,5}(-\d{1,5})?\Z")
 
 
 def unicast_mac(mac) -> bool:
@@ -45,27 +46,27 @@ def _ranges_ascend(spec: str) -> bool:
         if hi and int(lo) > int(hi):
             return False
     return True
-WG_NAME_RE = re.compile(r"^wg\d{1,4}$")
+WG_NAME_RE = re.compile(r"^wg\d{1,4}\Z")
 # An IPsec tunnel is an interface too: "xfrm-<name>". It must fit IFNAMSIZ (15), so the name is at
 # most 10 characters, like NAME_RE but with '-' instead of '_'.
-IPSEC_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,9}$")
+IPSEC_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,9}\Z")
 IPSEC_PROPOSALS = ("modern", "compatible")
 # An IKE identity: an address or a name. swanctl writes it into a quoted conf.d value, so nothing
 # outside these shapes is accepted.
-ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
-WG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$")
+ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}\Z")
+WG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=\Z")
 NOTIFY_EVENTS = ("system", "actions", "brain")
 NOTIFY_SEVERITIES = ("info", "warn", "urgent")    # lowest first
 NOTIFY_MAX = 8
-FEED_NAME_RE = re.compile(r"^[a-z0-9-]{1,32}$")   # also keys the cache file name: keep it path-safe
+FEED_NAME_RE = re.compile(r"^[a-z0-9-]{1,32}\Z")   # also keys the cache file name: keep it path-safe
 # An IANA zone name as under /usr/share/zoneinfo: Area/Location, sometimes three levels. The shape is
 # only a guard; whether it is a zone is decided by the file on this box (ZONE_DIR below).
 # `+` is allowed because tzdata has Etc/GMT+3 (which is UTC-3: POSIX signs are inverted) and GMT+0.
-ZONE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z][A-Za-z0-9_+-]*){0,2}$")
+ZONE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z][A-Za-z0-9_+-]*){0,2}\Z")
 ZONE_DIR = "usr/share/zoneinfo"
 # An XKB layout with an optional variant (us, tr:f). Config only refuses shapes setupcon could not write.
-KEYMAP_RE = re.compile(r"^[a-z]{2,8}(:[a-z0-9_-]{1,20})?$")
-DOH_NAME_RE = re.compile(r"^[a-z0-9-]{1,32}$")    # the name lands in dnscrypt-proxy.toml as a server name
+KEYMAP_RE = re.compile(r"^[a-z]{2,8}(:[a-z0-9_-]{1,20})?\Z")
+DOH_NAME_RE = re.compile(r"^[a-z0-9-]{1,32}\Z")    # the name lands in dnscrypt-proxy.toml as a server name
 # https://<name>[:port]/<path>, a dotted lower-case name and never an IP literal: the TLS certificate
 # is checked against the host in the URL, and dnscrypt-proxy sends it as Host/SNI. The bounds matter:
 # the stamp writes host and path with a one-byte length prefix, so a longer one cannot be encoded
@@ -78,9 +79,9 @@ DOH_PATH_MAX = 250
 # Names answered NXDOMAIN for every device when DoH is on, so that other DoH clients (Firefox,
 # iCloud Private Relay) step aside. A local record for one of them would undo that.
 DOH_CANARIES = ("use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com")
-DOMAIN_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
-ENDPOINT_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}:\d{1,5}$")
-LEASE_RE = re.compile(r"^\d+[mhd]$|^infinite$")
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\Z")
+ENDPOINT_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}:\d{1,5}\Z")
+LEASE_RE = re.compile(r"^(?:\d+[mhd]|infinite)\Z")
 # The export feeds' collector: an IPv4 address or a DNS name, and a port. An address keeps working
 # when DNS does not; a name follows the collector when its address changes. pmacctd resolves a name
 # when it starts, systemd-journal-upload at each connect.
@@ -89,7 +90,7 @@ EXPORT_URL_RE = re.compile(r"^https?://(?P<host>[A-Za-z0-9.-]+):(?P<port>\d{1,5}
 
 POLICIES = ("accept", "reject", "drop")
 PROTOS = ("static", "dhcp", "none", "pppoe")
-PPPOE_USER_RE = re.compile(r"^[A-Za-z0-9@._+-]{1,64}$")
+PPPOE_USER_RE = re.compile(r"^[A-Za-z0-9@._+-]{1,64}\Z")
 RULE_PROTOS = ("tcp", "udp", "icmp", "any")
 # IPv6 per network: off | dhcpv6 (the uplink: RA + DHCPv6 with prefix delegation) |
 # static (address6; with gateway6 the uplink, without it an inside /64 announced by RA) |
@@ -364,6 +365,10 @@ class Dns:
     # dnsmasq logs every query (name, type, asking device) to the journal, where the console's DNS tool
     # and [journal_export] pick it up. Off by default: it is per-device browsing history.
     log_queries: bool = False
+    # dnsmasq's stop-dns-rebind drops an upstream answer in a private range. 127.0.0.0/8 and 0.0.0.0
+    # are let through by default because filtering resolvers answer a blocked name that way and
+    # DNS block lists answer 127.0.0.x; off drops those answers too.
+    rebind_localhost_ok: bool = True
     policy: list[DnsPolicy] = field(default_factory=list)  # [[dns.policy]]
     # Names this box answers NXDOMAIN for, itself: the name and everything below it. A short
     # hand-written list, unlike the blocklists, which are feeds. The one that matters on a real
@@ -492,12 +497,17 @@ GROUPS_SAY = ("notify",)
 GROUPS_ACT = ("maintain", "block", "isolate")
 GRANTABLE = GROUPS_READ + GROUPS_SAY + GROUPS_ACT
 CONSOLE_PORT = 8443         # where the console listens (packaging/systemd/swirlgate-web.service)
+# How many connections one address may hold open to the console at once. A browser keeps about six, an MCP client
+# and the brain one or two each; without a cap a single device can hold every connection the console has and lock
+# the owner out of it. The firewall refuses the ones over it (modules/firewall.py).
+# A connection that both ends have closed no longer counts; one that is half closed counts until it times out.
+CONSOLE_CONNECTIONS_PER_ADDRESS = 64
 BRAIN_PROXY_PORT = 3128     # the update proxy a direct-link brain's apt uses (swirlgate/modules/brain_proxy.py)
 # The host names a direct-link brain's apt may reach through the proxy by default: the distributions'
 # own archives, the project's repository apt.swirlgate.org (plain HTTP like them; its packages are
 # signed, so no tunnel) and Raspberry Pi OS's archive.raspberrypi.com, the one extra host a stock
 # Raspberry Pi OS 13 names (raspi.sources). Any other registry is the deployer's to add
-# (docs/guides/brain.md).
+# (docs/guides/brain-link.md).
 DEFAULT_UPDATE_HOSTS = ("deb.debian.org", "security.debian.org", "archive.ubuntu.com", "security.ubuntu.com",
                         "ports.ubuntu.com", "apt.swirlgate.org", "archive.raspberrypi.com")
 UPDATE_HOSTS_MAX = 32
@@ -515,7 +525,7 @@ BRAIN_APIS = ("openai", "anthropic")
 BRAIN_FALLBACKS = ("act", "notify")
 BRAIN_POLL_KEYS = ("poll_management", "poll_monitoring", "poll_defense")   # seconds between polls, per mode
 BRAIN_WINDOW_MIN = 15                 # the shortest daily window, minutes
-_WINDOW_RE = re.compile(r"^(\d\d:\d\d)-(\d\d:\d\d)$")
+_WINDOW_RE = re.compile(r"^(\d\d:\d\d)-(\d\d:\d\d)\Z")
 
 
 def brain_window(window) -> tuple[int, int] | None:
@@ -529,7 +539,7 @@ def brain_window(window) -> tuple[int, int] | None:
         return None
     return start, end
 MODEL_LOCATIONS = ("on-brain", "private", "external")   # where the model's endpoint is, from its URL
-MODEL_NAME_RE = re.compile(r"^[!-~]{1,128}$")
+MODEL_NAME_RE = re.compile(r"^[!-~]{1,128}\Z")
 _PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in
                       ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"))
 _MODEL_URL_RE = re.compile(r"^(?P<scheme>https?)://(?P<host>[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::(?P<port>\d{1,5}))?"
@@ -547,6 +557,7 @@ class BrainModel:
     model: str
     context_tokens: int = 32768
     allow_external: bool = False
+    temperature: float = 0.2          # what the agent asks the model with (0-2); a server's own default is not used
 
 
 def model_endpoint(url) -> tuple[str, int, str] | None:
@@ -581,6 +592,63 @@ def model_location(url, brain_address: str | None = None) -> str | None:
     return "external"
 
 
+# The counts behind the brain's scan, failed-sign-in, alert, refusal and DNS signals (`[brain.thresholds]`), with the bounds the
+# console accepts and why each end is where it is. The defaults are what swirlagent/signals.py uses when the
+# firewall sends none; tests/test_brain_thresholds.py keeps the two in step.
+BRAIN_THRESHOLDS = {
+    # key: (default, lowest, highest, why the two ends are where they are)
+    "scan_hosts": (10, 5, 1000, "inside hosts one device reached in 10 minutes. Below 5 a device that only looks "
+                                "for a few hosts that are off would be a scan; above 1000 it would take more hosts "
+                                "than an inside network has (the firewall records 1024 per device per minute)"),
+    "scan_ports": (50, 10, 2000, "ports of one inside host one device tried in 10 minutes. Below 10 an ordinary "
+                                 "client of a busy server would be a port scan; above 2000 the firewall's record "
+                                 "(2048 ports of a host per minute) could not show it"),
+    "scan_unanswered_percent": (70, 50, 100, "percent of the device's connections to inside hosts that got no "
+                                             "answer. Below 50 a busy device whose connections mostly succeed "
+                                             "would be a scan; 100 is every one of them"),
+    "login_failures": (10, 5, 200, "failed sign-ins in the window. The console refuses a sixth try within a "
+                                   "minute, so below 5 one person who forgot a password would be an incident; "
+                                   "above 200 only a flood of failed SSH logins or many addresses reaches it"),
+    "login_window_minutes": (5, 2, 10, "minutes the failed sign-ins are counted over. Under 2 the console's own "
+                                       "limit of 5 tries a minute would count as a burst by itself; over 10 the "
+                                       "slips of a whole morning would add up to one incident"),
+    "login_probes": (8, 5, 100, "tries within the window for a name that is no account on the box (failed, or "
+                                "refused by the console's limit). Below 5 one person who mistyped their own "
+                                "name would be an incident; above 100 it could not fire before login_failures "
+                                "(200 at most) is nearly reached anyway"),
+    "alert_rules": (5, 3, 50, "different Suricata rules that alerted for one inside host within 10 minutes. Below 3 "
+                              "one application that trips two rules at once would be an incident; above 50 it "
+                              "could not fire, as the answer lists at most 50 rules per host"),
+    "alert_targets": (10, 5, 250, "different inside hosts one inside host was the source of alerts toward within "
+                                  "10 minutes. Below 5 a server that answers a handful of clients would be a "
+                                  "spread; above 250 it would take more hosts than a /24 network holds"),
+    "brain_refusals": (3, 3, 50, "calls of the brain the firewall refused within 10 minutes. Below 3 one call "
+                                 "refused because a person changed the mode a moment before would be an incident; "
+                                 "above 50 it would need a refusal every 12 seconds for 10 minutes, a flood the "
+                                 "other signals show long before"),
+    "dns_queries_per_round": (500, 200, 50000, "names one client asked within one poll round, which must also be "
+                                               "10 times its own average. Below 200 a client that opens a busy "
+                                               "page or starts a download would be a burst; above 50000 it could "
+                                               "not fire, as the firewall reads at most 50000 query lines"),
+}
+
+
+@dataclass
+class BrainThresholds:
+    """`[brain.thresholds]`: the counts that decide whether the scan, failed-sign-in, alert, refusal and DNS-burst
+    signals exist. A key left out has its default; the signals' weights are not settings."""
+    scan_hosts: int = 10
+    scan_ports: int = 50
+    scan_unanswered_percent: int = 70
+    login_failures: int = 10
+    login_window_minutes: int = 5
+    login_probes: int = 8
+    alert_rules: int = 5
+    alert_targets: int = 10
+    brain_refusals: int = 3
+    dns_queries_per_round: int = 500
+
+
 @dataclass
 class Brain:
     """Where the brain (the second box with the agent) is. `direct`: `network` is reserved for it (one
@@ -595,6 +663,7 @@ class Brain:
     grants: BrainGrants | None = None # absent: no mode grants anything
     fallback: str = "act"             # the model does not answer in time: act | notify (the agent reads it)
     model: BrainModel | None = None   # the owner's model; absent: the brain runs with no model
+    thresholds: BrainThresholds | None = None   # absent: every threshold at its default
     digest_hour: int = 7              # the hour (0-23, the brain box's local time) of the brain's daily digest
     poll_management: int = 30         # seconds between the brain's polls in each mode (5-3600)
     poll_monitoring: int = 30
@@ -630,9 +699,10 @@ def brain_limit_warnings(cfg: "Config") -> list[str]:
             f"and an attacker that keeps going is cut off again only when it is noticed again"]
 
 CONSOLE_TLS = ("self-signed", "acme", "file")
-FQDN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$")
-EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}$")
-CERT_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+-]{1,200}$")
+HOST_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\Z")
+FQDN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]\Z")
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}\Z")
+CERT_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+-]{1,200}\Z")
 
 
 @dataclass(frozen=True)
@@ -661,7 +731,10 @@ class Console:
     `acme`: a certificate from Let's Encrypt for `name`, proved by a DNS-01 challenge through
     `provider`'s API (the console is LAN-only: port 80 is never opened); the API token is not here but in
     /etc/swirlgate/acme.secret. `file`: a certificate and key the admin supplies (any CA, an internal
-    one); `name` is optional there and only checked against what the certificate says."""
+    one); `name` is optional there and only checked against what the certificate says. `docs_public` is
+    independent of the certificate: it lets /docs answer without a sign-in. `allowed_hosts`: names the console
+    answers to besides its own (host name, `name`, the DNS records, the rebind domains), such as a reverse
+    proxy's; a request under any other name is refused (swirlgate/web/hostcheck.py)."""
     tls: str = "self-signed"
     name: str | None = None
     provider: str = "cloudflare"          # acme only
@@ -669,6 +742,8 @@ class Console:
     email: str | None = None              # acme only: the contact address Let's Encrypt may write to
     cert: str | None = None               # file only: the certificate chain (PEM)
     key: str | None = None                # file only: its private key (PEM)
+    docs_public: bool = False             # serve /docs to a client that has not signed in
+    allowed_hosts: list[str] = field(default_factory=list)   # more names the console answers to (a proxy's)
 
 
 @dataclass
@@ -714,6 +789,8 @@ class Config:
     # Sections owned by add-on modules ([suricata], [zeek], ...): kept as plain tables here and
     # validated by the module that owns them (swirlgate.addons.SECTIONS lists which names are allowed).
     extra: dict[str, dict] = field(default_factory=dict)
+    # What `parse` rewrote into a plain form while reading (see swirlgate.confignorm); not part of the file.
+    normalised: list[str] = field(default_factory=list, compare=False, repr=False)
 
     def network(self, name: str) -> Network | None:
         return next((n for n in self.networks if n.name == name), None)
@@ -742,12 +819,14 @@ class Config:
 
 def _check_fetch_url(url, path: str, err) -> None:
     """A URL the box itself connects to: https://, or http:// only to a private address."""
-    m = re.match(r"^(?P<scheme>https?)://(?P<host>[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:\d{1,5})?(/\S*)?$",
+    m = re.match(r"^(?P<scheme>https?)://(?P<host>[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:\d{1,5})?(/\S*)?\Z",
                  url if isinstance(url, str) else "")
     if m is None:
         err(path, "an https:// URL (http:// only to a private address)")
     elif m["scheme"] == "http":
         a = _ip(m["host"].strip("[]"), BOTH)
+        # The library's own is_loopback covers an IPv4-mapped address too (::ffff:127.0.0.1), which is why no
+        # separate unwrapping is done here.
         if a is None or not a.is_private or a.is_loopback:
             err(path, "http:// only to a private address (a box on your own network); otherwise https://")
 
@@ -762,6 +841,23 @@ def argument_name_errors(cfg: "Config", running: "Config | None" = None) -> list
                                              "helper, which refuses an argument that starts with '-')")
             for i, n in enumerate(cfg.notify) if isinstance(n.name, str) and n.name.startswith("-")
             and n.name not in had]
+
+
+def duplicate_errors(cfg: "Config", running: "Config | None" = None) -> list["ConfigError"]:
+    """Two WireGuard peers with one name on one interface: the name keys the peer's preshared key file and
+    the console's edit and delete, so the second would shadow the first. Checked for a new config only (the
+    console's edit, `swirlgate validate`, apply), never in `validate`, which also runs at boot, rollback and
+    reactivate: a config that an older release accepted keeps booting, and a duplicate the running config
+    already has is let through (so an unrelated change still applies). Duplicate static leases, interface
+    names and the rest are `validate`'s own."""
+    def counts(c):
+        found: dict = {}
+        for q in (c.wireguard_peers if c is not None else []):
+            found[(q.interface, q.name)] = found.get((q.interface, q.name), 0) + 1
+        return found
+    had, now = counts(running), counts(cfg)
+    return [ConfigError("wireguard_peer", f"name '{name}' used twice on {iface}")
+            for (iface, name), n in sorted(now.items(), key=str) if n > 1 and n > had.get((iface, name), 0)]
 
 
 def new_mac_errors(cfg: "Config", root: Path = Path("/"), running: "Config | None" = None) -> list["ConfigError"]:
@@ -863,6 +959,33 @@ _KNOWN = set(_TABLES) | {"system", "ipv6", "dhcp", "dns", "ntp", "sqm", "netflow
                          "journal_export", "geoip", "actions", "backup", "brain", "console"}
 
 
+_TYPE_WORDS = {"str": "text (a quoted string)", "int": "a whole number", "bool": "true or false", "list[str]": "a list of quoted strings",
+               "dict[str, str]": "a table of quoted strings"}
+
+
+def _type_problem(annotation: str, value) -> str | None:
+    """What a value must be for a dataclass field of this annotation, or None when it is one. Only the plain shapes
+    the config uses are judged (text, a whole number, true or false, a list of text, a table of text); the field's
+    own validation judges what the value says. A bool is not a number here."""
+    base = annotation.split("#")[0].strip().removesuffix("| None").strip()
+    if base not in _TYPE_WORDS:
+        return None
+    if value is None:
+        return None
+    if base == "str":
+        ok = isinstance(value, str)
+    elif base == "int":
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif base == "bool":
+        ok = isinstance(value, bool)
+    elif base == "list[str]":
+        # a value that is no list at all is for the field's own check, which names what the key takes
+        ok = not isinstance(value, list) or all(isinstance(v, str) for v in value)
+    else:
+        ok = not isinstance(value, dict) or all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
+    return None if ok else _TYPE_WORDS[base]
+
+
 def _build(cls, raw, path: str, errors: list[ConfigError]):
     if not isinstance(raw, dict):
         errors.append(ConfigError(path, "must be a table"))
@@ -872,18 +995,69 @@ def _build(cls, raw, path: str, errors: list[ConfigError]):
     for key in unknown:
         errors.append(ConfigError(f"{path}.{key}", "unknown key"))
     kwargs = {k: v for k, v in raw.items() if k in fields}
+    wrong: set[str] = set()
+    for key in list(kwargs):
+        kwargs[key] = confignorm.number(str(fields[key].type), kwargs[key], f"{path}.{key}", _NOTES.get())
+        problem = _type_problem(str(fields[key].type), kwargs[key])
+        if problem:
+            errors.append(ConfigError(f"{path}.{key}", problem))
+            wrong.add(key)
+            del kwargs[key]
     try:
         return cls(**kwargs)
     except TypeError as e:
-        missing = re.findall(r"'(\w+)'", str(e))
-        for key in missing or ["?"]:
+        missing = [k for k in re.findall(r"'(\w+)'", str(e)) if k not in wrong]
+        for key in missing or ([] if wrong else ["?"]):
             errors.append(ConfigError(f"{path}.{key}", "required"))
         return None
 
 
+def _control_character(ch: str) -> bool:
+    return confignorm.control(ch)
+
+
+def _control_errors(value, path: str) -> list[ConfigError]:
+    """Every string in the document, keys included, that holds a control character (a line break, a tab, NUL,
+    ESC) or a Unicode line or paragraph separator. The rendered files (nftables, dnsmasq, systemd units, the
+    Suricata, Zeek and CrowdSec files, the VPN files) are line-oriented, and a string that carries a line break
+    into one of them writes a line of its own: refusing it here guards every field at once, whatever a module
+    checks after it."""
+    out: list[ConfigError] = []
+    if isinstance(value, str):
+        if any(_control_character(c) for c in value):
+            out.append(ConfigError(path, "contains a control character or a line break"))
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            where = f"{path}.{k}" if path else str(k)
+            if isinstance(k, str) and any(_control_character(c) for c in k):
+                out.append(ConfigError(path or "?", "a key contains a control character or a line break"))
+            else:
+                out += _control_errors(v, where)
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            out += _control_errors(v, f"{path}[{i}]")
+    return out
+
+
+_NOTES: contextvars.ContextVar[list] = contextvars.ContextVar("config_normalised", default=[])
+
+
 def parse(data: dict) -> tuple[Config, list[ConfigError]]:
-    """Turn a TOML document (already decoded) into a Config plus every problem found."""
-    errors: list[ConfigError] = []
+    """Turn a TOML document (already decoded) into a Config plus every problem found. Forms of a value with one
+    obvious meaning that the checks below would refuse (`swirlgate.confignorm`) are rewritten first, and listed in
+    `Config.normalised`."""
+    data, notes = confignorm.normalise(data)
+    token = _NOTES.set(notes)
+    try:
+        cfg, errors = _parse(data)
+    finally:
+        _NOTES.reset(token)
+    cfg.normalised = notes
+    return cfg, errors
+
+
+def _parse(data: dict) -> tuple[Config, list[ConfigError]]:
+    errors: list[ConfigError] = _control_errors(data, "")
     cfg = Config()
     from swirlgate.addons import SECTIONS     # late: addons imports config
     for key in sorted(set(data) - _KNOWN):
@@ -947,6 +1121,8 @@ def parse(data: dict) -> tuple[Config, list[ConfigError]]:
             cfg.brain.grants = _build(BrainGrants, cfg.brain.grants, "brain.grants", errors)
         if cfg.brain is not None and cfg.brain.model is not None:
             cfg.brain.model = _build(BrainModel, cfg.brain.model, "brain.model", errors)
+        if cfg.brain is not None and cfg.brain.thresholds is not None:
+            cfg.brain.thresholds = _build(BrainThresholds, cfg.brain.thresholds, "brain.thresholds", errors)
     for key, cls in _TABLES.items():
         items = data.get(key, [])
         if not isinstance(items, list):
@@ -1069,7 +1245,10 @@ def zone_ok(name, root: Path = Path("/")) -> bool:
     comes first so a name with `..` or a leading `/` never reaches the path."""
     if not isinstance(name, str) or not ZONE_RE.match(name):
         return False
-    return (Path(root) / ZONE_DIR / name).is_file()
+    try:
+        return (Path(root) / ZONE_DIR / name).is_file()
+    except OSError:                       # a name too long for the file system is not a zone
+        return False
 
 
 def validate(cfg: Config, root: Path = Path("/")) -> list[ConfigError]:
@@ -1382,19 +1561,19 @@ def validate(cfg: Config, root: Path = Path("/")) -> list[ConfigError]:
     if not isinstance(cfg.dns.upstream, list) or any(_ip(u, BOTH) is None for u in cfg.dns.upstream):
         err("dns.upstream", "a list of IPv4 or IPv6 addresses")
     if not isinstance(cfg.dns.rebind_domains, list) or any(
-            not isinstance(d, str) or not re.match(r"^[a-z0-9.-]+$", d) for d in cfg.dns.rebind_domains):
+            not isinstance(d, str) or not re.match(r"^[a-z0-9.-]+\Z", d) for d in cfg.dns.rebind_domains):
         err("dns.rebind_domains", "a list of domain names")
     if not isinstance(cfg.dns.blocklists, list) or any(
-            not isinstance(u, str) or not re.match(r"^https://[A-Za-z0-9.-]+(:\d+)?/\S*$", u) for u in cfg.dns.blocklists):
+            not isinstance(u, str) or not re.match(r"^https://[A-Za-z0-9.-]+(:\d+)?/\S*\Z", u) for u in cfg.dns.blocklists):
         err("dns.blocklists", "a list of https:// URLs")
     if not isinstance(cfg.dns.allow, list) or any(
-            not isinstance(d, str) or not re.match(r"^[a-z0-9.-]+$", d) for d in cfg.dns.allow):
+            not isinstance(d, str) or not re.match(r"^[a-z0-9.-]+\Z", d) for d in cfg.dns.allow):
         err("dns.allow", "a list of domain names")
     for i, f in enumerate(cfg.dns.feed):
         p = f"dns.feed[{i}]"
         if not isinstance(f.name, str) or not FEED_NAME_RE.match(f.name):
             err(f"{p}.name", "lowercase letters, digits and dashes, up to 32")
-        if not isinstance(f.url, str) or not re.match(r"^https://[A-Za-z0-9.-]+(:\d+)?/\S*$", f.url):
+        if not isinstance(f.url, str) or not re.match(r"^https://[A-Za-z0-9.-]+(:\d+)?/\S*\Z", f.url):
             err(f"{p}.url", "an https:// URL")
         if not isinstance(f.enabled, bool):
             err(f"{p}.enabled", "true or false")
@@ -1440,6 +1619,8 @@ def validate(cfg: Config, root: Path = Path("/")) -> list[ConfigError]:
             err(f"{p}.feeds", f"names of [[dns.feed]]: {', '.join(sorted(feed_names)) or 'none defined'}")
     if not isinstance(cfg.dns.log_queries, bool):
         err("dns.log_queries", "true or false")
+    if not isinstance(cfg.dns.rebind_localhost_ok, bool):
+        err("dns.rebind_localhost_ok", "true or false")
     if cfg.dns.doh and cfg.dns.doh_fallback not in ("none", "plain"):
         err("dns.doh_fallback", '"none" (fail when DoH is down) or "plain" (fall back to upstream)')
     if cfg.dns.doh and cfg.dns.doh_fallback == "plain" and not cfg.dns.upstream:
@@ -1758,6 +1939,11 @@ def validate(cfg: Config, root: Path = Path("/")) -> list[ConfigError]:
 def _validate_console(c: Console, err) -> None:
     """[console]. Which keys belong to which mode is checked here; whether the files named by
     `cert` and `key` exist and match is the module's to say at apply (modules/console_tls.py)."""
+    if not isinstance(c.docs_public, bool):
+        err("console.docs_public", "true or false")
+    if (not isinstance(c.allowed_hosts, list) or len(c.allowed_hosts) > 32
+            or any(not isinstance(n, str) or len(n) > 253 or not HOST_NAME_RE.match(n) for n in c.allowed_hosts)):
+        err("console.allowed_hosts", "a list of at most 32 lower-case host names (no port, no address)")
     if c.tls not in CONSOLE_TLS:
         err("console.tls", " | ".join(f'"{t}"' for t in CONSOLE_TLS))
         return
@@ -1820,6 +2006,8 @@ def _validate_brain_modes(b: Brain, err) -> None:
         elif int(mac[:2], 16) & 1 or mac == "00:00:00:00:00:00":
             err("brain.wake_mac", "a unicast MAC: the brain's own network card (not multicast, not broadcast, not zero)")
     _validate_brain_updates(b, err)
+    if b.thresholds is not None:
+        _validate_brain_thresholds(b.thresholds, err)
     if b.grants is None:
         return
     for mode in BRAIN_MODES:
@@ -1881,6 +2069,14 @@ def _validate_host_list(key: str, hosts, err) -> bool:
     return True
 
 
+def _validate_brain_thresholds(t: BrainThresholds, err) -> None:
+    """[brain.thresholds]: whole numbers inside BRAIN_THRESHOLDS' bounds, each refused with what it counts."""
+    for key, (_, low, high, why) in BRAIN_THRESHOLDS.items():
+        v = getattr(t, key)
+        if isinstance(v, bool) or not isinstance(v, int) or not low <= v <= high:
+            err(f"brain.thresholds.{key}", f"{low}-{high}, {why}")
+
+
 def _validate_brain_model(cfg: Config, err) -> None:
     """[brain.model]. The three-way class comes from the URL's host (model_location)."""
     b = cfg.brain
@@ -1892,6 +2088,10 @@ def _validate_brain_model(cfg: Config, err) -> None:
     if isinstance(m.context_tokens, bool) or not isinstance(m.context_tokens, int) \
             or not 4096 <= m.context_tokens <= 2000000:
         err("brain.model.context_tokens", "4096-2000000")
+    if isinstance(m.temperature, bool) or not isinstance(m.temperature, (int, float)) \
+            or not 0 <= m.temperature <= 2:
+        err("brain.model.temperature", "0-2 (a number); the Anthropic API takes at most 1, so the agent sends "
+                                       "min(temperature, 1) there")
     if not isinstance(m.allow_external, bool):
         err("brain.model.allow_external", "true or false")
         return
@@ -2145,6 +2345,8 @@ def dumps(cfg: Config) -> str:
         dns_data.pop("doh_fallback", None)    # means nothing without DoH servers: keep it out of the file
     if dns_data.get("log_queries") is False:
         del dns_data["log_queries"]           # the default stays out of the file
+    if dns_data.get("rebind_localhost_ok") is True:
+        del dns_data["rebind_localhost_ok"]
     data["dns"] = dns_data
     if cfg.ntp is not None:
         data["ntp"] = {"servers": list(cfg.ntp.servers), "serve": list(cfg.ntp.serve)}
@@ -2168,7 +2370,8 @@ def dumps(cfg: Config) -> str:
         data["backup"] = _clean(cfg.backup)
     if cfg.console is not None:
         data["console"] = _clean(cfg.console)
-        for key, default in (("provider", "cloudflare"), ("staging", False)):
+        for key, default in (("provider", "cloudflare"), ("staging", False), ("docs_public", False),
+                             ("allowed_hosts", [])):
             if data["console"].get(key) == default:
                 del data["console"][key]
     if cfg.brain is not None:
@@ -2180,6 +2383,15 @@ def dumps(cfg: Config) -> str:
                              ("update_inside_hosts", [])):
             if data["brain"].get(key) == default:
                 del data["brain"][key]
+        if isinstance(data["brain"].get("model"), dict) and data["brain"]["model"].get("temperature") == 0.2:
+            del data["brain"]["model"]["temperature"]                 # the default stays out of the file
+        th = data["brain"].get("thresholds")
+        if th is not None:
+            th = {k: v for k, v in th.items() if v != BRAIN_THRESHOLDS[k][0]}
+            if th:                                  # all defaults: the table stays out of the file
+                data["brain"]["thresholds"] = th
+            else:
+                del data["brain"]["thresholds"]
     for key, table in cfg.extra.items():
         data[key] = table
     text = tomli_w.dumps(data)
@@ -2193,7 +2405,6 @@ def dumps(cfg: Config) -> str:
 
 
 def save(cfg: Config, path: Path) -> None:
-    """Write atomically: a half-written config is a box that boots without a network."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(dumps(cfg))
-    tmp.replace(path)
+    """Write atomically and to the disk before the rename: a half-written config, or a rename that outlives the
+    data it points at after a power cut, is a box that boots without a network."""
+    fsio.atomic_write(path, dumps(cfg))

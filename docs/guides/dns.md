@@ -11,10 +11,44 @@ answered without asking anyone: the local records, the blocklists, and the names
 
 ## Device names are answered on every network
 
-A device that takes a DHCP lease is answered by name, and its address is answered back to its name, to a
-client on any network the box serves: there is one resolver and one set of names. A client on a guest or IoT
-network can therefore learn the names and addresses of devices on your other networks, although the firewall
-does not let it reach them. There is no setting to keep names inside their own network.
+**This is a limit of this release, not a setting you have missed.** The box has one resolver and one set of
+names. A device that takes a DHCP lease is answered by name, and its address is answered back to its name, to a
+client on any network the box serves. A client on a guest or IoT network can therefore learn the names and
+addresses of devices on your other networks, although the firewall does not let it reach them. There is no
+setting to keep names inside their own network.
+
+What is answered is a lease's name, a `[[host]]` name and a `[[dns_record]]` name. A device with a static
+address of its own, no lease and no such entry is not in the answers.
+
+When you confirm a change, the leases of a network that is no longer configured (removed, or renumbered so
+that its old addresses lie in no network of the box) are dropped, so the resolver stops answering their names and
+addresses. DHCP and DNS restart for that moment, and only when there is such a lease. A change that is rolled
+back drops nothing, and a lease inside a network that is still configured is never touched.
+
+## Rebind protection and loopback answers
+
+The resolver drops an answer from upstream that points into a private range: a name on the internet that
+resolves to an address inside your network is the first step of a DNS rebinding attack, where a web page
+reaches devices behind the firewall. `[dns] rebind_domains` lists the names you own that may do this.
+
+One range is let through by default: `127.0.0.0/8` and `0.0.0.0`. Filtering resolvers answer a blocked name
+with `0.0.0.0` or `127.0.0.1`, and DNS block lists (DNSBL lookups) answer `127.0.0.x` for "listed". Without
+the exception those answers are dropped and the client sees a failed lookup instead of the resolver's
+verdict.
+
+```toml
+[dns]
+rebind_localhost_ok = false      # default true
+```
+
+Turning it off protects against a name on the internet that answers `127.0.0.1`: a web page can then point
+the browser at a service running on the computer itself, which often trusts everything that comes from
+itself. What it breaks: a filtering upstream's "blocked" answer
+(`0.0.0.0`) is dropped and the client gets no answer at all, which some programs retry for a long time,
+and a DNSBL lookup (a mail server checking a sender) gets no answer instead of "listed". Leave it on unless
+you use neither and want the stricter behaviour. It applies to the main resolver and to every
+`[[dns.policy]]` instance. Other ranges stay as dnsmasq has them; the list is in
+[Hardening](../explanation/hardening.md#dns-answers-what-the-box-filters-and-what-it-does-not).
 
 ## Local records
 
@@ -57,3 +91,13 @@ and answers: a way to keep one name alive under a domain that is otherwise cut o
 The same mechanism is already at work for three names when DoH is on: `use-application-dns.net`,
 `mask.icloud.com` and `mask-h2.icloud.com`, so a browser or iCloud Private Relay steps aside and uses
 swirlgate's DNS instead. Those are built in; `nxdomain` is yours.
+
+## DNS over HTTPS that reaches no server
+
+With `[[dns.doh]]` set, the proxy (`swirlgate-doh.service`) can be running and still reach none of its servers, for
+example behind another router that blocks DoH. Then no name resolves for any device (with `doh_fallback = "none"`),
+or the plain `[dns] upstream` servers answer instead (with `"plain"`). `sudo swirlgate doctor` shows it as a warning on
+`dns-servers` ("the proxy reaches none of its servers"), read from the proxy's own log, and the DNS page says the proxy
+is running but nothing gets answered. Check whether the network upstream of the box lets port 443 through to the
+server's address, try another server, or set `doh_fallback = "plain"` with `[dns] upstream`. When only some servers
+answer, doctor stays green and names how many do.

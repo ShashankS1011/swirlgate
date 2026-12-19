@@ -6,7 +6,7 @@
 {% if not installed %}
 <p>{% trans %}Zeek is an add-on, and it is not on this box yet. <a href="/addons">Install the Zeek add-on first</a>; its settings appear here once it is installed.{% endtrans %}</p>
 {% else %}
-<p class="muted">{% trans %}Zeek writes connection, DNS, HTTP and TLS metadata about the traffic on the networks you pick below. Changes are staged until you apply them on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
+<p class="muted">{% trans %}Zeek keeps a record of every connection on the networks you pick: who talked to whom, which names were asked, which sites were visited (connection, DNS, HTTP and TLS records). It does not record the content of the traffic. Active once applied on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
 {% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
 
 {% if me.is_admin %}
@@ -33,7 +33,7 @@
 {% endif %}
 
 <h2>{% trans %}Where it looks{% endtrans %}</h2>
-<p class="help">{% trans %}One Zeek cluster runs on this box: a manager, a proxy and a logger, plus one capture worker per watched network (on that network's device — a bridge device when the network spans several ports). Traffic between two devices behind the same external switch never reaches the box and is not seen; traffic between two of the box's own ports on one bridge crosses the bridge device it listens on. Watch the networks: a flow between two watched networks is seen on both. Pick the internal networks, not the upstream one: then each internet-bound flow is seen once, with the client's real address.{% endtrans %}</p>
+<p class="help">{% trans %}You pick what to watch by network; a network on several ports is watched as a whole. Traffic between two devices on a switch outside the box never reaches the box and is not seen. With two networks watched, a connection between them is seen on both. Pick the internal networks, not the uplink: then each internet-bound connection is seen once, with the device's real address.{% endtrans %}</p>
 
 <h2>{% trans %}Nodes{% endtrans %}</h2>
 <div class="table-wrap"><table>

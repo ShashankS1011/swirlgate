@@ -15,7 +15,7 @@ from swirlgate import fsio
 
 SECRET = "etc/swirlgate/pppoe.secret"
 OPTIONS = "run/swirlgate/pppoe.options"
-PASSWORD_RE = re.compile(r'^[\x20-\x7e]{1,128}$')
+PASSWORD_RE = re.compile(r'^[\x20-\x7e]{1,128}\Z')
 
 
 class SecretError(ValueError):

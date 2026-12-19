@@ -6,6 +6,9 @@
   a check that was not `fail` and now is   -> warn
   a check that was `fail` and now is not   -> info  (also when the check is gone from doctor)
 
+An accepted warning is not news and no failure can be accepted, so what the watch tells does not depend on the list;
+it only drops the acceptances whose finding is gone (swirlgate.accepted).
+
 The first run (no watch.json, or one that cannot be read) records the levels and says nothing: a box
 that already has a failing check is not news at install time. Runs as root, like doctor.
 
@@ -46,8 +49,19 @@ def _refill() -> list[str]:
     return actions.reconcile()
 
 
+def _lapse(checks: list[doctor.Check], root: Path | None = None) -> None:
+    """An accepted warning whose finding is gone is dropped (swirlgate.accepted.lapse), so that one that comes back
+    is a warning until it is accepted again. Best effort: the watch's job is the failing checks."""
+    try:
+        from swirlgate import accepted, priv
+        accepted.lapse(root, checks, audit=lambda action, detail: priv._audit(action, detail, "swirlgate", limit=500))
+    except Exception:                      # noqa: BLE001 — a list that cannot be written is not a reason to miss a failure
+        pass
+
+
 def watch(run_checks: Callable[[], list[doctor.Check]] = doctor.run_all, path: Path = WATCH_PATH,
-          emit: Callable[..., bool] = notify.emit, refill: Callable[[], list[str]] = _refill) -> int:
+          emit: Callable[..., bool] = notify.emit, refill: Callable[[], list[str]] = _refill,
+          root: Path | None = None) -> int:
     """One look. Returns how many messages it queued."""
     sent = 0
     try:
@@ -60,6 +74,7 @@ def watch(run_checks: Callable[[], list[doctor.Check]] = doctor.run_all, path: P
                 + ". Swirlgate action list shows what runs now.")
         sent += bool(emit("system", "warn", "Timed actions put back into their sets", text, source=SOURCE))
     checks = run_checks()
+    _lapse(checks, root)
     now = {c.name: c.level for c in checks}
     before = _load(path)
     if before is not None:

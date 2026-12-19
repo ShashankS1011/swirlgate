@@ -5,7 +5,7 @@
   POST /networks/{name}/delete
 Empty form strings mean "not set" (None). Every POST checks CSRF and needs an admin.
 """
-from tests.web_util import env, viewer  # noqa: F401
+from tests.web_util import env, viewer, was  # noqa: F401
 
 
 def test_lists_networks(env):
@@ -43,7 +43,7 @@ def test_add_with_a_taken_port_is_refused(env):
 
 def test_edit_address_and_clear_gateway(env):
     client, csrf, stage, *_ = env
-    r = client.post("/networks/srv/edit", data={"csrf": csrf, "zone": "srv", "proto": "static",
+    r = client.post("/networks/srv/edit", data={"csrf": csrf, "was": was(stage, "network", "srv"), "zone": "srv", "proto": "static",
                                                 "address": "192.168.50.1/23", "gateway": ""}, follow_redirects=False)
     assert r.status_code == 303
     n = stage.load()[0].network("srv")
@@ -52,7 +52,7 @@ def test_edit_address_and_clear_gateway(env):
 
 def test_edit_refused_when_it_strands_a_route(env):
     client, csrf, stage, *_ = env
-    r = client.post("/networks/wan/edit", data={"csrf": csrf, "zone": "wan", "proto": "static",
+    r = client.post("/networks/wan/edit", data={"csrf": csrf, "was": was(stage, "network", "wan"), "zone": "wan", "proto": "static",
                                                 "address": "10.0.0.6/30", "gateway": ""})
     assert r.status_code == 400 and "route[0].via" in r.text
     assert not stage.staged_path.exists()
@@ -60,7 +60,7 @@ def test_edit_refused_when_it_strands_a_route(env):
 
 def test_switch_to_dhcp_client(env):
     client, csrf, stage, *_ = env
-    r = client.post("/networks/iot/edit", data={"csrf": csrf, "zone": "iot", "proto": "dhcp",
+    r = client.post("/networks/iot/edit", data={"csrf": csrf, "was": was(stage, "network", "iot"), "zone": "iot", "proto": "dhcp",
                                                 "address": "", "gateway": ""})
     # iot has DHCP server config, which needs a static network: refused
     assert r.status_code == 400 and "dhcp.iot" in r.text
@@ -90,3 +90,14 @@ def test_viewer_sees_but_cannot_change(viewer):
 def test_csrf(env):
     client, _, stage, *_ = env
     assert client.post("/networks/home/delete", data={"csrf": "x"}).status_code == 403
+
+
+def test_two_tabs_cannot_overwrite_a_network(env):
+    client, csrf, stage, *_ = env
+    opened = was(stage, "network", "srv")
+    form = {"csrf": csrf, "was": opened, "zone": "srv", "proto": "static", "address": "192.168.50.1/23", "gateway": ""}
+    assert client.post("/networks/srv/edit", data=form, follow_redirects=False).status_code == 303
+    r = client.post("/networks/srv/edit", data={**form, "address": "192.168.60.1/24"})
+    assert r.status_code == 400 and "changed since the page was loaded" in r.text
+    assert stage.load()[0].network("srv").address == "192.168.50.1/23"
+    assert f'name="was" value="{was(stage, "network", "srv")}"' in client.get("/networks").text

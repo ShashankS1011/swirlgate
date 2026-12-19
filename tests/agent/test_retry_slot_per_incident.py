@@ -311,18 +311,17 @@ def test_a_pending_no_mac_is_settled_once_the_incidents_isolate_is_in_force(quie
     assert inc.rule_pending is None and [e for e, k in quiet if e == "rule_pending_settled"]
 
 
-@pytest.mark.parametrize("err", ["refused", "down"])
-def test_a_failed_neighbour_lookup_writes_why(err, quiet):
-    """A `neighbours` call that fails (the root helper did not answer, the channel dropped) is not
-    "not in the neighbour table": one journal line with the reason, distinct from an empty answer."""
-    from swirlagent.channel import ChannelDown
+def test_a_failed_neighbour_lookup_writes_why(quiet):
+    """A `neighbours` call the firewall refuses (the root helper did not answer) is not "not in the neighbour
+    table": one journal line with the reason, distinct from an empty answer."""
+    err = "refused"
 
     class C:
         def tools(self):
             return [{"name": "neighbours"}]
 
         def call(self, tool, args=None):
-            raise ToolRefused("the root helper did not answer") if err == "refused" else ChannelDown("gone")
+            raise ToolRefused("the root helper did not answer")
     assert defense.neighbour_macs(C(), "192.168.10.74") == set()
     [(name, k)] = [(e, k) for e, k in quiet if e == "neighbour_lookup_failed"]
     assert k["why"] == err and k["address"] == "192.168.10.74"

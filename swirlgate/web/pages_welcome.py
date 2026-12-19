@@ -35,7 +35,7 @@ from fastapi.responses import HTMLResponse
 from swirlgate import audit, db, sshkeys, users
 from swirlgate.config import Config, Dhcp, Forwarding, Network, Ntp, Rule, SshKey
 from swirlgate.web.pages import FormError, editor
-from swirlgate.web.staging import canonical
+from swirlgate.web.staging import MOVED_UNDER_STAGED, apply_audit_detail, apply_failed, canonical
 from swirlgate.web.pages_dhcp import dhcp_numbers
 from swirlgate.web.pages_firewall import set_zone, zone_fields
 from swirlgate.web.pages_general import keymap_names, zone_names
@@ -424,16 +424,8 @@ def register(app: FastAPI) -> None:
         wording as /changes/apply — from here the Pending page takes over. A successful one is also
         the wizard's end, so the flag goes in on the way to /changes/pending."""
         h["check_csrf"](session, csrf)
-        if not stage.has_changes():
-            return h["back"]("/welcome/6")
-        code, out = stage.priv("apply")
-        audit.record(conn, session.user.username, "welcome.apply",
-                     ("refused: " if code == 2 else "timeout: " if code == 124 else "")
-                     + (out.get("error", "") if code in (2, 124) else "pending")[:500])
-        if code == 2:
-            return step6_page(request, session, 400, out.get("error", "refused"))
-        db.set_setting(conn, db.WELCOME_DONE, "1")
-        return h["back"]("/changes/pending")
+        return h["start_apply"](request, session, "welcome.apply", wizard=True, nothing="/welcome/6",
+                                refuse=lambda req, sess, status, msg: step6_page(req, sess, status, msg))
 
     # The step routes: one GET and one POST for every entry in STEPS. Next stages that step's part and moves
     # to the next step; Skip finishes the wizard where it stands, keeping what was staged.

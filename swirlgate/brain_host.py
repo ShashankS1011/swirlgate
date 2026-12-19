@@ -24,7 +24,7 @@ import sqlite3
 import subprocess
 from collections.abc import Callable, Iterable
 
-from swirlgate import config, neighbours
+from swirlgate import config, neighbours, safefs
 
 
 def _mac(value) -> str | None:
@@ -112,7 +112,7 @@ def stored_mac(state_dir) -> str | None:
     if not path.exists():
         return None
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        conn = safefs.sqlite_ro(path, 5)
     except sqlite3.Error:
         return None
     try:

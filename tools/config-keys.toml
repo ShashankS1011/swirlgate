@@ -5,10 +5,20 @@
 
 [_page]
 intro = """Everything swirlgate does comes from one file, `/etc/swirlgate/swirlgate.toml`. The console
-edits it; `swirlgate validate` checks it; `swirlgate apply` makes it real, with a confirm window. This page
+edits it; `swirlgate validate` checks it; `swirlgate apply` makes it real, with a confirm window; without a confirm the box goes back to the last **confirmed** config, and a file edited in `/etc` in place is a change like any other (see [Apply and rollback](../explanation/how-it-works.md#what-a-rollback-goes-back-to)). This page
 lists every section and key the file accepts. Names (of ports, networks, zones) are lower case letters,
 digits and `_`, starting with a letter, at most 10 characters, unless a key says otherwise. A key with
-the default **required** must be there; **—** means unset."""
+the default **required** must be there; **—** means unset. A value of the wrong type (a list where a
+name is expected, `true` where a number is) is refused with the key's name, and no text value may contain a line
+break or another control character: the files swirlgate writes are one setting to a line.
+
+A file written by an earlier release can hold a few forms that those rules would refuse. They have one obvious
+meaning, so they are read as the plain form and written back that way at the next confirm (the list is in the
+[upgrade guide](../guides/updates.md#a-config-from-an-earlier-release)): a line break or tab around a value, a tab
+inside `quarantine.note` (read as a space), a whole number written with a decimal point (`9.0`), a true/false key
+written as `0` or `1`, `true` or `false` in the DHCP `start` and `limit` (read as 1 and 0), and a
+`[dns] doh_fallback` that holds anything but `none` or `plain` while no `[[dns.doh]]` server is set (dropped: it was
+never read)."""
 
 [system]
 _ = "The box itself. Every key is optional: unset, swirlgate leaves that part of the OS as it is."
@@ -22,7 +32,8 @@ box's RAM either way."""
 
 [port]
 _ = """A physical network port, found by its NIC's MAC address, so the name stays with the socket
-whatever order the kernel finds the NICs in. `swirlgate ports` lists the NICs a box has."""
+whatever order the kernel finds the NICs in. `swirlgate ports` lists the NICs a box has with the MAC to put here: the wired NICs alone before there is a
+config, and with one the ports it names, then the NICs it does not."""
 name = "What the rest of the config calls the port (`lan1`, `wan`)."
 mac = "The NIC's own permanent MAC address, lower case: how swirlgate finds the port. Never a multicast MAC."
 clone_mac = """The MAC the port uses on the wire instead of its own, for a provider that only answers the
@@ -158,6 +169,7 @@ testers = "The hosts you allow to test this network (a scanner, a penetration-te
 _ = "The box's DNS resolver (dnsmasq), which every inside network uses."
 upstream = "The resolvers the box asks, IPv4 or IPv6 addresses. Empty (and no `[[dns.doh]]`): the box asks the servers its uplink learnt by DHCP or PPPoE, and a fixed-address uplink learns none, so set them there."
 rebind_domains = "Domains whose answers may be private addresses despite rebind protection (your own split-horizon names)."
+rebind_localhost_ok = "Let answers in `127.0.0.0/8` and `0.0.0.0` through rebind protection (default `true`). Filtering resolvers and DNS block lists answer a blocked name that way; `false` drops those answers, so the client sees a failed lookup instead. See [DNS](../guides/dns.md#rebind-protection-and-loopback-answers)."
 allow = "Names never blocked by a feed, with everything below them."
 doh_fallback = "With `[[dns.doh]]`: `none` (no DNS when every DoH server fails) or `plain` (fall back to `upstream`)."
 log_queries = "Log every query (name, type, asking device) to the journal. Off by default: it is per-device browsing history."
@@ -270,7 +282,8 @@ _ = """The certificate the console presents on port 8443, and the MCP endpoint w
 is the self-signed certificate made at install time. `acme` gets a trusted one from Let's Encrypt for `name`,
 proved through your DNS provider's API (the console stays LAN-only: nothing is opened on the WAN); `file` uses a
 certificate and key you supply from any CA, your own included. The DNS provider's API token is not here: set it
-on System → Certificate (it is kept in `/etc/swirlgate/acme.secret`, root only)."""
+on System → Certificate (it is kept in `/etc/swirlgate/acme.secret`, root only). The section also holds `docs_public`,
+which is about the on-box documentation and not about the certificate, and `allowed_hosts`, which is about the names the console answers to."""
 tls = "`self-signed` (the install-time certificate), `acme` (Let's Encrypt, DNS-01) or `file` (your own certificate and key)."
 name = "The console's fully qualified name, such as `swirlgate.example.net`. Required for `acme`; for `file` it is checked against what the certificate says (a warning, not a refusal)."
 provider = "`acme` only: the DNS provider that answers the challenge. `cloudflare` today."
@@ -278,6 +291,8 @@ staging = "`acme` only: use Let's Encrypt's staging CA (its certificates are not
 email = "`acme` only: a contact address Let's Encrypt may write to about problems with the certificate. Optional."
 cert = "`file` only: the certificate chain, PEM, as an absolute path. Read at apply and again every day, so a certificate you renew yourself is picked up."
 key = "`file` only: its private key, PEM, as an absolute path. Must belong to `cert`."
+docs_public = "`false` (default): the documentation under `/docs` is served only to a signed-in console user, of any role; anyone else is sent to the sign-in page and, after signing in, back to the page they asked for. `true` serves it to every client that can reach the console, as before. It has no effect on the certificate and applies with the next apply (the console reads the running config)."
+allowed_hosts = "Names the console answers to besides its own: a reverse proxy's name, an alias. The console refuses (421) a request whose `Host` is none of: an IP address, `localhost`, the box's host name (also with `.local`), `name` above, a `[[dns_record]]` name, a domain of `[dns] rebind_domains`, or one of these; list a name here when it is none of those. Lower-case host names without a port, at most 32. Applies with the next apply (the console reads the running config and the staged one). See [Hardening](../explanation/hardening.md#the-host-header)."
 
 [brain]
 _ = """Where the brain is: the second box that runs the agent. `direct` is the recommended way: a port of this
@@ -311,12 +326,26 @@ url = "The endpoint's base URL as the brain sees it, e.g. `http://127.0.0.1:8081
 model = "The model's name as the endpoint knows it: 1-128 printable characters, no spaces."
 context_tokens = "How much the brain may put in one request, 4096-2000000 tokens (default 32768)."
 allow_external = "`false` (default). `true` says you know the endpoint is outside your network and that what the brain sends it leaves with it."
+temperature = "The sampling temperature the brain asks the model with, 0-2 (default 0.2). A low value keeps the replies steady: a server's own default is often 1.0, at which a model now and then answers without the tool call the brain needs. The Anthropic API takes 0-1, so the brain sends at most 1 there, and a server that refuses the setting is asked again without it."
 
 ["brain.grants"]
-_ = """The permission groups the brain has in each mode. A mode is nothing but this list: the firewall shows the brain only the tools of the groups ticked for its current mode, and refuses any other. Groups: `health`, `config`, `alerts`, `devices`, `dns`, `traffic` (read), `notify` (say), `maintain`, `block`, `isolate` (act). `devices`, `dns` and `traffic` are household data. The brain always has its own few tools (heartbeat, mode) whatever is ticked; the Add-ons > Brain page fills this in for you."""
+_ = """The permission groups the brain has in each mode. A mode is nothing but this list: the firewall shows the brain only the tools of the groups ticked for its current mode, and refuses any other. Groups: `health`, `config`, `alerts`, `devices`, `dns`, `traffic` (read), `notify` (say), `maintain`, `block`, `isolate` (act). `devices`, `dns` and `traffic` are activity data. The brain always has its own few tools (heartbeat, mode) whatever is ticked; the Add-ons > Brain page fills this in for you."""
 management = "The groups in management mode, the normal day."
 monitoring = "The groups in monitoring mode, for a suspicion."
 defense = "The groups in defense mode, for an attack."
+
+["brain.thresholds"]
+_ = """The counts that decide whether the brain's scan, failed-sign-in, alert, refusal and DNS-burst signals exist at all. Leave the table, or any key in it, out and the default stands; a value equal to its default is not written to the file. The brain gets the values from this box at its next heartbeat after the apply, and a running brain applies them to what it already holds: a count already over a lowered threshold is not news by itself, it counts from the next new evidence. The weights of the signals are not settings. A scan slower than the threshold you set is not caught, however you set it."""
+scan_hosts = "Inside hosts one device reached, mostly unanswered, within 10 minutes (the window is the firewall's own) for the brain to see a scan of the network (default 10, 5-1000). Below 5 a device that only looks for a few hosts that are off would be a scan; above 1000 it would take more hosts than an inside network has."
+scan_ports = "Ports of one inside host one device tried, mostly unanswered, within 10 minutes for the brain to see a port scan (default 50, 10-2000). Below 10 an ordinary client of a busy server would be a port scan; above 2000 the firewall's record (2048 ports of a host per minute) could not show it. Either this or `scan_hosts` is enough."
+scan_unanswered_percent = "The share of the device's connections to inside hosts that must have got no answer, in percent (default 70, 50-100). It keeps a device that talks to many hosts and is answered (discovery, a backup) out. Below 50 a busy device whose connections mostly succeed would be a scan; 100 is every one of them."
+login_failures = "Failed sign-ins (the console's and failed SSH logins from inside addresses) within `login_window_minutes` for the brain to see a brute-force attempt (default 10, 5-200). The console refuses a sixth try within a minute, so below 5 one person who forgot a password would be an incident; above 200 only a flood of failed SSH logins or many addresses reaches it."
+login_probes = "Tries within the window for a name that is no account on the box, whether the login failed or the console's own limit (five failed tries a minute from one address) refused it, for the brain to see a probe at fewer failures than `login_failures` (default 8, 5-100). Someone who mistypes their own password, and the tries the limit then refuses, never count towards it. Below 5 one person who mistyped their own name would be an incident; above 100 `login_failures` would fire first."
+login_window_minutes = "The minutes the failed sign-ins are counted over (default 5, 2-10). Under 2 the console's own limit of 5 tries a minute would count as a burst by itself; over 10 the slips of a whole morning would add up to one incident."
+alert_rules = "Different Suricata rules that alerted for one inside host within 10 minutes (Suricata's own protocol-anomaly rules count only together with another rule of the host's) for the brain to see a host that trips many rules (default 5, 3-50). Below 3 one application that trips two rules at once would be an incident; above 50 it could not fire, as the answer lists at most 50 rules per host."
+alert_targets = "Different inside hosts one inside host was the source of alerts toward within 10 minutes, the destinations of every round together, for the brain to see a spread (default 10, 5-250). Below 5 a server that answers a handful of clients would be a spread; above 250 it would take more hosts than a /24 network holds."
+brain_refusals = "Calls of the brain the firewall refused within 10 minutes, a `× N more in that minute` row counting as N, for the brain's own incident that someone may be steering it (default 3, 3-50). Below 3 one call refused because a person changed the mode a moment before would be an incident; above 50 it would need a refusal every 12 seconds for 10 minutes, a flood the other signals show long before."
+dns_queries_per_round = "Names one client asked within one poll round, which must also be at least 10 times its own average of the last day, for the brain to see a burst of queries (default 500, 200-50000; needs `[dns] log_queries = true`). Below 200 a client that opens a busy page or starts a download would be a burst; above 50000 it could not fire, as the firewall reads at most 50000 query lines."
 
 [openvpn]
 _ = "The OpenVPN server for remote devices (add-on). Its tunnel interface is always `ovpn0`."

@@ -29,8 +29,10 @@ def register(app: FastAPI) -> None:
         return out.get("addons", []) if code == 0 else []
 
     def addons_page(request: Request, session: users.Session, status_code: int = 200,
-                    error: str | None = None) -> HTMLResponse:
-        return page(request, "addons.html", session, status_code, addons=addons(), error=error)
+                    error: str | None = None, kept: list[str] | None = None, confirm: dict | None = None,
+                    result: dict | None = None) -> HTMLResponse:
+        return page(request, "addons.html", session, status_code, addons=addons(), error=error, kept=kept,
+                    confirm=confirm, result=result)
 
     @app.get("/addons", response_class=HTMLResponse)
     def addons_view(request: Request, session: users.Session = Depends(current)):
@@ -43,6 +45,9 @@ def register(app: FastAPI) -> None:
         if code == 2:
             return addons_page(request, session, 400, out.get("error", "refused"))
         h["installed_addons"](force=True)   # the menu answers at once after install/remove
+        if verb == "addon-remove" and isinstance(out.get("kept"), list) and out["kept"]:
+            # what stays on the box is told once, on the page the person lands on, instead of a silent redirect
+            return addons_page(request, session, kept=[k for k in out["kept"] if isinstance(k, str)])
         return back("/addons")
 
     @app.post("/addons/{name}/install", dependencies=[Depends(check_origin)])
@@ -52,7 +57,35 @@ def register(app: FastAPI) -> None:
         return act(request, session, conn, "addon-install", name, "addon.install")
 
     @app.post("/addons/{name}/remove", dependencies=[Depends(check_origin)])
-    def addons_remove(request: Request, name: str, csrf: str = Form(""),
+    def addons_remove(request: Request, name: str, csrf: str = Form(""), delete_data: str = Form(""),
                       session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         h["check_csrf"](session, csrf)
+        if delete_data:
+            # "Also delete its data" only asks here: the page lists what exists on this box and what would be
+            # lost, and the second POST (below) is what deletes. Nothing is changed by this one.
+            code, out = stage.priv("addon-data", name)
+            if code != 0:
+                return addons_page(request, session, 400, out.get("error", "refused"))
+            if out.get("blocked"):
+                return addons_page(request, session, 400, out["blocked"])
+            return addons_page(request, session, confirm={
+                "name": name, "title": next((a["title"] for a in addons() if a["name"] == name), name),
+                "paths": [p for p in out.get("paths", []) if isinstance(p, str)]})
         return act(request, session, conn, "addon-remove", name, "addon.remove")
+
+    @app.post("/addons/{name}/remove-data", dependencies=[Depends(check_origin)])
+    def addons_remove_data(request: Request, name: str, csrf: str = Form(""),
+                           session: users.Session = Depends(admin)):
+        """The confirmed deletion. The root helper writes the audit row itself, with the paths it deleted and the
+        signed-in name that came with the request, so the console adds none."""
+        h["check_csrf"](session, csrf)
+        code, out = stage.priv("addon-remove-data", name, input=session.user.username + "\n")
+        if code != 0:
+            return addons_page(request, session, 400, out.get("error", "refused"))
+        h["installed_addons"](force=True)
+        return addons_page(request, session, result={
+            "title": next((a["title"] for a in addons() if a["name"] == name), name),
+            "deleted": [p for p in out.get("deleted", []) if isinstance(p, str)],
+            "left": [x for x in out.get("left", []) if isinstance(x, dict)],
+            "left_more": out.get("left_more", 0) if isinstance(out.get("left_more", 0), int) else 0,
+            "audit": out.get("audit")})

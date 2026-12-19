@@ -11,6 +11,7 @@
   POST /brain/proxy-install  install the update proxy (squid) for a direct link
   POST /brain/mode     set the mode (management, monitoring, defense) with a reason; no limit (not while offline)
   POST /brain/online   switch the brain online or offline: runtime state like the mode, not staged
+  GET  /brain also shows the detection thresholds in force (read-only: they are `[brain.thresholds]` in the file)
   POST /brain/schedule, /brain/grants, /brain/model, /brain/model/remove
                        stage [brain] window and wake_mac, may_enter, defense_minutes and [brain.grants], and
                        [brain.model]. An endpoint outside the network is not staged at once: the page answers
@@ -41,7 +42,7 @@ from swirlgate import __version__, audit, brain, brain_act, brain_model, brain_r
 from swirlgate.config import (BRAIN_APIS, BRAIN_MODES, GRANTABLE, Brain, BrainGrants, BrainModel, Config, Network,
                               Zone)
 from swirlgate.modules import brain_proxy
-from swirlgate.web.pages import FormError, editor
+from swirlgate.web.pages import FormError, SecretStep, editor
 
 MAX_BODY = 4 * 1024
 NO_STORE = {"Cache-Control": "no-store"}
@@ -111,24 +112,24 @@ def permissions(staged: Config) -> dict:
             "defense_minutes": b.defense_minutes if b is not None else 60}
 
 
-# What a model can be shown, by group. The household groups are the ones that say what people and devices do.
-HOUSEHOLD = ("devices", "dns", "traffic")
+# What a model can be shown, by group. The activity groups are the ones that say what people and devices do.
+ACTIVITY = ("devices", "dns", "traffic")
 OTHER_READ = ("health", "config", "alerts")
 WHERE = {"on-brain": "on the brain", "private": "on your network", "external": "outside your network"}
 
 
 def leaks(brain_cfg: Brain | None, grants: dict[str, list[str]] | None = None) -> list[dict]:
-    """What the model would be shown in each mode: [{mode, household, other}] for the modes that have any
+    """What the model would be shown in each mode: [{mode, activity, other}] for the modes that have any
     read group. `grants` (mode -> groups) overrides the config's, for a form that is not saved yet."""
     if grants is None:
         g = brain_cfg.grants if brain_cfg is not None else None
         grants = {m: list(getattr(g, m)) for m in BRAIN_MODES} if g is not None else {m: [] for m in BRAIN_MODES}
     out = []
     for m in BRAIN_MODES:
-        household = [x for x in HOUSEHOLD if x in grants.get(m, [])]
+        activity = [x for x in ACTIVITY if x in grants.get(m, [])]
         other = [x for x in OTHER_READ if x in grants.get(m, [])]
-        if household or other:
-            out.append({"mode": m, "household": household, "other": other})
+        if activity or other:
+            out.append({"mode": m, "activity": activity, "other": other})
     return out
 
 
@@ -158,6 +159,18 @@ def schedule(staged: Config, running: Config | None, now: float) -> dict:
     return {"editable": b is not None, "window": (b.window or "") if b is not None else "",
             "wake_mac": (b.wake_mac or "") if b is not None else "",
             "next": {"edge": nxt[0], "at": nxt[1]} if nxt else None}
+
+
+def thresholds_view(staged: Config, running: Config | None) -> dict | None:
+    """The detection thresholds in force (the running configuration's, else the staged one's: defaults
+    when no [brain.thresholds] is set), and whether the staged ones differ. None while no [brain] section exists."""
+    live = running.brain if running is not None and running.brain is not None else staged.brain
+    if live is None:
+        return None
+    pick = lambda b: b.thresholds or config.BrainThresholds()      # noqa: E731
+    now, later = pick(live), pick(staged.brain) if staged.brain is not None else pick(live)
+    return {"now": now, "defaults": config.BrainThresholds(), "differs": now != later,
+            "bounds": {k: (low, high) for k, (_, low, high, _why) in config.BRAIN_THRESHOLDS.items()}}
 
 
 def register(app: FastAPI) -> None:
@@ -206,6 +219,7 @@ def register(app: FastAPI) -> None:
             box, ip = propose_link(staged)
             form = {"box": box, "ip": ip, "ports": free_ports(staged), "networks": lan_networks(staged)}
         view["model"] = model_view(staged, running, app.state.sys_root)
+        view["thresholds"] = thresholds_view(staged, running)
         # The install button while a direct link with updates (staged or running) waits for squid
         squid = brain_proxy.squid_installed(app.state.sys_root)
         view["proxy"] = {"installed": squid,
@@ -326,7 +340,7 @@ def register(app: FastAPI) -> None:
         before = stage.load()[0].brain
         if is_external(before) and not form.get("confirm_external"):
             old = before.grants
-            added = [g for m in BRAIN_MODES for g in HOUSEHOLD
+            added = [g for m in BRAIN_MODES for g in ACTIVITY
                      if g in new_grants[m] and (old is None or g not in getattr(old, m))]
             if added:
                 fields = [(f"g_{m}_{g}", "on") for m in BRAIN_MODES for g in new_grants[m]]
@@ -354,7 +368,7 @@ def register(app: FastAPI) -> None:
     @app.post("/brain/model", dependencies=[Depends(check_origin)])
     def brain_model_set(request: Request, csrf: str = Form(""), api: str = Form(""), url: str = Form(""),
                         model: str = Form(""), context_tokens: str = Form("32768"), confirm: str = Form(""),
-                        session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
+                        key: str = Form(""), session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         h["check_csrf"](session, csrf)
         staged = stage.load()[0]
         fields = {"api": api, "url": url.strip(), "model": model.strip(), "context_tokens": context_tokens.strip()}
@@ -368,16 +382,26 @@ def register(app: FastAPI) -> None:
         host = (config.model_endpoint(fields["url"]) or ("",))[0]
         old = staged.brain.model
         already = old is not None and old.allow_external and config.model_endpoint(old.url) == config.model_endpoint(fields["url"])
+        secret = key.strip()
+        try:
+            if secret:
+                brain_model.check(secret)
+        except ValueError as e:
+            return brain_page(request, session, conn, 400, f"the secret was refused, nothing was staged: {e}")
         if where == "external" and not confirm and not already:
+            # The key is not carried over in a hidden field: the confirmation asks for it again.
             return brain_page(request, session, conn, 200, confirm={
                 "kind": "model", "action": "/brain/model", "host": host, "leaks": leaks(staged.brain),
-                "fields": [*fields.items(), ("confirm", "on")], "lan": staged.brain.link == "lan"})
+                "fields": [*fields.items(), ("confirm", "on")], "lan": staged.brain.link == "lan",
+                "ask_key": bool(secret)})
 
         def fn(cfg: Config):
             cfg.brain.model = BrainModel(api=fields["api"], url=fields["url"], model=fields["model"],
-                                         context_tokens=tokens, allow_external=where == "external")
+                                         context_tokens=tokens, allow_external=where == "external",
+                                         temperature=old.temperature if old is not None else 0.2)
+        step = SecretStep("brain-model-key", (), secret, brain_model.check, ("brain.model.key", "set"))
         resp = edit(request, session, conn, csrf, "brain.model", fn, "/brain",
-                    lambda e: brain_page(request, session, conn, 400, e))
+                    lambda e: brain_page(request, session, conn, 400, e), step)
         if where == "external" and resp.status_code in (302, 303):
             audit.record(conn, session.user.username, "brain.model.external", host)
         return resp
@@ -397,9 +421,9 @@ def register(app: FastAPI) -> None:
                         session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         """The key's only path: the helper's stdin. Not argv, not the staged config, not an audit row, not a page."""
         h["check_csrf"](session, csrf)
-        running = running_config(stage)
-        if running is None or running.brain is None or running.brain.model is None:
-            return brain_page(request, session, conn, 400, "apply the model first: the key belongs to the model in the running configuration")
+        staged = stage.load()[0]
+        if staged.brain is None or staged.brain.model is None:
+            return brain_page(request, session, conn, 400, "set the model first: the key belongs to the model")
         line = "" if remove else key.strip()
         if not remove and not line:
             return brain_page(request, session, conn, 400, "type the key")

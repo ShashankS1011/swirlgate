@@ -54,6 +54,8 @@ def keys(tmp_path_factory):
         pub = base / f"{name}.gpg"
         pub.write_bytes(_gpg(home, "--export", fpr).stdout)
         out[name] = {"home": home, "fpr": fpr, "pub": pub}
+    # the landing page's source sits beside the key file, as packaging/apt/ has it
+    (base / "index.html").write_text("<!doctype html>\n<title>t</title>\n<pre>@FINGERPRINT@</pre>\n")
     yield out
     for k in out.values():
         subprocess.run(["gpgconf", "--homedir", str(k["home"]), "--kill", "all"], capture_output=True)
@@ -389,7 +391,7 @@ def test_upload_puts_the_indexes_last_and_refuses_a_diverged_remote(tmp_path, ke
     old_inrelease = (rclone["remote"] / "dists/testing/InRelease").read_bytes()
     r.run("upload")
     snaps = sorted(rclone["snaps"].iterdir())[first_calls:]
-    assert len(snaps) == 6
+    assert len(snaps) == 7                                  # pool, key, page, by-hash, Packages*, Release*, InRelease
     for s in snaps:
         consistent(s)
     for s in snaps[:-1]:                                    # InRelease changes in the last call only
@@ -398,7 +400,7 @@ def test_upload_puts_the_indexes_last_and_refuses_a_diverged_remote(tmp_path, ke
     assert snapshot(rclone["remote"]).items() >= snapshot(r.tree).items()     # nothing deleted, all there
     calls = (Path(str(rclone["snaps"]) + ".calls")).read_text().splitlines()[first_calls:]
     assert all("--checksum" in c for c in calls)
-    assert "--immutable" in calls[0] and "--immutable" in calls[2]
+    assert "--immutable" in calls[0] and "--immutable" in calls[3] and "Content-Type: text/html" in calls[2]
     # a second machine pulls, publishes; the first one's own change is then refused, not overwritten
     r2 = Repo(tmp_path, keys, name="second", remote=str(rclone["remote"]), path_prefix=rclone["bin"])
     r2.env.update(rclone["env"], UPLOAD_SNAPSHOTS="")
@@ -638,3 +640,67 @@ def test_a_new_subkey_signs_only_once_the_key_file_carries_it(tmp_path, keys):
     assert not gpgv_ok(keys["a"]["pub"], r.tree / "dists/stable/InRelease")   # and the old file cannot check it
     assert gpgv_ok(new_pub, r.tree / "dists/stable/InRelease")
     subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "all"], capture_output=True)
+
+
+# --- the landing page ----------------------------------------------------------------------------------
+def spaced(fpr):
+    f = fpr.upper()
+    groups = [f[i:i + 4] for i in range(0, 40, 4)]
+    return " ".join(groups[:5]) + "  " + " ".join(groups[5:])
+
+
+def test_the_tree_carries_the_page_with_the_fingerprint_of_the_key_file(tmp_path, keys):
+    r = Repo(tmp_path, keys)
+    r.add("testing", ("foo", "1.0"))
+    page = (r.tree / "index.html").read_text()
+    assert f"<pre>{spaced(keys['a']['fpr'])}</pre>" in page and "@FINGERPRINT@" not in page
+    assert "page     the page of" in r.run("status").stdout
+    assert "all checks passed" in r.run("verify", "local").stdout
+
+
+def test_a_file_at_the_root_that_is_not_the_page_is_refused(tmp_path, keys, rclone):
+    r = Repo(tmp_path, keys, remote=str(rclone["remote"]), path_prefix=rclone["bin"])
+    r.env.update(rclone["env"], UPLOAD_SNAPSHOTS="")
+    r.add("testing", ("foo", "1.0"))
+    (r.tree / "robots.txt").write_text("x")
+    res = r.run("verify", "local", check=False)
+    assert res.returncode != 0 and "robots.txt" in res.stdout
+    res = r.run("status", check=False)
+    assert res.returncode != 0 and "robots.txt" in res.stdout
+    res = r.run("upload", check=False)
+    assert res.returncode != 0 and "does not serve" in res.stderr
+    assert not (rclone["remote"] / "index.html").exists()
+    (r.tree / "robots.txt").unlink()
+    r.run("upload")
+
+
+def test_upload_sends_the_page_as_html_and_replaces_the_one_put_there_by_hand(tmp_path, keys, rclone):
+    r = Repo(tmp_path, keys, remote=str(rclone["remote"]), path_prefix=rclone["bin"])
+    r.env.update(rclone["env"])
+    r.add("testing", ("foo", "1.0"))
+    r.run("upload")
+    # a page uploaded by hand, as a second machine would find it: another text, another time
+    (rclone["remote"] / "index.html").write_text("<!doctype html><title>by hand</title>")
+    r2 = Repo(tmp_path, keys, name="second", remote=str(rclone["remote"]), path_prefix=rclone["bin"])
+    r2.env.update(rclone["env"], UPLOAD_SNAPSHOTS="")
+    r2.run("pull")
+    assert "by hand" in (r2.tree / "index.html").read_text()
+    res = r2.run("verify", "local")                         # accepted as it is, with a note
+    assert "all checks passed" in res.stdout and "next upload replaces it" in res.stdout
+    assert "differs from" in r2.run("status").stdout
+    r2.run("upload")
+    assert (rclone["remote"] / "index.html").read_text() == (r2.tree / "index.html").read_text()
+    assert "by hand" not in (rclone["remote"] / "index.html").read_text()
+    calls = (Path(str(rclone["snaps"]) + ".calls")).read_text().splitlines()
+    assert any("Content-Type: text/html; charset=utf-8" in c and "files-from-raw" in c for c in calls)
+
+
+def test_a_page_source_without_the_fingerprint_place_is_not_uploaded(tmp_path, keys, rclone):
+    r = Repo(tmp_path, keys, remote=str(rclone["remote"]), path_prefix=rclone["bin"])
+    r.env.update(rclone["env"], UPLOAD_SNAPSHOTS="")
+    r.add("testing", ("foo", "1.0"))
+    bad = tmp_path / "bad.html"
+    bad.write_text("<title>no place</title>")
+    res = r.run("upload", check=False, SWIRLGATE_APT_INDEX=str(bad))
+    assert res.returncode != 0 and "@FINGERPRINT@" in res.stderr
+    assert not rclone["remote"].exists() or not (rclone["remote"] / "index.html").exists()

@@ -1,5 +1,5 @@
 """Networks page, PPPoE: login and MTU as settings, the password straight to the helper."""
-from tests.web_util import env, viewer  # noqa: F401
+from tests.web_util import env, viewer, was  # noqa: F401
 
 
 def _drop_routes(stage):
@@ -12,7 +12,7 @@ def _drop_routes(stage):
 
 def _to_pppoe(client, csrf, **kw):
     _drop_routes(client.app.state.staging)
-    data = {"csrf": csrf, "zone": "wan", "proto": "pppoe", "username": "user@isp.example", "mtu": ""} | kw
+    data = {"csrf": csrf, "was": was(client.app.state.staging, "network", "wan"), "zone": "wan", "proto": "pppoe", "username": "user@isp.example", "mtu": ""} | kw
     return client.post("/networks/wan/edit", data=data, follow_redirects=False)
 
 
@@ -28,7 +28,7 @@ def test_switch_wan_to_pppoe(env):
     page = client.get("/networks").text
     assert "PPPoE (wan)" in page and "not set" in page and "Not applied yet" in page
     # back to static: login and MTU go away
-    client.post("/networks/wan/edit", data={"csrf": csrf, "zone": "wan", "proto": "static",
+    client.post("/networks/wan/edit", data={"csrf": csrf, "was": was(stage, "network", "wan"), "zone": "wan", "proto": "static",
                                             "address": "100.64.0.2/30", "gateway": "100.64.0.1",
                                             "username": "user@isp.example", "mtu": "1480"})
     n = stage.load()[0].network("wan")
@@ -37,7 +37,7 @@ def test_switch_wan_to_pppoe(env):
 
 def test_route_via_the_static_upstream_is_refused(env):
     client, csrf, stage, *_ = env
-    r = client.post("/networks/wan/edit", data={"csrf": csrf, "zone": "wan", "proto": "pppoe",
+    r = client.post("/networks/wan/edit", data={"csrf": csrf, "was": was(stage, "network", "wan"), "zone": "wan", "proto": "pppoe",
                                                  "username": "u"})
     assert r.status_code == 400 and "route[0].via" in r.text
 
@@ -79,3 +79,14 @@ def test_connected_state(env):
 def test_viewer(viewer):
     client, csrf, stage = viewer
     assert client.post("/networks/pppoe-password", data={"csrf": csrf, "password": "x"}).status_code == 403
+
+
+def test_the_networks_page_shows_the_session_by_what_the_helper_says_not_by_an_operstate(env):
+    """The page asks `pppoe-status`, which answers from the device's address, so a session whose device reports
+    `unknown` shows Connected and one without an address shows the not-connected line."""
+    client, csrf, stage, priv, _ = env
+    _to_pppoe(client, csrf)
+    priv.pppoe = {"password_set": True, "device": "ppp-wan", "up": False, "address": None, "peer": None}
+    assert "Connected" not in client.get("/networks").text
+    priv.pppoe = {"password_set": True, "device": "ppp-wan", "up": True, "address": "198.51.100.2", "peer": None}
+    assert "Connected" in client.get("/networks").text

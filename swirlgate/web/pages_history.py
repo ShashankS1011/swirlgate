@@ -17,7 +17,7 @@ import sqlite3
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from swirlgate import audit, users
+from swirlgate import apply, audit, users
 
 
 def register(app: FastAPI) -> None:
@@ -25,18 +25,15 @@ def register(app: FastAPI) -> None:
     stage = app.state.staging
     current, admin, get_conn = h["current"], h["admin"], h["get_conn"]
     check_origin, page, back = h["check_origin"], h["page"], h["back"]
-    name_re = re.compile(r"^\d{8}-\d{6}$")
+    name_re = re.compile(r"^\d{8}-\d{6}\Z")
 
     def history_dir():
         return app.state.sys_root / "var/lib/swirlgate/history"
 
     def versions() -> list[str]:
-        """Names of the confirmed configs, newest first."""
-        try:
-            found = [p.name for p in history_dir().glob("*.toml") if name_re.fullmatch(p.stem)]
-        except OSError:
-            found = []
-        return sorted(found, reverse=True)
+        """Names of the confirmed configs, newest first: in the order they were written (`apply.history_names_in`), not by
+        their file names, which are the clock at the confirm."""
+        return [n.removesuffix(".toml") for n in reversed(apply.history_names_in(history_dir()))]
 
     def one(name: str) -> str:
         """The text of one version — 404 unless the name is well formed and the file is there,

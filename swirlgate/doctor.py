@@ -10,17 +10,19 @@ warn = something swirlgate cannot fix by itself (firmware Secure Boot, a reboot 
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from swirlgate import config, snapshots, updates
+from swirlgate import addon_summary, config, safefs, snapshots, updates
 from swirlgate.modules import suricata
 
 SYSCTL_FILE = "usr/lib/sysctl.d/90-swirlgate.conf"
@@ -40,6 +42,7 @@ SSHD_WANT = {
     "x11forwarding": "no",
     "allowtcpforwarding": "no",
     "permittunnel": "no",
+    "debianbanner": "no",
 }
 
 # Listening sockets a swirlgate box is expected to have: (protocol, port) -> process names allowed.
@@ -64,6 +67,15 @@ EXPECTED_LISTEN = {
     **{(proto, port): {"dnsmasq"} for proto in ("tcp", "udp") for port in range(5301, 5309)},
 }
 
+# Local sockets of an add-on's program that are expected on loopback only, on any other address they still warn.
+# CrowdSec's newer releases open 6092 for themselves next to the API (8080) and the metrics (6060).
+EXPECTED_LOOPBACK = {("tcp", 6092): {"crowdsec"}}
+
+# The ports dnsmasq itself serves on this box (DNS, DHCP, DHCPv6, one more instance per DNS policy). Any other
+# unconnected UDP socket of dnsmasq in the ephemeral range is the source port of a query it forwarded and waits on.
+DNSMASQ_PORTS = frozenset({port for (_, port), procs in EXPECTED_LISTEN.items() if "dnsmasq" in procs} | {547})
+PORT_RANGE_FILE = "proc/sys/net/ipv4/ip_local_port_range"
+
 Run = Callable[[list[str]], subprocess.CompletedProcess]
 
 
@@ -73,6 +85,19 @@ class Check:
     level: str          # "ok" | "warn" | "fail" | "skip"
     detail: str
     fix: str = ""
+    # What the check found, as a short stable string: the same finding gives the same key whatever the wording.
+    # A check that does not say (empty) is identified by its detail text; see `finding`.
+    key: str = ""
+    # Set by swirlgate.accepted.mark for a warning the owner has accepted: {"by", "at", "reason"}. The level stays
+    # "warn", so a reader that only knows levels sees what it always saw.
+    accepted: dict | None = None
+
+
+def finding(c: Check) -> str:
+    """The identity of what `c` found, for accepting a warning: the check's own key when it states one (the sudoers
+    entries, the unexpected sockets), else a digest of its detail. Never the fix, which is advice and may be
+    reworded; never anything that is not part of the finding."""
+    return c.key or hashlib.sha256(c.detail.encode()).hexdigest()[:16]
 
 
 def _read(path: Path) -> str | None:
@@ -134,7 +159,7 @@ def check_sshd(root: Path, run: Run, is_root: bool) -> Check:
         seen[key.lower()] = value.strip().lower()
     wrong = [f"{k} {seen.get(k, '?')}" for k, v in SSHD_WANT.items() if seen.get(k) != v]
     if not wrong:
-        return Check("ssh", "ok", "keys only, no root login, no forwarding")
+        return Check("ssh", "ok", "keys only, no root login, no forwarding, no package version in the banner")
     if not (root / SSHD_DROPIN).exists():
         return Check("ssh", "fail", "hardening not installed: " + ", ".join(wrong),
                      "add an admin's SSH key (console: Security page, or ~/.ssh/authorized_keys), "
@@ -154,6 +179,10 @@ def check_updates(root: Path, run: Run) -> Check:
     if value not in ("1", "always"):
         return Check("updates", "fail", f"APT::Periodic::Unattended-Upgrade is {value or 'unset'}",
                      "an apt.conf.d file after 52swirlgate-unattended-upgrades turns it off")
+    failed = updates.lists_failed(root)
+    if failed:
+        return Check("updates", "warn", f"security updates install daily, but the package lists are incomplete: a source failed ({failed})",
+                     "fix or remove that source (/etc/apt/sources.list.d), then press Check now on System, Updates")
     return Check("updates", "ok", "security updates install daily (no automatic reboot)")
 
 
@@ -188,12 +217,240 @@ def check_packages(root: Path, run: Run, is_root: bool = False) -> Check:
         return Check("packages", "skip", f"dpkg-query could not be read: {e}")
     if not stuck:
         return Check("packages", "ok", "dpkg has finished every package")
-    names = ", ".join(f"{p['name']}{' ' + p['version'] if p['version'] else ''} ({p['state']})" for p in stuck)
+    names = updates.describe_unfinished(stuck)
     fix = updates.FINISH_CMD
     half = [p["name"] for p in stuck if p["state"] == "half-installed"]
     if half:
         fix += "; for a half-installed package that does not finish: sudo apt install --reinstall " + " ".join(half)
     return Check("packages", "warn", f"dpkg has not finished: {names}; every update run fails until it is finished", fix)
+
+
+# The timers the package enables by itself (the list of its postinst): they carry the daily and hourly upkeep.
+PACKAGE_TIMERS = ("swirlgate-blocklist.timer", "swirlgate-addon-keys.timer", "swirlgate-backup.timer",
+                  "swirlgate-blockfeed.timer", "swirlgate-logtrim.timer", "swirlgate-addon-summary.timer",
+                  "swirlgate-notify.timer", "swirlgate-watch.timer", "swirlgate-brain-watch.timer",
+                  "swirlgate-cert.timer", "swirlgate-actions-look.timer")
+
+
+def check_units(run: Run) -> Check:
+    """Are swirlgate's own timers masked or disabled? An admin may do that on purpose, and the package upgrade goes on
+    past it, but the upkeep the timer carries then does not run. A warning, never a failure: it is a choice or a
+    maintenance state, not an attack."""
+    masked, off = [], []
+    for unit in PACKAGE_TIMERS:
+        out = _run(run, ["systemctl", "is-enabled", unit])
+        if out is None:
+            return Check("units", "skip", "systemctl could not be read")
+        state = out.stdout.strip().splitlines()[0] if out.stdout.strip() else ""
+        if state.startswith("masked"):
+            masked.append(unit)
+        elif state == "disabled":
+            off.append(unit)
+    if not masked and not off:
+        return Check("units", "ok", "swirlgate's timers are enabled")
+    said = [f"{u} is masked" for u in masked] + [f"{u} is disabled" for u in off]
+    fix = "; ".join([f"sudo systemctl unmask {u} (and its .service), then sudo systemctl enable --now {u}" for u in masked]
+                    + [f"sudo systemctl enable --now {u}" for u in off])
+    return Check("units", "warn", "; ".join(said) + ": what it runs does not run", fix, key="units:" + ",".join(masked + off))
+
+
+def edited_not_applied(root: Path) -> bool:
+    """/etc's config differs from the last confirmed one while nothing is on trial. Needs root (the confirmed copy is
+    root-only); where it cannot be read nothing is claimed."""
+    from swirlgate import apply
+    paths = apply.Paths(root)
+    try:
+        return apply.read_state(paths)["state"] != "pending" and apply.edited_in_place(paths)
+    except (OSError, ValueError):
+        return False
+
+
+REST_UNIT = "swirlgate-boot-fallback-rest.service"
+BOOT_STATE_UNIT = "swirlgate-boot-state.service"
+_NONE = subprocess.CompletedProcess([], 1, "", "")
+
+
+def _rest_unit_gone(run: Run, unsettled: dict) -> str:
+    """The sentence that says the unit which starts the add-ons after a boot's settle is not doing it (it failed, or it
+    is neither running nor queued a minute after it was asked for), or "" while it works or may still start."""
+    out = _run(run, ["systemctl", "is-active", REST_UNIT])
+    state = (out.stdout or "").strip() if out is not None else ""
+    if state in ("active", "activating", "reloading"):
+        return ""
+    if state == "failed":
+        return "failed"
+    at = unsettled.get("at")
+    if isinstance(at, int) and not isinstance(at, bool) and time.time() - at > 60:
+        return "is not running and has not finished the start (it failed and was dropped, or it never ran)"
+    return ""
+
+
+def check_boot_config(root: Path, run: Run | None = None) -> Check:
+    """Does the config in /etc load with this version, and did this boot run it? A config that this version refuses
+    is a failure that names the key, its line and the value (the next boot could not bring the network up from it);
+    when this boot could not render it, boot-state activated the newest confirmed one from the history it can render,
+    or a management network alone, and recorded that in state.json (swirlgate/apply.py). Running on an earlier config
+    is a warning; no config at all is a failure: the box has no network configuration."""
+    from swirlgate import configcheck
+    state: dict = {}
+    try:
+        state = json.loads((root / "var/lib/swirlgate/state.json").read_text())
+        fb, unsettled, on_trial = state.get("boot_fallback"), state.get("unsettled"), state.get("state") == "pending"
+    except (OSError, ValueError, AttributeError):
+        state, fb, unsettled, on_trial = {}, None, None, False
+    running = root / "etc/swirlgate/swirlgate.toml"
+    problems: list = []
+    notes: list[str] = []
+    try:
+        text = running.read_text()
+    except FileNotFoundError:
+        text = None
+    except (OSError, UnicodeDecodeError) as e:
+        text, problems = None, [configcheck.Problem("", f"the file could not be read: {e}")]
+    if text is not None:
+        _, problems, notes = configcheck.examine(text)
+    if problems:
+        shown = "; ".join(p.text() for p in problems[:3]) + (f"; and {len(problems) - 3} more" if len(problems) > 3 else "")
+        refused = fb.get("refused") if isinstance(fb, dict) and isinstance(fb.get("refused"), list) else []
+        if isinstance(fb, dict) and fb.get("used"):
+            skipped = f" (newer ones were refused when activated: {_refused_entry(refused)})" if refused else ""
+            ran = f"; a reboot runs the confirmed config {fb['used']} from the history{skipped}"
+        elif isinstance(fb, dict) and refused and not isinstance(fb.get("lifeline"), dict):
+            ran = f"; every way back was refused when activated ({_refused_entry(refused)}): the box is locked"
+        elif isinstance(fb, dict):
+            ran = "; no confirmed config in the history can be rendered"
+        else:
+            ran = ""
+        return Check("boot-config", "fail",
+                     f"the config in /etc/swirlgate/swirlgate.toml is refused by this version: {shown}{ran}",
+                     f"correct the value (sudoedit /etc/swirlgate/swirlgate.toml, at the line named above), then run "
+                     f"sudo swirlgate config repair; or install the swirlgate version that wrote the file")
+    stuck = state.get("no_timer") if on_trial else None
+    if (stuck or isinstance(unsettled, dict)) and not isinstance(fb, dict):
+        from swirlgate import apply
+        refusal = apply.not_confirmable(apply.Paths(root), state) if on_trial else None
+        if stuck:
+            way = ("sudo swirlgate rollback undoes the change and puts the confirmed text back (what it takes out is kept "
+                   "under /var/lib/swirlgate/set-aside)")
+            return Check("boot-config", "fail",
+                         f"a change is on trial and nothing will roll it back by itself: {' '.join(str(stuck).split())[:300]}",
+                         way + ("; it cannot be confirmed, apply it again afterwards if it is wanted" if refusal
+                                else "; sudo swirlgate confirm keeps it instead"))
+        why = " ".join(str(unsettled.get("why") or "no reason recorded").split())[:300]
+        if unsettled.get("rest") and run is not None and (gone := _rest_unit_gone(run, unsettled)):
+            return Check("boot-config", "fail",
+                         f"the add-ons of the confirmed config were not started: {REST_UNIT} {gone}",
+                         f"journalctl -u {REST_UNIT} says why; sudo swirlgate-priv boot-fallback-rest starts them now, or "
+                         "reboot (/etc/swirlgate/swirlgate.toml holds the confirmed text)")
+        if on_trial:
+            undone = refusal == apply.NOT_CONFIRMABLE_UNDONE
+            return Check("boot-config", "fail",
+                         (f"a change on trial was rolled back, but the file in /etc could not be put back: {why}" if undone
+                          else f"a change was on trial when the box restarted and it could not be settled: {why}"),
+                         ("the confirmed config runs; the change cannot be confirmed. The rollback is tried again every "
+                          "minute, up to five times, then a notification says it has stopped; " if undone else
+                          "the change cannot be confirmed: this boot never ran it. A rollback is tried again every minute, "
+                          "up to five times, then a notification says it has stopped; ")
+                         + "sudo swirlgate rollback settles it now (it puts the confirmed text back and keeps what "
+                         "it took out under /var/lib/swirlgate/set-aside); then apply the change again if it is wanted")
+        return Check("boot-config", "fail",
+                     f"the box runs a config that is not the confirmed one: {why}",
+                     "sudo swirlgate doctor shows the rest; /etc/swirlgate/swirlgate.toml holds the confirmed text, so the "
+                     "next boot runs it; to run it now: sudo swirlgate-priv reactivate (a text a change on trial left in /etc "
+                     "is kept under /var/lib/swirlgate/set-aside)")
+    if not isinstance(fb, dict):
+        from swirlgate import apply
+        if on_trial and apply.not_confirmable(apply.Paths(root), state) == apply.NOT_CONFIRMABLE and not (
+                run is not None and (_run(run, ["systemctl", "is-active", BOOT_STATE_UNIT]) or _NONE).stdout.strip() in
+                ("activating", "reloading")):
+            # The state is a trial of an earlier boot and nothing recorded what this boot did with it: the unit that
+            # settles it (boot-state) failed or never finished, so /etc and the running config are the trial's text and
+            # no timer will roll it back.
+            return Check("boot-config", "fail",
+                         f"a change from before the restart is still on trial and nothing will roll it back by itself: "
+                         f"{BOOT_STATE_UNIT} did not settle it in this boot",
+                         f"journalctl -u {BOOT_STATE_UNIT} says why; sudo systemctl restart {BOOT_STATE_UNIT} settles it "
+                         "now (the confirmed config is put back and the trial's text is kept under "
+                         "/var/lib/swirlgate/set-aside), or sudo swirlgate rollback does the same; it cannot be confirmed, "
+                         "apply it again afterwards if it is wanted")
+        try:
+            bad_copy = apply.confirmed_copy_problem(apply.Paths(root))
+        except (OSError, ValueError):
+            bad_copy = None
+        if bad_copy:
+            return Check("boot-config", "fail",
+                         f"{bad_copy}, so a rollback cannot go back to it and the box cannot tell its last confirmed config",
+                         "the next boot that renders /etc/swirlgate/swirlgate.toml with nothing on trial sets the copy aside "
+                         "(/var/lib/swirlgate/set-aside) and replaces it with that file; to do it without a reboot: sudo "
+                         "swirlgate apply /etc/swirlgate/swirlgate.toml, then sudo swirlgate confirm")
+        if notes:
+            return Check("boot-config", "warn",
+                         f"the config in /etc holds {len(notes)} value(s) in a form an earlier release took, read as "
+                         f"their plain form (first: {notes[0]})",
+                         "sudo swirlgate config repair writes the plain form (the file as it is stays in the history); "
+                         "the next confirm does too")
+        if edited_not_applied(root):
+            return Check("boot-config", "warn",
+                         "the config in /etc/swirlgate/swirlgate.toml was edited and not applied: it differs from the last "
+                         "confirmed config and no change is on trial. A reboot runs the edited file; the services run "
+                         "whichever of the two was activated last",
+                         "to try the edited file: sudo swirlgate apply /etc/swirlgate/swirlgate.toml, then sudo swirlgate "
+                         "confirm within the window; to drop the edit: sudo swirlgate rollback (puts the confirmed text back "
+                         "and keeps the edited text in /var/lib/swirlgate/set-aside)")
+        return Check("boot-config", "ok", "the config in /etc/swirlgate/swirlgate.toml is the one that runs")
+    why = " ".join(str(fb.get("why") or "no reason recorded").split())[:300]
+    if "console.cert" in why and isinstance(fb.get("used"), str):
+        # [console] tls = "file": the certificate or key could not be read when the boot rendered the config, which
+        # happens when the disk they are on is not mounted yet. The version is not the cause.
+        return Check("boot-config", "warn",
+                     f"the certificate or key file of [console] tls = \"file\" could not be read when this boot "
+                     f"rendered the config ({why}); this boot runs the confirmed config {fb['used']} from the history "
+                     "instead",
+                     "make the files readable at boot: mount the disk they are on before swirlgate starts (a mount "
+                     "unit or fstab entry with `x-systemd.before=swirlgate-render.service`), or keep them on the root "
+                     "disk; then reboot, or `sudo swirlgate config repair` to end the fallback now")
+    refused = fb.get("refused") if isinstance(fb.get("refused"), list) else []
+    skipped = f" ({_refused_entry(refused)})" if refused else ""
+    # The file may have been corrected since the boot: the first clause says what the boot found, apart from the file.
+    now = "; the file in /etc reads with this version now" if text is not None else ""
+    if isinstance(fb.get("used"), str):
+        last = " ".join(str(fb.get("reactivate_refused") or "").split())[:300]
+        tried = f"; the last try to end it (a package install or swirlgate config repair) was refused: {last}" if last else ""
+        return Check("boot-config", "warn",
+                     f"this boot could not use the config in /etc ({why}){now}; it runs the confirmed config "
+                     f"{fb['used']} from the history instead{skipped}{tried}",
+                     "install the swirlgate version that wrote the config in /etc, or correct the file and apply it; "
+                     "a package install ends the fallback only when the config in /etc then reads, renders and passes "
+                     "its checks" + (" (the reason of the last try is above)" if last else ""))
+    if isinstance(fb.get("lifeline"), dict):
+        return Check("boot-config", "fail",
+                     f"this boot could not use the config in /etc ({why}){now} and no confirmed config in the history can be "
+                     f"rendered: this boot runs a management network only ({fb['lifeline'].get('where')}, from "
+                     f"{fb['lifeline'].get('source')}): the console and SSH answer there and nothing is routed"
+                     + (f"; {len(refused)} confirmed config(s) of the history were refused when activated" if refused else ""),
+                     "correct the file in /etc (sudo swirlgate config repair names what is wrong) and apply it, or "
+                     "install the swirlgate version that wrote the config")
+    if refused:
+        return Check("boot-config", "fail",
+                     f"this boot could not use the config in /etc ({why}){now} and every way back that was tried was refused "
+                     f"({_refused_entry(refused)}): "
+                     "the box is locked, nothing but the loopback is allowed, the console and SSH do not answer",
+                     "on the box's own screen: read the reasons in /var/lib/swirlgate/state.json (boot_fallback.refused) "
+                     "and journalctl -u swirlgate-boot-state, fix what refused (usually a package the config needs), "
+                     "then reboot; or swirlgate factory-config --mgmt <port> > /etc/swirlgate/swirlgate.toml")
+    return Check("boot-config", "fail",
+                 f"this boot could not use the config in /etc ({why}){now} and no confirmed config in the history can be "
+                 "rendered: the box has no network configuration",
+                 "from the console of the box: swirlgate factory-config --mgmt <port> > /etc/swirlgate/swirlgate.toml, "
+                 "or install the swirlgate version that wrote the config")
+
+
+def _refused_entry(refused: list) -> str:
+    """The history entry a boot refused first (the newest it tried), with the reason, in one short phrase."""
+    first = next((r for r in refused if isinstance(r, dict)), {})
+    why = " ".join(str(first.get("why") or "no reason recorded").split())[:100]
+    rest = f"; {len(refused) - 1} more refused, state.json has them" if len(refused) > 1 else ""
+    return f"the newest entry, {first.get('name')}, was refused when activated: {why}{rest}"
 
 
 def check_secure_boot(root: Path) -> Check:
@@ -284,7 +541,8 @@ def check_sudo(root: Path) -> Check:
         pass
     if (root / "etc/sudoers.d/swirlgate").exists():
         return Check("sudo", "warn", "/etc/sudoers.d/swirlgate is left over from an older swirlgate",
-                     "delete it: the console reaches root through /run/swirlgate-priv.sock now, not sudo")
+                     "delete it: the console reaches root through /run/swirlgate-priv.sock now, not sudo",
+                     key="leftover:swirlgate")
     found = []
     for f in files:
         if f.name == "README" or "." in f.name:          # sudo itself skips names with a dot
@@ -295,7 +553,8 @@ def check_sudo(root: Path) -> Check:
                 found.append(f"{f.name}: {line.split()[0]}")
     if found:
         return Check("sudo", "warn", "passwordless sudo: " + ", ".join(found),
-                     "anyone with that account's SSH key is root; prefer sudo with a password")
+                     "anyone with that account's SSH key is root; prefer sudo with a password",
+                     key="nopasswd:" + ",".join(found))
     return Check("sudo", "ok", "no passwordless sudo")
 
 
@@ -326,6 +585,15 @@ def _loopback(addr: str) -> bool:
         return False                                # "*" (any address) is not one
 
 
+def ephemeral_start(root: Path) -> int:
+    """First port of the kernel's ephemeral range; 1024 when the file cannot be read (no query socket sits below it,
+    and no service port above 1023 is hidden by that choice, since those are listed in DNSMASQ_PORTS)."""
+    try:
+        return max(1024, int((root / PORT_RANGE_FILE).read_text().split()[0]))
+    except (OSError, ValueError, IndexError):
+        return 1024
+
+
 def check_listen(run: Run, is_root: bool, root: Path = Path("/")) -> Check:
     """With the Zeek add-on installed, zeek's own control/broker sockets (zeekctl picks the ports) are
     expected on loopback only; a zeek socket on any other address still warns."""
@@ -336,6 +604,7 @@ def check_listen(run: Run, is_root: bool, root: Path = Path("/")) -> Check:
         return Check("listen", "warn", "ss failed", "")
     odd = []
     zeek = (root / ZEEKCTL).exists()
+    first_ephemeral = ephemeral_start(root)
     for proto, addr, port, proc in parse_ss(out.stdout):
         if proc is None and proto == "udp":
             continue                                # kernel socket: WireGuard
@@ -343,14 +612,19 @@ def check_listen(run: Run, is_root: bool, root: Path = Path("/")) -> Check:
             continue                                # the VPN add-ons' own ports
         if zeek and proc == "zeek" and _loopback(addr):
             continue                                # zeekctl's control/broker ports, any port
+        if proto == "udp" and proc == "dnsmasq" and port >= first_ephemeral and port not in DNSMASQ_PORTS:
+            continue                                # a query dnsmasq forwarded and still waits on (`ss -l` lists only unconnected sockets)
         if proto == "udp" and proc in SQUID_PROCS:
             continue                                # the update proxy's own DNS client socket (a random port)
+        if proc in EXPECTED_LOOPBACK.get((proto, port), ()) and _loopback(addr):
+            continue
         allowed = EXPECTED_LISTEN.get((proto, port))
         if allowed is None or proc not in allowed:
             odd.append(f"{proto} {addr}:{port} {proc or '?'}")
     if odd:
         return Check("listen", "warn", "unexpected: " + ", ".join(sorted(set(odd))),
-                     "the firewall still decides who reaches these; stop what you do not need")
+                     "the firewall still decides who reaches these; stop what you do not need",
+                     key="sockets:" + ",".join(sorted(set(odd))))
     return Check("listen", "ok", "only swirlgate's own services listen")
 
 
@@ -440,7 +714,7 @@ def _brain_lost_the_key(root: Path, now: float | None = None) -> str | None:
     if not isinstance(changed, int) or not db_file.exists():
         return None
     try:
-        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        conn = safefs.sqlite_ro(db_file)
         try:
             row = conn.execute("SELECT name, last_seen_at, silent FROM brain WHERE id = 1").fetchone()
         finally:
@@ -464,7 +738,7 @@ def _paired_brain(root: Path) -> str | None:
     if not db_file.exists():
         return None
     try:
-        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        conn = safefs.sqlite_ro(db_file)
         try:
             row = conn.execute("SELECT name FROM brain WHERE id = 1").fetchone()
         finally:
@@ -586,7 +860,7 @@ def check_user_names(root: Path) -> Check:
     if not db_file.exists():
         return Check("user-names", "skip", "no console database on this box")
     try:
-        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        conn = safefs.sqlite_ro(db_file)
         try:
             names = sorted(r[0] for r in conn.execute("SELECT username FROM users") if r[0] in users.RESERVED)
         finally:
@@ -667,7 +941,39 @@ def check_brain_host(root: Path, run: Run | None = None, is_root: bool = False) 
     return Check("brain-host", "ok", f"the brain's own host ({what}) is protected and nothing isolates it")
 
 
-def check_suricata_ips(root: Path, run: Run) -> Check:
+INLINE_DOCS = "docs/guides/suricata.md#what-ips-mode-drops"
+
+
+def _inline_line(root: Path, now: float | None) -> tuple[str, bool]:
+    """What Suricata's inline counters say, for the suricata-ips check: a sentence, and whether it is a warning.
+
+    Dropped packets that no rule explains are packets the stream engine judged invalid; a few are normal, but
+    a link that loses one packet in a hundred is one a voice call or a VPN tunnel notices. So the warning is
+    the share of the last interval's packets that were dropped for a reason that is not the owner's own rules
+    (a rule's drop and the rest of that flow), from Suricata's per-reason counters; an older Suricata gives no
+    reasons and the share is then the packets no blocked alert accounts for, said to be an estimate
+    (addon_summary.INLINE_WARN_PCT), once the interval holds enough packets for a share to mean anything."""
+    import time
+    now = time.time() if now is None else now
+    sur = addon_summary.read(root / addon_summary.SUMMARY.relative_to("/")).get("suricata")
+    view = addon_summary.inline_view(sur, now)
+    if view is None:
+        return "", False
+    line = (f"inline since Suricata started: {view['accepted']} packets passed, {view['blocked']} dropped "
+            f"({view['since_pct']}%), {view['rule_blocked']} alerts blocked by a rule")
+    pct = view["unexplained_pct"]
+    if pct is None:
+        return line, False
+    why = addon_summary.breakdown_text(view.get("interval_breakdown"))
+    note = (f" ({why})" if why else "") if not view["unexplained_estimate"] else \
+        " (an estimate: this Suricata does not say why it drops)"
+    if view["interval_total"] >= addon_summary.INLINE_MIN_PACKETS and pct > addon_summary.INLINE_WARN_PCT:
+        return (f"{pct}% of the last {view['interval_s']} s of packets ({view['interval_total']}) were dropped "
+                f"inline without a rule{note}; {line}"), True
+    return f"{line}; last {view['interval_s']} s: {pct}% dropped without a rule{note}", False
+
+
+def check_suricata_ips(root: Path, run: Run, now: float | None = None) -> Check:
     """[suricata] mode = "ips" promises the forwarded traffic is judged on its way through.
 
     The queue carries `bypass` on purpose: a Suricata that is not listening must not cut the
@@ -693,7 +999,13 @@ def check_suricata_ips(root: Path, run: Run) -> Check:
                      f"systemctl status {suricata.UNIT}: the queue lets packets through while nothing "
                      "answers it, so the house stays up but nothing is inspected. The unit stays down "
                      "while /run/swirlgate/suricata.yaml is missing — apply the config first")
-    return Check("suricata-ips", "ok", "the forward path is queued to Suricata")
+    line, warned = _inline_line(root, now)
+    if warned:
+        return Check("suricata-ips", "warn", line,
+                     f"Packets the stream engine drops by itself are not rules: see {INLINE_DOCS} for what "
+                     "governs them. To find out whether IPS is the cause, set the network back to ids in "
+                     "[suricata] (or on the Suricata page) and apply")
+    return Check("suricata-ips", "ok", "the forward path is queued to Suricata" + (f"; {line}" if line else ""))
 
 
 def _set_macs(run: Run, table: str, name: str) -> set[str] | None:
@@ -748,7 +1060,7 @@ def check_actions_sync(root: Path, run: Run, is_root: bool) -> Check:
         fix = ("sudo python3 -m swirlgate.actions load once the console database can be read (the hourly watch "
                "does it and says so), then: sudo swirlgate doctor")
         try:
-            conn = sqlite3.connect(ledger_db.as_uri() + "?mode=ro", uri=True, timeout=actions.LEDGER_WAIT_S)
+            conn = safefs.sqlite_ro(ledger_db, actions.LEDGER_WAIT_S)
             conn.row_factory = sqlite3.Row
             try:
                 odd = actions.drift(conn, lambda argv, input=None: _run(run, argv)
@@ -826,7 +1138,7 @@ def check_ssh_failures(root: Path, now: float | None = None) -> Check:
     if not db_file.exists():
         return Check("ssh-failures", "skip", "no console database yet")
     try:
-        conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=5)
+        conn = safefs.sqlite_ro(db_file, 5)
         try:
             row = conn.execute("SELECT value FROM settings WHERE key = 'ssh_failures_status'").fetchone()
         finally:
@@ -1157,6 +1469,56 @@ def check_crowdsec_console_management(root: Path) -> Check:
                                            "(the bouncer takes only local origins)")
 
 
+def check_crowdsec(root: Path, run: Run, is_root: bool = False) -> Check:
+    """A `[crowdsec]` section promises a bouncer that drops what the engine bans. The bouncer needs a key the local
+    API gave it: an install that stopped half-way (the package half-configured, its own setup step never run) leaves
+    the vendor's placeholder, and then the unit loops on "access forbidden" while the engine looks well and nothing
+    is dropped. Said in order: the add-on is not (fully) installed, the bouncer unit is not active, the bouncer is not
+    registered or its file has no real key. A real key with an active unit is the good state whatever name the
+    bouncer is registered under (the vendor's own postinst registers one by itself). The last two are read as root
+    (the file and the database are root's)."""
+    from swirlgate import crowdsec_sync as sync
+    from swirlgate.addons import needs
+    cfg_file = root / CONFIG_FILE
+    if not cfg_file.exists():
+        return Check("crowdsec", "skip", "no config on this box")
+    try:
+        cfg, errors = config.load(cfg_file)
+    except (OSError, ValueError):
+        return Check("crowdsec", "skip", "the config does not parse (apply refuses it)")
+    if errors or cfg is None:
+        return Check("crowdsec", "skip", "the config does not parse (apply refuses it)")
+    if not isinstance(cfg.extra.get("crowdsec"), dict):
+        return Check("crowdsec", "skip", "no [crowdsec] on this box")
+    if not needs.installed("crowdsec", root):
+        if needs.unfinished("crowdsec", root):
+            return Check("crowdsec", "warn", "[crowdsec] is on but CrowdSec's package is not fully installed",
+                         updates.FINISH_CMD + "; then Apply [crowdsec] again")
+        return Check("crowdsec", "warn", "[crowdsec] is on but the CrowdSec add-on is not installed",
+                     needs.install_command("crowdsec"))
+    repair = ("Apply [crowdsec] again; if that does not help: sudo cscli bouncers add " + sync.BOUNCER_NAME +
+              " -o raw, put that key in api_key: of " + str(sync.BOUNCER_YAML) + ", then sudo systemctl restart " +
+              sync.BOUNCER)
+    r = _run(run, ["systemctl", "is-active", sync.BOUNCER])
+    state = (r.stdout.strip() if r is not None else "") or "unknown"
+    if state != "active":
+        return Check("crowdsec", "warn", f"[crowdsec] is on but {sync.BOUNCER} is {state}: nothing is dropped",
+                     repair + "; see journalctl -u crowdsec-firewall-bouncer")
+    if not is_root:
+        return Check("crowdsec", "ok", f"{sync.BOUNCER} is active (its key and registration are read as root)")
+    if sync.file_key(root / sync.BOUNCER_YAML.relative_to("/")) is None:
+        return Check("crowdsec", "warn", "the bouncer's file has no API key (still the placeholder): the bouncer "
+                                         "is refused by the local API and nothing is dropped", repair)
+    names = sync.bouncer_names(lambda argv: _run(run, argv) or subprocess.CompletedProcess(argv, 1, "", ""))
+    if names is None:
+        return Check("crowdsec", "warn", "could not read the CrowdSec bouncer list (cscli bouncers list)",
+                     "sudo cscli bouncers list; sudo systemctl status crowdsec")
+    if not names:
+        return Check("crowdsec", "warn", "the local API has no bouncer registered: the bouncer is refused "
+                                         "and nothing is dropped", repair)
+    return Check("crowdsec", "ok", f"{sync.BOUNCER} is active and registered")
+
+
 def check_openvpn(root: Path, run: Run) -> Check:
     """An [openvpn] section promises a server. Apply restarts the unit but cannot see it die a
     second later (a port taken, a missing file), and the certificates run out on their own: 825 days
@@ -1185,6 +1547,53 @@ def check_openvpn(root: Path, run: Run) -> Check:
     return Check("openvpn", "ok", f"running; {issued} client certificate(s), {len(st['connected'])} connected")
 
 
+def check_zeek(root: Path, run: Run, is_root: bool = False) -> Check:
+    """A `[zeek]` section that is switched on promises a running cluster. Apply restarts the unit but cannot see it
+    stop a minute later, and systemd gives up on a unit that was started too often (three starts in five minutes),
+    which no later apply notices. Said in order: the add-on is not (fully) installed, the unit is not active (and
+    whether it is the start limit), a cluster node is not running. The nodes are read with zeekctl, which needs root."""
+    from swirlgate.addons import needs, zeek_status
+    from swirlgate.modules import zeek
+    cfg_file = root / CONFIG_FILE
+    if not cfg_file.exists():
+        return Check("zeek", "skip", "no config on this box")
+    try:
+        cfg, errors = config.load(cfg_file)
+    except (OSError, ValueError):
+        return Check("zeek", "skip", "the config does not parse (apply refuses it)")
+    if errors or cfg is None:
+        return Check("zeek", "skip", "the config does not parse (apply refuses it)")
+    if not cfg.extra.get("zeek", {}).get("enabled"):
+        return Check("zeek", "skip", "[zeek] is off on this box")
+    if not needs.installed("zeek", root):
+        if needs.unfinished("zeek", root):
+            return Check("zeek", "warn", "[zeek] is on but Zeek's package is not fully installed", updates.FINISH_CMD)
+        return Check("zeek", "warn", "[zeek] is on but the Zeek add-on is not installed", needs.install_command("zeek"))
+    r = _run(run, ["systemctl", "is-active", "--value", zeek.UNIT])
+    state = (r.stdout.strip() if r is not None else "") or "unknown"
+    if state != "active":
+        result = _run(run, ["systemctl", "show", "--value", "-p", "Result", zeek.UNIT])
+        why = (result.stdout.strip() if result is not None else "")
+        if why == "start-limit-hit":
+            return Check("zeek", "warn", f"{zeek.UNIT} is {state}: systemd stopped trying after too many starts",
+                         f"journalctl -u {zeek.UNIT}; then sudo systemctl reset-failed {zeek.UNIT} && "
+                         f"sudo systemctl start {zeek.UNIT}")
+        return Check("zeek", "warn", f"[zeek] is on but {zeek.UNIT} is {state}",
+                     f"journalctl -u {zeek.UNIT}; sudo systemctl start {zeek.UNIT}")
+    if not is_root:
+        return Check("zeek", "ok", f"{zeek.UNIT} is active (the nodes are read as root)")
+    try:
+        nodes = zeek_status.status(run)["nodes"]
+    except (OSError, subprocess.SubprocessError):
+        return Check("zeek", "warn", "could not read the Zeek nodes", f"{zeek_status.ZEEKCTL} status")
+    down = [n["name"] for n in nodes if n["status"] != "running"]
+    if not nodes:
+        return Check("zeek", "warn", "the unit is active but zeekctl lists no nodes", f"{zeek_status.ZEEKCTL} status")
+    if down:
+        return Check("zeek", "warn", f"Zeek nodes not running: {', '.join(down)}", f"journalctl -u {zeek.UNIT}")
+    return Check("zeek", "ok", f"running; {len(nodes)} node(s)")
+
+
 def check_ipsec(root: Path, run: Run) -> Check:
     """A [[ipsec]] tunnel promises a running tunnel. The two ways it quietly is not one: its
     pre-shared key was never written (apply skips the tunnel and says so once), or strongSwan is not
@@ -1210,7 +1619,7 @@ def check_ipsec(root: Path, run: Run) -> Check:
     return Check("ipsec", "ok", f"{len(st['tunnels'])} tunnel(s), {up} up")
 
 
-def check_dns_servers(root: Path) -> Check:
+def check_dns_servers(root: Path, run: Run | None = None) -> Check:
     """With no [dns] upstream and no DoH, the box's DNS forwards to the servers the uplink learnt
     (swirlgate/uplink_dns.py). An uplink that is down, or a DHCP server or ISP that hands out none,
     leaves dnsmasq with nobody to ask: every name outside the box's own fails, and nothing else says why."""
@@ -1225,7 +1634,7 @@ def check_dns_servers(root: Path) -> Check:
     if not cfg.dhcp:
         return Check("dns-servers", "skip", "no DHCP network, so no DNS forwarder on this box")
     if cfg.dns.doh:
-        return Check("dns-servers", "ok", f"DoH: {len(cfg.dns.doh)} server(s)")
+        return _check_doh_servers(cfg, run)
     if cfg.dns.upstream:
         return Check("dns-servers", "ok", "[dns] upstream: " + " ".join(cfg.dns.upstream))
     text = _read(root / uplink_dns.OUT.relative_to("/")) or ""
@@ -1236,6 +1645,24 @@ def check_dns_servers(root: Path) -> Check:
                                         "names outside the box do not resolve",
                  "set [dns] upstream (the DNS page), or bring the uplink up: networkctl status, "
                  "journalctl -u swirlgate-pppoe.service")
+
+
+def _check_doh_servers(cfg, run: Run | None) -> Check:
+    """DoH is configured: the proxy's own log says whether it reaches any server (swirlgate/doh_status.py). A proxy
+    that reaches none leaves dnsmasq with nobody to ask, and the unit itself still shows as running."""
+    from swirlgate import doh_status
+    total = len(cfg.dns.doh)
+    live = None if run is None else doh_status.live_servers(lambda argv: _run(run, argv))
+    if live is None:
+        return Check("dns-servers", "ok", f"DoH: {total} server(s)")
+    if live > 0:
+        return Check("dns-servers", "ok", f"DoH: {live} of {total} server(s) reachable")
+    meanwhile = ("the unencrypted [dns] upstream servers answer instead" if cfg.dns.doh_fallback == "plain"
+                 else "with doh_fallback = \"none\" no name resolves for any client")
+    return Check("dns-servers", "warn", f"DoH: the proxy reaches none of its {total} server(s)",
+                 f"Until one is reachable {meanwhile}. The network upstream of the box may block DoH (port 443 to "
+                 "the server's address): try another server on the DNS page, or set doh_fallback = \"plain\" with "
+                 "[dns] upstream; journalctl -u swirlgate-doh.service shows what the proxy tried")
 
 
 def check_notify(root: Path, now: float | None = None) -> Check:
@@ -1275,7 +1702,7 @@ def check_notify(root: Path, now: float | None = None) -> Check:
 def check_brain_model(root: Path) -> Check:
     """Where the brain's model is, and whether it can work. On the brain or on your network, what the
     brain is shown stays on your network; outside it, it goes to that provider (warn, and louder when a mode
-    grants household data); an anthropic endpoint with no key cannot answer at all (fail)."""
+    grants activity data); an anthropic endpoint with no key cannot answer at all (fail)."""
     from swirlgate import brain_model
     cfg_file = root / CONFIG_FILE
     if not cfg_file.exists():
@@ -1299,11 +1726,11 @@ def check_brain_model(root: Path) -> Check:
         return Check("brain-model", "ok", f"the model is {'on the brain' if where == 'on-brain' else 'on your network'} "
                                           f"({ep[0]}): what the brain is shown stays on your network")
     grants = b.grants
-    household = sorted({g for mode in config.BRAIN_MODES for g in (getattr(grants, mode, []) if grants else [])
+    activity = sorted({g for mode in config.BRAIN_MODES for g in (getattr(grants, mode, []) if grants else [])
                         if g in ("devices", "dns", "traffic")})
     detail = f"the model is at {ep[0]}, outside your network: what the brain is shown goes there"
-    if household:
-        detail += f"; household data leaves with it ({', '.join(household)} granted)"
+    if activity:
+        detail += f"; activity data leaves with it ({', '.join(activity)} granted)"
     if b.link == "lan":
         detail += "; on a shared network the firewall cannot limit where this brain connects"
     return Check("brain-model", "warn", detail,
@@ -1437,6 +1864,26 @@ def _console_config(root: Path, name: str):
     return cfg.console, None
 
 
+REMADE_DAYS = 7              # how long the doctor reminds that the console's certificate was made again
+
+
+def _console_remade(root: Path, now: float | None = None) -> str | None:
+    """The console's certificate files were unusable at its start and were made again (console_cert.ensure): said for
+    a week, because what the owner has to do (browsers trust the new certificate again; a paired brain pairs again
+    when the key is new) is not visible anywhere else."""
+    import time
+    from swirlgate import console_cert
+    st = console_cert.read_state(root)
+    at = st.get(console_cert.REMADE)
+    if not isinstance(at, int) or (time.time() if now is None else now) - at > REMADE_DAYS * 86400:
+        return None
+    if st.get(console_cert.REMADE_KEY):
+        return ("the console's certificate files were unusable at its start, so it made a new self-signed certificate "
+                "and key; " + console_cert.PAIR_AGAIN)
+    return ("the console's certificate files were unusable at its start, so it serves the self-signed pair made at "
+            "install again (the same key)")
+
+
 def check_console_cert(root: Path, run: Run, now: float | None = None) -> Check:
     """A console certificate from Let's Encrypt or from a file has to be there, belong to the name, and
     not be about to end. warn: it expires in under 14 days (the renewal did not run or keeps failing), ACME is
@@ -1446,10 +1893,21 @@ def check_console_cert(root: Path, run: Run, now: float | None = None) -> Check:
     c, skip = _console_config(root, "console-cert")
     if skip:
         return skip
+    broken = console_cert.served_problem(root)
+    if broken:
+        last = (console_cert.read_state(root).get(console_cert.ENSURE_FAILED) or {}).get("error")
+        return Check("console-cert", "fail",
+                     f"the console cannot start: its certificate files are unusable ({broken})"
+                     + (f"; making them again failed: {last}" if last else ""),
+                     "sudo python3 -m swirlgate.console_cert ensure (it prints what it did or why it could not), "
+                     "then systemctl restart swirlgate-web; journalctl -u swirlgate-web")
+    remade = _console_remade(root, now)
     if c is None or c.tls == "self-signed":
+        if remade:
+            return Check("console-cert", "warn", remade, "nothing to fix on the box; it is said for a week")
         return Check("console-cert", "skip", "the console uses its self-signed certificate")
     st = console_cert.status(root, run, now)
-    problems: list[str] = []
+    problems: list[str] = [remade] if remade else []
     fixes: list[str] = []
     if c.tls == "acme":
         missing = console_cert.missing_packages(run, c.provider)
@@ -1518,9 +1976,9 @@ def run_all(root: Path = Path("/"), run: Run | None = None, is_root: bool | None
     is_root = os.geteuid() == 0 if is_root is None else is_root
     snap = snapshots.status(run, root)          # the three btrfs checks below read this, not the commands
     return [check_sysctl(root), check_sshd(root, run, is_root), check_updates(root, run),
-            check_reboot(root), check_packages(root, run, is_root), check_secure_boot(root), check_boot_entries(root), check_apparmor(root), check_sudo(root),
+            check_reboot(root), check_packages(root, run, is_root), check_units(run), check_boot_config(root, run), check_secure_boot(root), check_boot_entries(root), check_apparmor(root), check_sudo(root),
             check_listen(run, is_root, root), check_netflow(root, run), check_suricata_ips(root, run),
-            check_geoip(root), check_dns_servers(root), check_dns_feeds(root), check_notify(root), check_brain_link(root, run, is_root),
+            check_geoip(root), check_dns_servers(root, run), check_dns_feeds(root), check_notify(root), check_brain_link(root, run, is_root),
             check_brain_host(root, run, is_root), check_user_names(root),
             check_brain_model(root), check_brain_limits(root), check_brain_updates(root, run, is_root),
             check_console_cert(root, run), check_console_name(root, run),
@@ -1529,18 +1987,31 @@ def run_all(root: Path = Path("/"), run: Run | None = None, is_root: bool | None
             check_crowdsec_console_management(root),
             check_openvpn(root, run),
             check_ipsec(root, run),
+            check_zeek(root, run, is_root),
+            check_crowdsec(root, run, is_root),
             check_ssh_keys(root, run, is_root),
             check_timezone(root),
             check_btrfs_root(snap), check_snapshots(root, snap, is_root), check_snapshot_space(snap)]
 
 
 def report(checks: list[Check], as_json: bool = False) -> tuple[str, int]:
-    """Text (or JSON) for the CLI, and its exit code: 1 when any check failed."""
+    """Text (or JSON) for the CLI, and its exit code: 1 when any check failed. A warning the owner accepted
+    (`Check.accepted`, see swirlgate.accepted) is listed as ACCEPT with who and when, without its fix line, and
+    exits 0 like any warning; a failing check is never accepted."""
     code = 1 if any(c.level == "fail" for c in checks) else 0
     if as_json:
         return json.dumps([asdict(c) for c in checks], indent=2), code
     lines = []
     for c in checks:
+        if c.accepted and c.level == "warn":
+            a = c.accepted
+            when = datetime.fromtimestamp(int(a["at"])).strftime("%Y-%m-%d")
+            lines.append(f"{'ACCEPT':6} {c.name:11} {c.detail}")
+            from swirlgate.brain_reports import plain     # stored text: it may not carry escape sequences to a terminal
+            lines.append(f"{'':5} {'':12} accepted by {plain(str(a['by']))} on {when}"
+                         + (f": {plain(str(a['reason']))}" if a.get("reason") else "")
+                         + f" (withdraw: swirlgate doctor withdraw {c.name})")
+            continue
         lines.append(f"{c.level.upper():5} {c.name:12} {c.detail}")
         if c.fix and c.level != "ok":
             lines.append(f"{'':5} {'':12} → {c.fix}")

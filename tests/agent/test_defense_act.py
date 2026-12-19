@@ -106,16 +106,16 @@ def test_a_target_a_running_action_covers_is_not_called():
     assert "isolate_device" not in ch.names() and lines[0].endswith("already covered by a running action")
 
 
-def test_a_device_a_persons_isolation_holds_is_said_with_who_and_until():
+def test_a_device_a_persons_isolation_holds_is_said_with_who_and_the_time_left():
     """A running isolate_device of the MAC behind the address (a person's) holds the device: not called, and the
-    line says who holds it and until when (the report line only)."""
+    line says who holds it and how long it still runs (the report line only)."""
     ch = chan(actions={"live": [{"id": 3, "kind": "isolate_device", "target": MAC.upper(), "actor": "admin",
                                  "created_at": NOW - 60, "expires_at": NOW + 3600, "seconds_left": 3600}],
                        "recent": []}, neighbours={"neighbours": []})
     ch.listed = ch.listed + [{"name": "neighbours", "description": "neighbours", "schema": {"type": "object"}}]
     i = inc()                                                   # "held" needs the neighbour table readable
     lines = defense.Defense().act_on_verdict(ch, i, answer(("isolate_device", MAC, 30)), "defense", NOW)
-    assert "isolate_device" not in ch.names() and "is already isolated by admin until" in lines[0]
+    assert "isolate_device" not in ch.names() and "is already isolated by admin, 60 min left (action 3)" in lines[0]
     assert any(e["what"].endswith(defense.HELD_TAIL) for e in i.log)              # the report line, no latch
 
 

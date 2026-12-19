@@ -3,6 +3,7 @@
 The console's state is separate from the network state: `/var/lib/swirlgate/console` belongs to user
 `swirlgate`; `/var/lib/swirlgate` (pending config, history) belongs to root and the root helper.
 """
+import logging
 import os
 import sqlite3
 from pathlib import Path
@@ -183,6 +184,12 @@ def connect(directory: Path | None = None, timeout: float = 10) -> sqlite3.Conne
 
 def _migrate(conn: sqlite3.Connection) -> None:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > len(MIGRATIONS):
+        # Written by a newer version (the package was downgraded). It still opens: refusing would lock the
+        # owner out of the console, and a newer schema only adds to the older one.
+        logging.getLogger("swirlgate.db").warning(
+            "the console database is at schema version %d, newer than the %d this version knows: it was written by "
+            "a newer swirlgate; reinstall that version or newer", version, len(MIGRATIONS))
     for i, script in enumerate(MIGRATIONS[version:], start=version + 1):
         conn.execute("BEGIN IMMEDIATE")
         try:

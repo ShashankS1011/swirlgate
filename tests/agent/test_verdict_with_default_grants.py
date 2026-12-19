@@ -16,7 +16,7 @@ import time
 import pytest
 from pipeline_fakes import ANSWER, MS, TOOLS, Chan, Scripted, alerts, poll, spread
 
-from swirlagent import incidents, loop, reports
+from swirlagent import defense, incidents, loop, reports
 from swirlagent import pipeline as pl
 from swirlagent.calibration import Owner
 from swirlagent.channel import ToolRefused
@@ -177,8 +177,10 @@ def test_a_real_urgent_verdict_of_which_nothing_was_done_says_not_isolated_first
     p._one(ch, inc, "defense", NOW)
     assert ch.told("isolate_device") == []
     [n] = urgent(ch)
-    assert n["title"].startswith(f"Incident {inc.id}: NOT isolated {stranger}")
-    assert n["text"].splitlines()[0].startswith(f"NOT isolated {stranger}")
+    # the line about a person's job is about the incident's own host, never about the stranger the model named
+    assert n["title"].startswith(f"Incident {inc.id}: NOT isolated {OTHER}")
+    assert n["text"].splitlines()[0].startswith(f"NOT isolated {OTHER}: {defense.NOT_SEEN_ANY}")
+    assert f"NOT isolated {stranger}" not in n["text"] and f"isolate_device {stranger}" in n["text"]
     assert "only a \"Done:\" line is done" in n["text"]
 
 

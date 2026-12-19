@@ -446,7 +446,7 @@ def test_the_console_forms_carry_the_enrollment_hints(env):
     save(client, csrf)
     console = client.get("/crowdsec").text.split("<h3>Console</h3>")[1]
     assert "every subscribed blocklist" in console and "at once" in console
-    assert "the engine's next pull" in console
+    assert "arrives with the next pull" in console
     assert "enrolls again with the same key" in console
     assert console.index('action="/crowdsec/enroll"') < console.index("enrolls again with the same key")
 
@@ -553,8 +553,8 @@ def test_the_console_management_checkbox_is_off_by_default(env):
     assert 'name="console_management" value="on"' in page
     assert 'name="console_management" value="on" checked' not in page      # off by default
     assert "Apply the bans the CrowdSec Console sends" in page
-    assert "The Console sends bans only on a paid CrowdSec plan (SecOps or Enterprise). Off: this box " \
-           "does not apply them." in page
+    assert "The Console sends bans only on a paid CrowdSec plan (SecOps or Enterprise). When on, they take " \
+           "effect here at once" in page
 
 
 def test_ticking_console_management_stages_the_key(env):
@@ -675,9 +675,9 @@ def test_a_viewer_cannot_press_check_now(viewer):
     assert "crowdsec-capi-check" not in [c[0] if isinstance(c, tuple) else c for c in stage.priv.calls]
 
 
-HINT = ("The Central API refused this box. This is usually temporary when it sees too many logins from one "
-        "public address — another CrowdSec box behind the same address counts. The community list already "
-        "pulled stays in force.")
+HINT = ("The Central API refused this box. This is usually temporary: it happens when too many logins come "
+        "from one public address (another CrowdSec box behind the same address counts). The community list "
+        "already pulled stays in force.")
 
 
 def test_a_403_adds_the_refusal_hint(env):

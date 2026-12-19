@@ -1032,6 +1032,53 @@ def test_the_cli_switch_with_no_brain_paired(cli_box, capsys):
         assert cli.main(["brain", verb]) == 2 and "no brain is paired" in capsys.readouterr().err
 
 
+def test_the_cli_unpair_does_what_the_pages_button_does(cli_box, monkeypatch, capsys):
+    cli, state = cli_box
+    sent = Sent()
+    monkeypatch.setattr(brain.notify, "emit", sent)
+    c = db.connect(state)
+    token = c.execute("SELECT token_hash FROM brain").fetchone()["token_hash"]
+    c.close()
+    assert token
+    assert cli.main(["brain", "unpair"]) == 0
+    assert "unpaired" in capsys.readouterr().out
+    c = db.connect(state)
+    assert brain.get(c) is None
+    rows = [tuple(r) for r in c.execute("SELECT actor, action, detail FROM audit WHERE action = 'brain.unpair'")]
+    c.close()
+    assert rows == [("root", "brain.unpair", "test")]
+    assert [m[1:3] for m in sent.msgs] == [("warn", "The brain was unpaired: test")]
+    assert "root removed the brain 'test'" in sent.msgs[0][3]
+    assert cli.main(["brain", "status"]) == 2 and "no brain is paired" in capsys.readouterr().err
+
+
+def test_the_cli_unpair_with_nothing_paired_is_refused_like_the_page(cli_box, monkeypatch, capsys):
+    cli, state = cli_box
+    sent = Sent()
+    monkeypatch.setattr(brain.notify, "emit", sent)
+    assert cli.main(["brain", "unpair"]) == 0
+    assert cli.main(["brain", "unpair"]) == 2 and capsys.readouterr().err.strip() == "no brain is paired"
+    assert len(sent.msgs) == 1
+    c = db.connect(state)
+    assert c.execute("SELECT COUNT(*) FROM audit WHERE action = 'brain.unpair'").fetchone()[0] == 1
+    c.close()
+
+
+def test_the_cli_unpair_needs_no_configuration_and_needs_root(cli_box, monkeypatch, tmp_path, capsys):
+    """A box whose [brain] section is gone, or whose config cannot be read, can still drop a dead pairing."""
+    cli, state = cli_box
+    monkeypatch.setattr(brain.notify, "emit", Sent())
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(cli, "_is_console_user", lambda: False)
+    assert cli.main(["brain", "unpair"]) == 2 and "swirlgate brain unpair needs root" in capsys.readouterr().err
+    c = db.connect(state)
+    assert brain.get(c) is not None
+    c.close()
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(config, "DEFAULT_PATH", tmp_path / "none" / "swirlgate.toml")
+    assert cli.main(["brain", "unpair"]) == 0
+
+
 def test_the_cli_brain_verbs_on_a_box_with_no_configuration_say_so_in_one_line(cli_box, monkeypatch, tmp_path, capsys):
     """No /etc/swirlgate/swirlgate.toml is one plain line and exit 2, not a FileNotFoundError traceback."""
     cli, state = cli_box

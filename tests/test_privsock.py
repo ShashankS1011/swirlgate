@@ -126,11 +126,13 @@ def test_the_console_verbs_are_exactly_the_pinned_set():
         "crowdsec-status", "crowdsec-unban",      # the page's read and its one admin action
         "crowdsec-capi-check",                    # "check now", the same read with the CAPI cache skipped
         "crowdsec-enroll", "crowdsec-reload",     # the Console key crosses as input, never argv
-        "updates-status", "updates-refresh", "updates-run", "reboot", "poweroff",
+        "updates-status", "updates-running", "updates-refresh", "updates-run", "reboot", "poweroff",
         "snapshots-rollback", "snapshots-rollback-cancel", "snapshots-drop-old-root",
         "openvpn-status", "openvpn-profile",      # the page's read and the admin's download
         "ipsec-status", "ipsec-psk",              # the page's read, and the key as input only
         "notify-status", "notify-secret", "notify-test",   # the page's read, the secret as input only, a test message
+        "doctor-accept", "doctor-withdraw",       # an accepted warning: one JSON object as input, the audit row is the helper's
+        "secrets-sweep",                          # settles the secrets stored for records that never became real; no argument, no input
         "brain-model-key",                        # the model's API key, as input only
         "brain-proxy-install",                    # squid for a direct link's update proxy, no argument (admin, audited)
         "actions-status", "action-add", "action-release",   # timed actions (the helper validates again)
@@ -140,7 +142,8 @@ def test_the_console_verbs_are_exactly_the_pinned_set():
         "neighbour-probe",                         # one ARP/NDP probe of an inside address (read-only)
         "cert-status", "acme-secret", "cert-renew",   # the certificate page's read, the token as input only, renew now
         "backup-download",                        # the console's backup download (admin, password again, audited)
-        "blocklist-update", "pppoe-password", "pppoe-status", "addon-install", "addon-remove"}
+        "blocklist-update", "pppoe-password", "pppoe-status", "addon-install", "addon-remove",
+        "addon-data", "addon-remove-data"}                # the data an add-on's removal would delete; and the removal with it
 
 
 def test_every_console_verb_is_one_the_helper_knows(capsys):
@@ -259,3 +262,37 @@ def test_request_picks_the_socket_by_verb():
     assert privsock.socket_for("dns-queries") == privsock.SOCKET_RO
     assert privsock.socket_for("apply") == privsock.SOCKET
     assert privsock.socket_for("openvpn-profile") == privsock.SOCKET
+
+
+def add_request(**extra):
+    return {"argv": ["action-add"], "input": json.dumps({"kind": "block_ip", "target": "203.0.113.9", **extra})}
+
+
+def test_force_in_an_action_request_is_refused_from_the_console_user_and_accepted_from_root():
+    logs = []
+    code, answer, ran = call(add_request(force=True), allowed={ME}, logs=logs)           # ME is not uid 0 in the suite
+    if ME == 0:
+        assert code == 0 and ran
+    else:
+        assert code == 2 and "force is only accepted from root" in answer["stderr"] and ran == []
+        assert any("force" in line for line in logs)
+
+
+def test_an_action_request_without_force_goes_through_for_the_console_user():
+    code, _, ran = call(add_request(), allowed={ME})
+    assert code == 0 and ran and "force" not in json.loads(ran[0][1]["input"])
+    code, _, ran = call(add_request(force=False), allowed={ME})
+    assert code == 0 and ran
+
+
+def test_force_for_root_is_served_as_root(monkeypatch):
+    monkeypatch.setattr(privsock, "peer_uid", lambda conn: 0)
+    code, _, ran = call(add_request(force=True), allowed={0})
+    assert code == 0 and json.loads(ran[0][1]["input"])["force"] is True
+
+
+def test_the_console_users_force_is_refused_whatever_else_the_request_holds(monkeypatch):
+    monkeypatch.setattr(privsock, "peer_uid", lambda conn: 1001)
+    for text in ('{"force": true}', '{"force": 1}', '{"force": "yes"}', '{"kind": "isolate_device", "force": true}'):
+        code, answer, ran = call({"argv": ["action-add"], "input": text}, allowed={1001})
+        assert code == 2 and ran == [], text

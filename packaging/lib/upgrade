@@ -9,7 +9,13 @@
 #   $STATE/current.json  while it runs (started, state running)
 #   $STATE/last.json     finished: started, finished, outcome, packages, reboot_required, apt_exit (these six
 #                        are what every version has written), and since the record was extended: result,
-#                        upgraded (name, from, to), held, kept_back, refresh_ok, refresh_error, error, versions_known
+#                        upgraded (name, from, to), held, kept_back, refresh_ok, refresh_error, error, versions_known,
+#                        failed_packages (dpkg could not finish them), not_fetched (apt could not download them),
+#                        restarted (add-on services the run started again or restarted), left_unconfigured
+#                        (packages dpkg still lists as unpacked or half-configured after one `dpkg --configure -a`)
+#                        and configure_tried (true when that was run), config_rewritten, and run (this run's id, also
+#                        in the environment of apt and dpkg as SWIRLGATE_UPGRADE_RUN, so that a note the package's
+#                        config check leaves belongs to this run whatever the clock did meanwhile)
 #   $STATE/last.log      the last 200 lines of apt's output without its progress counters (root only, 0600)
 #
 # `outcome` says "ok" only when the lists were refreshed and nothing was left behind; otherwise it says
@@ -18,11 +24,28 @@
 # refresh_failed, failed. A reader must treat every field after the first six as optional.
 #
 # A run that dies (killed, OOM, a reboot) leaves current.json behind: `swirlgate updates` and the
-# Updates page report that as interrupted, with its start time.
+# Updates page report that as interrupted, with its start time; a current.json that is empty or unreadable
+# (a power cut) counts too, without a time. Both records are written whole and synced (put below).
+#
+# The add-ons' services around the run (swirlgate/addons/units.py): the ones that run before it are remembered, and
+# after it (whether it succeeded or not) those that stopped are started again and those that still run a replaced
+# program are restarted. A package whose post-install step fails stops its service first and never starts it again.
+#
+# One package that cannot be downloaded (a vendor repository that is down or refuses this box) must not hold back the
+# others: apt is asked for `--fix-missing`, which upgrades what it could fetch and ends with status 100. The
+# packages it could not fetch, and those dpkg could not finish, are named in the record.
 #
 # The hook directories are the seam for a snapshot before and a boot check
 # after: every executable in sorted order runs, and one that exits non-zero stops the upgrade with
-# that script named as the outcome. The package ships both directories empty.
+# that script named as the outcome. The package ships both directories empty. A hook is told where it runs in its
+# environment: SWIRLGATE_UPGRADE_PHASE is `pre` or `post`, and a post hook also gets SWIRLGATE_UPGRADE_APT_EXIT (apt's
+# exit status, 0 when it succeeded) and SWIRLGATE_UPGRADE_CHANGED (`yes`: packages were unpacked or set up). The
+# post hooks run whenever packages changed, also after an apt that ended with an error: a run that upgraded some of
+# them has changed the box exactly where the administrator's check is wanted.
+#
+# After a run that changed packages the script asks dpkg what is left unfinished (`dpkg --audit`); a half-configured
+# or unpacked package is configured once more (`dpkg --configure -a`, bounded), and what still remains is named in the
+# record (`left_unconfigured`, with `configure_tried`), where the Updates page and the doctor pick it up.
 #
 # apt is asked for `upgrade --with-new-pkgs`, never dist-upgrade/full-upgrade: an unattended run on
 # a firewall must not remove packages. DEBIAN_FRONTEND=noninteractive and the two conf options keep a
@@ -38,22 +61,53 @@ APT=${SWIRLGATE_UPGRADE_APT:-apt-get}
 REBOOT=${SWIRLGATE_UPGRADE_REBOOT:-/run/reboot-required}
 DPKGQ=${SWIRLGATE_UPGRADE_DPKGQ:-dpkg-query}
 MARK=${SWIRLGATE_UPGRADE_MARK:-apt-mark}
+UNITS=${SWIRLGATE_UPGRADE_UNITS:-python3 -I -m swirlgate.addons.units}
+DPKG=${SWIRLGATE_UPGRADE_DPKG:-dpkg}
 LOG="$STATE/last.log"
 LOG_LINES=200
 refresh_ok=null     # true / false once `apt-get update` has run
 refresh_err=
+configure_tried=false
 
 mkdir -p "$STATE"
 chmod 700 "$STATE" 2>/dev/null || true
 
+# put <file>: standard input becomes <file>, whole or not at all, and is on the disk before the caller goes on.
+# A rename alone can survive a power cut with an empty file behind it (the data not yet written), which for
+# current.json means a killed run that nobody is told about.
+put() {
+    cat > "$1.new"
+    sync "$1.new" 2>/dev/null || true
+    mv -f "$1.new" "$1"
+    sync "$STATE" 2>/dev/null || true
+}
+
 started=$(date +%s)
-printf '{"started": %s, "state": "running"}\n' "$started" > "$STATE/current.json"
+SWIRLGATE_UPGRADE_RUN="$started-$$"
+export SWIRLGATE_UPGRADE_RUN
+printf '{"started": %s, "state": "running"}\n' "$started" | put "$STATE/current.json"
 
 # JSON helpers. Names and versions come from dpkg and apt (letters, digits and . + - ~ : _); the text of an
 # apt message is cut to printable ASCII, escaped and shortened, so the record is always valid JSON.
-jlist() { tr -cd 'A-Za-z0-9.+:~_\n-' | sed '/^$/d; s/.*/"&"/' | paste -sd, -; }
+# (a name apt printed with a trailing carriage return or comma is the same package once cut: each name is listed once)
+jlist() { tr -cd 'A-Za-z0-9.+:~_\n-' | sed '/^$/d' | awk '!seen[$0]++' | sed 's/.*/"&"/' | paste -sd, -; }
 # (cut first, escape after: cutting an escaped string could leave a lone backslash at the end)
 jtext() { tr -cd ' -~' | cut -c1-300 | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+# rewritten: the note the config check of this run's package left (swirlgate/configcheck.py: what it rewrote in the
+# config file, and the history entry that keeps the file as it was), as one JSON object, or null. A note that names a
+# run is this run's when it names this one; a note that names none (an older package wrote it) is this run's when it
+# was written after the run started. Whatever is read is rebuilt by python, never copied.
+rewritten() {
+    python3 -I -c 'import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    ok = isinstance(d, dict) and (d["run"] == sys.argv[3] if isinstance(d.get("run"), str)
+                                  else isinstance(d.get("at"), int) and d["at"] >= int(sys.argv[2]))
+    notes = [str(n)[:300] for n in d.get("notes", []) if isinstance(n, str)][:20]
+    print(json.dumps({"notes": notes, "history": str(d.get("history") or "")[:80]}) if ok else "null")
+except Exception:
+    print("null")' "$STATE/config-rewritten.json" "$started" "$SWIRLGATE_UPGRADE_RUN" 2>/dev/null || echo null
+}
 # versions <file>: dpkg's "name version" list, sorted, in <file>; fails (and leaves it empty) when dpkg-query fails
 # or lists nothing, so a diff of two lists is never made against an empty one. ${binary:Package} carries the
 # architecture of a multiarch package, so names are unique. Every apt, apt-mark and dpkg-query call below runs
@@ -97,6 +151,14 @@ finish() {
     [ -f "$STATE/held.lst" ] || : > "$STATE/held.lst"
     grep -Fxf "$STATE/held.lst" "$STATE/kept.lst" > "$STATE/held-hit.lst" || :
     grep -Fxvf "$STATE/held.lst" "$STATE/kept.lst" > "$STATE/kept-other.lst" || :
+    # dpkg's summary names every package it could not finish; apt names every archive it could not download
+    awk '/^Errors were encountered while processing:/ { b = 1; next }
+         b && /^[ \t]/ { for (i = 1; i <= NF; i++) print $i; next }
+         { b = 0 }' "$STATE/apt.out" 2>/dev/null | LC_ALL=C sort -u > "$STATE/unfinished.lst" || : > "$STATE/unfinished.lst"
+    sed -n 's/^E: Failed to fetch [^ ]*\/\([^\/_ ]*\)_[^\/ ]*\.deb .*/\1/p' "$STATE/apt.out" 2>/dev/null |
+        LC_ALL=C sort -u > "$STATE/notfetched.lst" || : > "$STATE/notfetched.lst"
+    [ -f "$STATE/restarted.lst" ] || : > "$STATE/restarted.lst"
+    [ -f "$STATE/left.lst" ] || : > "$STATE/left.lst"
     error=
     case "$1" in
     failed:*)
@@ -113,26 +175,29 @@ finish() {
         else outcome=ok; fi
         ;;
     esac
-    printf '{"started": %s, "finished": %s, "outcome": "%s", "packages": [%s], "reboot_required": %s, "apt_exit": %s, "result": "%s", "upgraded": [%s], "held": [%s], "kept_back": [%s], "refresh_ok": %s, "refresh_error": "%s", "error": "%s", "versions_known": %s}\n' \
+    config_rewritten=$(rewritten)
+    printf '{"started": %s, "finished": %s, "outcome": "%s", "packages": [%s], "reboot_required": %s, "apt_exit": %s, "result": "%s", "upgraded": [%s], "held": [%s], "kept_back": [%s], "refresh_ok": %s, "refresh_error": "%s", "error": "%s", "versions_known": %s, "failed_packages": [%s], "not_fetched": [%s], "restarted": [%s], "left_unconfigured": [%s], "configure_tried": %s, "config_rewritten": %s, "run": "%s"}\n' \
         "$started" "$finished" "$(printf '%s' "$outcome" | jtext)" "$pkgs" "$reboot" "${2:-0}" "$result" "$upgraded" \
         "$(jlist < "$STATE/held-hit.lst")" "$(jlist < "$STATE/kept-other.lst")" "$refresh_ok" \
-        "$(printf '%s' "$refresh_err" | jtext)" "$error" "$versions_known" > "$STATE/last.json.new"
-    mv -f "$STATE/last.json.new" "$STATE/last.json"
+        "$(printf '%s' "$refresh_err" | jtext)" "$error" "$versions_known" "$(jlist < "$STATE/unfinished.lst")" \
+        "$(jlist < "$STATE/notfetched.lst")" "$(jlist < "$STATE/restarted.lst")" "$(jlist < "$STATE/left.lst")" \
+        "$configure_tried" "$config_rewritten" "$SWIRLGATE_UPGRADE_RUN" | put "$STATE/last.json"
     # apt's and dpkg's progress counters ("(Reading database ... 45%") are carriage-return separated and
     # would fill the log with nothing; the rest of the output is kept
     tr '\r' '\n' < "$STATE/apt.out" 2>/dev/null | grep -Ev '^\(?Reading database \.\.\.' | tail -n "$LOG_LINES" > "$LOG" || : > "$LOG"
     chmod 600 "$LOG" 2>/dev/null || true
-    rm -f "$STATE/current.json" "$STATE/apt.out" "$STATE/update.out" "$STATE"/*.lst
+    rm -f "$STATE/config-rewritten.json" "$STATE/current.json" "$STATE/apt.out" "$STATE/update.out" "$STATE/units.out" "$STATE"/*.lst
     case "$1" in failed:*) exit 1 ;; esac
 }
 
 # Run one hook directory: the glob is sorted bytewise under LC_ALL=C, every executable runs, and the
 # first one that exits non-zero stops the upgrade with its name as the outcome.
-run_hooks() {   # dir
+run_hooks() {   # dir phase
     [ -d "$1" ] || return 0
     for path in "$1"/*; do
         [ -f "$path" ] && [ -x "$path" ] || continue
-        if ! "$path"; then
+        if ! SWIRLGATE_UPGRADE_PHASE=$2 SWIRLGATE_UPGRADE_APT_EXIT=${aptcode:-0} \
+             SWIRLGATE_UPGRADE_CHANGED=${changed:-no} "$path"; then
             # the outcome names the script (its basename: the directory is already in the path)
             finish "failed: ${path##*/}" 1
         fi
@@ -143,14 +208,25 @@ run_hooks() {   # dir
 # and a pre hook that stops us before apt runs still leaves a log (an empty one).
 : > "$STATE/apt.out"
 
-run_hooks "$HOOKS/pre"
+changed=no
+aptcode=0
+run_hooks "$HOOKS/pre" pre
 
 # Refresh the package lists first. Without it, "Install now" on lists fetched before a release
 # installs the older set and reports ok, and the new version waits for the next "Check now" or
 # Debian's daily apt run. A refresh that fails (a mirror down, no uplink) is noted in the log and the
 # upgrade goes on with the lists the box already has: it is never worse than not refreshing.
-updcode=0
-LC_ALL=C.UTF-8 timeout 120 "$APT" -q update > "$STATE/update.out" 2>&1 || updcode=$?
+# Another apt holding the lists (a "Check now" still running, the daily apt run) is not a failed source: wait for
+# it, up to about two minutes, and refresh then.
+lockwait=0
+while :; do
+    updcode=0
+    LC_ALL=C.UTF-8 timeout 120 "$APT" -q update > "$STATE/update.out" 2>&1 || updcode=$?
+    grep -q '^E: Could not get lock' "$STATE/update.out" || break
+    [ "$lockwait" -lt 40 ] || break
+    lockwait=$((lockwait + 1))
+    sleep "${SWIRLGATE_UPGRADE_LOCK_PAUSE:-3}"
+done
 cat "$STATE/update.out" >> "$STATE/apt.out" 2>/dev/null || :
 # apt exits 100 for one failing source (an expired Release) while it fetched the others, and 3.0.x exits 0 with
 # only `W:`/`Err:` lines when a source cannot be reached: both are a refresh that did not fully happen
@@ -168,15 +244,54 @@ fi
 versions "$STATE/before.lst" || :
 LC_ALL=C.UTF-8 "$MARK" showhold 2>/dev/null | LC_ALL=C sort -u > "$STATE/held.lst" || : > "$STATE/held.lst"
 
+# The add-on services that run now: after the run, those that are stopped get started again.
+$UNITS active > "$STATE/units.lst" 2>/dev/null || : > "$STATE/units.lst"
+# and since when they have run: a package's hook may restart one during the run (a replaced program), which the
+# settle step below can no longer see, because by then the program is the new one.
+$UNITS stamps > "$STATE/stamps.lst" 2>/dev/null || : > "$STATE/stamps.lst"
+
 # `if ! apt-get …` would throw away apt's exit status (the `!` leaves $? at 0), so capture it here.
 aptcode=0
 DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 "$APT" -q -y \
     -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef \
-    upgrade --with-new-pkgs >> "$STATE/apt.out" 2>&1 || aptcode=$?
+    --fix-missing upgrade --with-new-pkgs >> "$STATE/apt.out" 2>&1 || aptcode=$?
+
+# Before anything else judges the run: a failed one is the case where a service was left stopped. The helper prints one
+# line per unit it touched ("started <unit>", "restarted <unit>", "failed <unit>: <why>"); it never fails the run.
+timeout 60 $UNITS moved "$STATE/stamps.lst" > "$STATE/units.out" 2>&1 || :
+timeout 180 $UNITS settle "$STATE/units.lst" >> "$STATE/units.out" 2>&1 || :
+sed -n 's/^\(started\|restarted\) //p' "$STATE/units.out" | awk '!seen[$0]++' > "$STATE/restarted.lst" 2>/dev/null || : > "$STATE/restarted.lst"
+sed 's/^/swirlgate: add-on service: /' "$STATE/units.out" >> "$STATE/apt.out" 2>/dev/null || :
+
+# Did apt change anything? An error exit with `--fix-missing` still upgrades what it fetched.
+if grep -Eq '^(Unpacking|Setting up) ' "$STATE/apt.out" 2>/dev/null; then changed=yes; fi
+
+if [ "$changed" = yes ]; then
+    # What dpkg lists as unpacked or half-configured is configured once more, a bounded once; what is left is named.
+    unfinished() {   # the package names `dpkg --audit` lists (an indented line is "name  description")
+        LC_ALL=C.UTF-8 timeout 60 "$DPKG" --audit 2>/dev/null | sed -n 's/^ \([A-Za-z0-9][A-Za-z0-9.+:_-]*\)\( .*\)\{0,1\}$/\1/p' | LC_ALL=C sort -u
+    }
+    unfinished > "$STATE/left.lst" || : > "$STATE/left.lst"
+    if [ -s "$STATE/left.lst" ]; then
+        configure_tried=true
+        echo "swirlgate: dpkg lists $(paste -sd' ' "$STATE/left.lst") as not fully configured; running dpkg --configure -a once" >> "$STATE/apt.out"
+        DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 timeout 300 "$DPKG" --configure -a \
+            --force-confold --force-confdef >> "$STATE/apt.out" 2>&1 || :
+        unfinished > "$STATE/left.lst" || : > "$STATE/left.lst"
+    fi
+fi
+
+# the post hooks run when packages changed, whatever apt's own exit said; the unit's units.out is already in the log
+if [ "$changed" = yes ]; then
+    run_hooks "$HOOKS/post" post
+fi
+
 if [ "$aptcode" -ne 0 ]; then
     finish "failed: apt-get upgrade" "$aptcode"
 fi
 
-run_hooks "$HOOKS/post"
+if [ "$changed" != yes ]; then
+    run_hooks "$HOOKS/post" post
+fi
 
 finish ok 0

@@ -143,8 +143,10 @@ def wanted_mode(answer: dict, current: str) -> str | None:
     return want
 
 
+# The firewall's "(until <clock>)" is its wall clock, which can be wrong while the action still ends on time; newer
+# firewalls add "(<n> min left)" after it. An older agent reads the first group only, so it stays.
 HELD_RE = re.compile(r"about\.isolate: (\S+) has had its action: the firewall's (action \d+) holds it now "
-                     r"\(until ([^)]*)\)")
+                     r"\(until ([^)]*)\)(?: \((\d+) min left\))?")
 
 
 def once_held(lines: list) -> list:
@@ -169,7 +171,8 @@ def tell_rest(channel, incident, refusal: str | None, undone: list, tail=()) -> 
         return []
     # The firewall's refusal names who holds it and until when, also where the brain cannot read the
     # ledger's tie (shadow management): the incident's report says so
-    line = f"{m.group(1)} is already isolated (the firewall's {m.group(2)}, until {m.group(3)})" + defense.HELD_TAIL
+    when = f"{m.group(4)} min left" if m.group(4) else f"until {m.group(3)}"
+    line = f"{m.group(1)} is already isolated (the firewall's {m.group(2)}, {when})" + defense.HELD_TAIL
     if not any(e.get("what") == line for e in incident.log):     # once per hold
         incident.note(time.time(), line)
     gone = {defense.norm_target(m.group(1)), defense.norm_target((_isolate_about(undone) or {}).get("isolate"))}
@@ -192,14 +195,16 @@ def tell_rest(channel, incident, refusal: str | None, undone: list, tail=()) -> 
 def with_verdict(channel, incident, answer: dict, current: str, action_lines: list[str] | None = None,
                  undone: list[dict] | None = None, implied: str | None = None,
                  mode_refusal: str | None = None, old_evidence: str | None = None, tell: bool = True,
-                 put_back_done: bool = False) -> str:
+                 put_back_done: bool = False, spared: list[dict] | None = None) -> str:
     """The model answered. Returns the mode afterwards (as far as this knows). `action_lines` is what defense did
     with the proposed actions; without it they are listed as proposed and not executed. `undone`: what the brain
     wanted and did not do that a person should do instead: the notification's title and first line say it, and it
     goes in the firewall's budget for hosts to isolate. `mode_refusal`: the firewall already refused the defense
     this verdict wants (the pipeline asked before its actions): that refusal is used, not asked for a second time.
     `old_evidence`: the incident's evidence is older than a person's (or the firewall's) last mode change: an
-    incident that already had an urgent message gets none again (the report still goes)."""
+    incident that already had an urgent message gets none again (the report still goes). `spared`: what the firewall
+    itself refused because the target is protected or a declared tester: the message says it first, in the words of
+    every other action that was not done, without asking anyone to do it."""
     quiet = bool(old_evidence) and getattr(incident, "urgent_told", False)
     if quiet:
         log.event("urgent_not_repeated", incident=incident.id)
@@ -298,7 +303,8 @@ def with_verdict(channel, incident, answer: dict, current: str, action_lines: li
         # The decisive words come first, because the notification is cut at 1000 characters: what was not done, then what
         # was, then the model's words.
         alone = len({defense.norm_mac(e.get("target")) for e in undone} - {None}) <= 1
-        heads = [defense.undone_headline(incident, e, rule=bool(e.get("rule")), alone=alone) for e in undone]
+        heads = [defense.undone_headline(incident, e, rule=bool(e.get("rule")), alone=alone,
+                                         real=answer["verdict"] == "real") for e in undone]
         done = [ln for ln in action_lines or [] if ln.startswith("Done:") or "by the rule" in ln]
         # The model's own words ("… isolate it") come after, marked as its assessment, never as a deed
         # Every fact line (mode changed, not released, …) before the model's words, so the
@@ -307,7 +313,8 @@ def with_verdict(channel, incident, answer: dict, current: str, action_lines: li
         said = [ln for ln in lines if ln in words]
         said[0] = f"The brain's assessment (a suggestion: only a \"Done:\" line is done): {said[0]}"
         text = "\n".join(heads + done + facts + said)
-        if not quiet and defense.not_isolated_repeat(incident, undone):
+        tied = None if quiet else defense.tie_to_host(channel, incident, undone)
+        if not quiet and defense.not_isolated_repeat(incident, undone, tied):
             # The rule's "NOT isolated" urgent already went out and the late verdict would say the same again. One per
             # incident unless something new happened; the report keeps it.
             quiet = True
@@ -322,15 +329,27 @@ def with_verdict(channel, incident, answer: dict, current: str, action_lines: li
                 sent, undone = True, rest
         if sent:
             incident.urgent_told = True
-            defense.not_isolated_told(incident, undone)
+            defense.not_isolated_told(incident, undone, also=[incident.host] if tied else ())
     elif answer["verdict"] in ("real", "unclear") and answer["severity"] in ("warn", "urgent") \
             and not (quiet and answer["severity"] == "urgent"):
         done = [ln for ln in action_lines or [] if ln.startswith("Done:")]
         # An urgent the gate held back asks a person to act: the firewall names the device's MAC
         gated = acts and after != "defense"
-        if tell and notices.send(channel, {"severity": answer["severity"], "title": verdict_title(incident, answer),
-                                  "text": shorten("\n".join(done + [ln for ln in lines if ln not in done
-                                                                     and ln not in words]
+        heads = [defense.undone_headline(incident, e, real=answer["verdict"] == "real") for e in spared or []]
+        wished = protected_line is not None or answer.get("mode") == "defense" or any(
+            a.get("kind") == "isolate_device" for a in answer.get("actions") or [])
+        if not heads and wished and answer["verdict"] == "real" and defense.protected_source_listed(incident):
+            # The mark spared the device before any isolate was asked: the same words as when the list refuses it
+            heads = [defense.undone_headline(incident, defense.own_protected_entry(incident, answer), real=True)]
+        if heads:
+            # (its own "Suggested, not done" line is the headline's, in words that do not read as a request)
+            lines = heads + [ln for ln in lines if not defense.is_spared_line(ln) and not (
+                defense.protected_source_listed(incident) and ln.startswith("Suggested, not done: isolate_device")
+                and ln.endswith(", not defense"))]
+        if tell and notices.send(channel, {"severity": answer["severity"],
+                                           "title": _title(incident, heads[0]) if heads else verdict_title(incident, answer),
+                                  "text": shorten("\n".join(heads + done + [ln for ln in lines if ln not in done
+                                                                     and ln not in words and ln not in heads]
                                                           + [ln for ln in lines if ln in words]), NOTIFY_TEXT_MAX)},
                         "incident_notify_refused", device=defense.norm_target(incident.host) if gated else None) \
                 and answer["severity"] == "urgent":
@@ -349,14 +368,16 @@ def with_verdict(channel, incident, answer: dict, current: str, action_lines: li
 
 def without_model(channel, incident, current: str, why: str = "no model verdict", *, notify: bool = True,
                   cause: str | None = None, report: bool = True, protected: list[str] | None = None,
-                  owner=None) -> str:
+                  owner=None, held: str | None = None) -> str:
     """No answer to use: report and notify the signals; score 5 or more raises management to monitoring. `notify`
     False (a retry that got no verdict either): the report only. `cause`: what happened, in one clause;
     `report` False (a retry that made no model call has nothing new): neither. `protected`: the protected
-    hosts the incident's host attacked, named in the text."""
+    hosts the incident's host attacked, named in the text. `held`: why a person's decision holds the incident (the
+    message is then the one warn that says what was held)."""
     text = (f"Result: {why}" + (f" ({cause})" if cause else "") + f". Signals: {_signals_text(incident)}. "
             f"Score {incident.score}."
-            + (f" Aimed at protected {', '.join(protected)}." if protected else "") + defense.cut_note(incident))
+            + (f" Aimed at protected {', '.join(protected)}." if protected else "") + defense.cut_note(incident)
+            + (f" Nothing is done for it: {held}." if held else ""))
     after = current
     if getattr(incident, "tester", False):
         log.event("mode_not_raised_tester", incident=incident.id)     # the owner: a declared tester

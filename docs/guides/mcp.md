@@ -17,7 +17,9 @@ setting one up, can start at [For AI agents](agents.md).
 ![Add-ons → MCP](../images/console/mcp-tokens-dark.png#gh-dark-mode-only)
 
 Add-ons → MCP → *Make token*: a name and a scope. The token is shown once; swirlgate keeps only its
-hash. Revoke it on the same page. A token's *Last used* time is accurate to 5 minutes. Calls are in System → Audit as `mcp:<name>`: a read tool once per hour per token and tool (the first
+hash. Revoke it on the same page. Making and revoking a token take effect at once and need no Apply: tokens
+are kept in the console's database, not in `swirlgate.toml`, so they are not part of the staged configuration
+and a configuration rollback does not bring a revoked token back. A token's *Last used* time is accurate to 5 minutes. Calls are in System → Audit as `mcp:<name>`: a read tool once per hour per token and tool (the first
 call of the hour), any write tool on every call.
 
 A paired [brain](brain.md) polls much more often, so its
@@ -33,7 +35,7 @@ is a fixed set; the paired [brain](brain.md)'s set comes from its mode.
 
 | Group | Tools |
 |---|---|
-| `health` | `status` (health, links, rates), `doctor`, `ipv6`, `updates`, `backup`, `snapshots`, `storage`, `services`, `uplink` |
+| `health` | `status` (health, links, rates; a PPPoE network is up while its session is), `doctor`, `ipv6`, `updates`, `backup`, `snapshots`, `storage`, `services`, `uplink` |
 | `config` | `config` (the running swirlgate.toml, it holds no secrets), `history` (versions and diffs) |
 | `alerts` | `alerts` (Suricata, CrowdSec, Zeek), `scans` (Zeek: inside to inside), `events` (the audit trail), `actions` (timed actions) |
 | `devices` | `leases` (DHCP), `neighbours` (the ARP and NDP table) |
@@ -58,7 +60,7 @@ What each tool answers, in one line, and in what shape. Every answer is small: l
 | `uplink` | per uplink network: link, address, PPPoE session, default route |
 | `alerts` | `minutes` (1-1440, default 60) and `host`: Suricata counts per rule **by SID** (up to 50) with severity and the top source and destination addresses; CrowdSec decisions by origin and the newest 20; a Zeek summary. `sources` lists, per source address, how many distinct destinations it alerted toward (`dsts`, and `inside_dsts` for those on your own networks; Suricata's own protocol-anomaly rules, SIDs 2200000–2299999, fire in the packet's direction and name no destination there; a severity-3 alert or an anomaly on a server's answer counts for the client that opened the connection, not for the server) and its SIDs (at most 50 sources, inside ones first, those with a severity-1 alert first among them; every inside source with a severity-1 alert is listed up to 200, those past the first 50 with at most 10 SIDs); an inside source also lists which inside destinations (`inside_dst_list`, at most 16), so the brain can count a spread over several polls, and, per severity-1 rule it sent, its own count and the inside destinations that rule hit (`severe`), so two hosts sending the same rule each keep their own victims; a source with a severity-1 rule comes first among the inside ones; each source gives the time of its newest alert in the window (`last_at`) and, when it sent a severity-1 alert, of its newest such alert (`severe_last_at`); only addresses and numbers. The firewall reads the window back from the end of Suricata's log and filters by `host` while it reads (bounded: see the Brain guide's signals section); every cap keeps rows, rules, addresses and sources that involve an inside source or a protected destination before outside noise (within a severity), a severity-1 rule lists every inside and protected address up to 16 with `sources` and `destinations` counting them all; `truncated` is true whenever anything in the window was left out (also an inside or protected address past a severe rule's list, or an inside source past the sources' cap), `cut` says what each cap left out (`rows`, `severe_rows`, `sids`, `severe_sids`, `addresses`, `sources`, `inside_sources`, `severe_sources`: inside sources with severity-1 alerts past the 200, `severe_rows_uncounted`: severity-1 rows the read's cap cut that no per-source count holds; an inside source's cut severity-1 rows are counted for it before that cap) and `cut_hosts` names the inside sources and protected destinations among it (at most 16, `cut_hosts_more` the rest), and `read` says whether the read reached the window's start (`complete`), how many minutes it covered, and whether every severity-1 alert of the window is counted all the same (`severe_complete`); `protected_dsts` names the window's destinations that are protected hosts (an address or prefix of `[actions] protected`, or the address a protected MAC has now: its lease, its `[[host]]` reservation or the neighbour table; at most 64, `protected_dsts_more` the rest; addresses only, never the MAC); an inside source that is a declared tester now (an address or prefix of `[actions] testers`, or the address a tester MAC has now) says `tester: true`, and one that is a protected host now (likewise, `[actions] protected`) says `protected: true`; rules are listed most severe first. `bans_truncated`: the box holds more CrowdSec decisions than the answer could look through |
 | `scans` | per inside address (Zeek's `conn.log`, the last 10 minutes, connections to inside hosts only): distinct `responders`, `ports` and `max_responder_ports` (the most on one responder), `conns`, `failed` (no answer, refused, or reset with no reply), `top_responders` (10), `protected_responders` (the responders that are protected hosts, as in `alerts`' `protected_dsts`: of every responder of the origin in the window, not only the top ten; the file lists at most 65,536 responders in all, the busiest origins first, about 2.8 MB with IPv6 addresses; an origin past that says `responder_list_cut`, keeps the protected hosts the firewall knows first, and its answer says `protected_responders_incomplete` when there are protected hosts: the brain's messages about that scan then say protected hosts may be among those not listed), `failed_minutes` (per minute of the window: its start, the unanswered connections that are scan evidence (not a lookup or a DHCP message at a port the box serves), the first second of the scan's own evidence in it, and the inside hosts it reached in that minute that it had not reached in the hour before), `capped`, `tester: true` for a declared tester and `protected: true` for a protected host as the origin (as in `alerts`' `sources`); at most 50 origins, the busiest first; only addresses and numbers. Without Zeek: `available: false` and *Zeek is not running on any network* |
-| `events` | audit rows after `since_id` (default the newest 50, at most 200), without the MCP calls themselves; `last_id` is the next call's `since_id`. For the paired brain the firewall first adds the failed SSH logins from inside addresses since its last read, as `login.fail` rows (actor `sshd`, detail the address or `<address> ×<n>`) |
+| `events` | audit rows after `since_id` (default the newest 50, at most 200), without the MCP calls themselves; `last_id` is the next call's `since_id`. For the paired brain the firewall first adds the failed SSH logins from inside addresses since its last read, as `login.fail` rows (actor `sshd`, detail the address or `<address> ×<n>`). A console `login.fail` row, or a `login.limited` row (a sign-in try the console's own rate limit refused, detail the address), for a name that is no account on the box carries `unknown_user: true` |
 | `actions` | live timed actions with the seconds left, and the last 50 that ended |
 | `neighbours` | `address` (optional): the firewall's IPv4 (ARP) and IPv6 (NDP) entries on the inside networks, each with its address, MAC, network and state (`reachable`, `stale`, `delay`, `probe`, `permanent`, `noarp`); uplink entries are left out; at most 200. A device with a static address has no lease, and its MAC is here. An inside address given in `address` that the table does not hold is probed once (one ARP or NDP request; at most one per address a minute and ten a minute in all), and the answer says `probed`. With `address` also: `isolated` (`action`, `mac`, `since`, `until`) when a running isolation's start removed that address's entry (the isolated device had it then) |
 | `counters` | bytes per network and the 20 busiest devices, as totals since the counters were created, with the sample time: read twice and subtract |
@@ -73,7 +75,7 @@ What each tool answers, in one line, and in what shape. Every answer is small: l
 
 `report`, `notify` and the four tools above are the paired brain's alone: no token scope has them. The
 `block_ip` and `isolate_device` count against `[brain] actions_per_hour`; see [What the brain can do, and what it never
-can](brain.md#what-the-brain-can-do-and-what-it-never-can).
+can](brain-permissions.md#what-the-brain-can-do-and-what-it-never-can).
 
 | Scope | Groups |
 |---|---|
@@ -82,7 +84,7 @@ can](brain.md#what-the-brain-can-do-and-what-it-never-can).
 | `traffic` | `health`, `config`, `alerts`, `devices`, `dns`, `traffic` |
 
 A token never holds the `brain` group or a group that says or does something (`notify`, `maintain`,
-`block`, `isolate`: see [Modes and permissions](brain.md#modes-and-permissions)), whatever its scope. A call to a
+`block`, `isolate`: see [Modes and permissions](brain-permissions.md#modes-and-permissions)), whatever its scope. A call to a
 tool outside the token's groups is refused with a message that names the scope and the group.
 
 Such a
@@ -91,7 +93,7 @@ refusal (a JSON-RPC error) also says why in a form a program can read, in the er
 switched offline gets `"offline"`. The message itself is unchanged. A tool that ran and failed (the root helper did
 not answer, an hourly cap) answers a result with `isError` instead, which carries no reason: it may work next time.
 
-`devices`, `dns` and `traffic` are your household's activity: give a scope that has them only to models you run yourself.
+`devices`, `dns` and `traffic` show what the people and devices on your network do: give a scope that has them only to models you run yourself.
 
 A paired [brain](brain.md) is not a token made here: it has a credential of its own kind, bound to
 one address, made by pairing.
@@ -101,7 +103,7 @@ one address, made by pairing.
 Any model and any agent harness can connect. We recommend inference on the same LAN — a model you
 run yourself, on a machine inside your network: when you are defending that network, the defence
 should not depend on the internet being up, and what the box sees (with the `traffic` scope: who
-is home, what they look up) does not leave the house.
+is online, what they look up) does not leave your network.
 
 ## Client setup
 
@@ -120,6 +122,12 @@ claude mcp add --transport http swirlgate https://<box>:8443/mcp --header "Autho
 
 The console's certificate is self-signed: trust its fingerprint (shown on the box's login screen) in
 the client, or put the box behind a name with a certificate you trust.
+
+The certificate carries the box's host name only (`swirlgate` on a box from the installer) and no IP address, so a client
+that connects by address fails the name check even when it trusts the certificate. Connect by the name
+(`https://swirlgate:8443/mcp`), make the client's machine resolve it (its hosts file, or a
+[local record](dns.md#local-records) on the box), and trust the public file `/var/lib/swirlgate/console/tls.crt`
+copied from the box. The steps are in [the quick start](mcp-quick.md).
 
 To see the endpoint answer without a client, send the three calls by hand, from another computer on the LAN:
 

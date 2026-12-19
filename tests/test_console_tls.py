@@ -208,7 +208,7 @@ def test_first_issue_gets_a_certificate_serves_it_and_restarts_the_console_once(
     systemd_run = next(c for c in box.calls if c[0] == "systemd-run")
     assert systemd_run[-3:] == ["systemctl", "restart", "swirlgate-web.service"]
     # the install-time pair is kept, for the way back
-    assert (box.console / "selfsigned.crt").read_bytes() == before
+    assert (box.root / console_cert.KEEP_DIR / "selfsigned.crt").read_bytes() == before
     st = console_cert.read_state(box.root)
     assert st["ok"] is True and st["action"] == "issued" and st["issued_for"]["name"] == "fw.example.net"
 
@@ -364,7 +364,7 @@ def test_a_fresh_self_signed_box_is_left_alone(box):
     before = box.served()
     assert console_cert.renew(box.root, box.run)["action"] == "none"
     assert box.served() == before and box.calls == []
-    assert not (box.console / "selfsigned.crt").exists()
+    assert not (box.root / console_cert.KEEP_DIR / "selfsigned.crt").exists()
 
 
 def test_file_mode_deploys_and_follows_the_admins_renewals(box):

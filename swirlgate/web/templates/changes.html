@@ -3,12 +3,46 @@
 {% block main %}
 <h1>{% trans %}Changes{% endtrans %}</h1>
 {% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
+{% if unmatched %}
+<h2>{% trans %}The ports of this configuration{% endtrans %}</h2>
+<table>
+<tr><th>{% trans %}Port{% endtrans %}</th><th>{% trans %}MAC{% endtrans %}</th></tr>
+{% for p in unmatched.ports %}<tr><td>{{ p.name }}</td><td><code>{{ p.mac }}</code></td></tr>{% endfor %}
+</table>
+<h2>{% trans %}The wired network cards of this machine{% endtrans %}</h2>
+{% if unmatched.nics %}
+<table>
+<tr><th>{% trans %}Card{% endtrans %}</th><th>{% trans %}MAC{% endtrans %}</th><th>{% trans %}Link{% endtrans %}</th><th>{% trans %}Driver{% endtrans %}</th></tr>
+{% for c in unmatched.nics %}<tr><td>{{ c.nic }}</td><td><code>{{ c.mac }}</code></td><td>{{ c.link }}</td><td>{{ c.driver or "-" }}</td></tr>{% endfor %}
+</table>
+{% else %}<p>{% trans %}This machine has no wired network card.{% endtrans %}</p>{% endif %}
+{% endif %}
+{% if notice %}<p class="ok">{{ gettext(notice) }}</p>{% endif %}
 {% if pending %}<p>{% trans %}A change is waiting for confirmation: <a href="/changes/pending">confirm or roll back</a>.{% endtrans %}</p>{% endif %}
 {% if errors %}
 <h2>{% trans %}Problems{% endtrans %}</h2>
 <ul class="error">{% for e in errors %}<li><code>{{ e.path }}</code>: {{ e.message }}</li>{% endfor %}</ul>
 {% endif %}
-{% if diff %}
+{% if diff and moved %}
+<h2>{% trans %}The running configuration changed under your change{% endtrans %}</h2>
+<p>{% trans %}Your change was staged from an earlier running configuration, and the running one has changed since (a change made from the command line, or by another admin). This is what changed in between:{% endtrans %}</p>
+{% with diff=moved_diff %}{% include "changes_diff.html" %}{% endwith %}
+<p class="muted">{% trans %}Carry over keeps both: your change is made again on top of the running configuration as it is now, and you see the result below before anything is applied. If your change and the one made since touch the same lines it cannot be carried over, and nothing is changed. Discard drops your change.{% endtrans %}</p>
+{% if me.is_admin %}
+<div class="actions">
+<form method="post" action="/changes/rebase" class="inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button>{% trans %}Carry over my change{% endtrans %}</button>
+</form>
+<form method="post" action="/changes/discard" class="inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="danger">{% trans %}Discard{% endtrans %}</button>
+</form>
+</div>
+{% endif %}
+<h2>{% trans %}What applying your copy as it is would do{% endtrans %}</h2>
+{% include "changes_diff.html" %}
+{% elif diff %}
 {% include "changes_diff.html" %}
 {% if me.is_admin %}
 <p class="muted">{% trans %}Apply installs the change and starts a countdown. Confirm it from the next page before the countdown ends, or the box puts the previous config back by itself — so a change that cuts you off undoes itself.{% endtrans %}</p>

@@ -13,14 +13,15 @@ from __future__ import annotations
 
 import sqlite3
 
-from fastapi import Depends, FastAPI, Form, Request
+from fastapi import Depends, FastAPI, Form, Query, Request
 from fastapi.responses import HTMLResponse
 
 import re
 
 from swirlgate import status, users
 from swirlgate.config import WEEKDAYS, Config, Forwarding, Quarantine, Redirect, Rule, Zone
-from swirlgate.web.pages import FormError, editor
+from swirlgate.web.pages import (RECORD_GONE, STALE, FormError, apply_fields, check_unchanged, edit_form,
+                                 editor)
 
 
 def window(rule: Rule) -> str:
@@ -57,6 +58,37 @@ def set_zone(cfg: Config, name: str, fields: dict) -> Zone:
     return z
 
 
+def rule_fields(name: str, src: str, dest: str, proto: str, src_ip: str, dest_ip: str, dest_port: str,
+                target: str, start_time: str, stop_time: str, weekdays: list[str]) -> dict:
+    """A rule's fields as the form writes them; the add form and the edit form both come through here,
+    so a rule means the same whichever form made it. Values are judged by `config.validate` in `edit`."""
+    return {"name": name.strip(), "src": src.strip(), "target": target.strip() or None,
+            "dest": dest.strip() or None, "proto": proto.strip() or None,
+            "src_ip": src_ip.strip() or None, "dest_ip": dest_ip.strip() or None,
+            "dest_port": dest_port.strip() or None,
+            "start_time": start_time.strip() or None, "stop_time": stop_time.strip() or None,
+            "weekdays": [d for d in weekdays if d in WEEKDAYS] or None}
+
+
+def rule_form(r: Rule) -> dict:
+    """A rule as the edit form shows it (every value a string, the days a list)."""
+    return {"name": r.name, "src": r.src, "dest": r.dest or "", "proto": r.proto or "any",
+            "src_ip": r.src_ip or "", "dest_ip": r.dest_ip or "", "dest_port": r.dest_port or "",
+            "target": r.target or "", "start_time": r.start_time or "", "stop_time": r.stop_time or "",
+            "weekdays": list(r.weekdays or [])}
+
+
+def redirect_fields(name: str, src: str, proto: str, src_dport: str, dest_ip: str, dest_port: str) -> dict:
+    """A port forwarding's fields as the form writes them (shared by the add and the edit form)."""
+    return {"name": name.strip(), "src": src.strip(), "proto": proto.strip(), "src_dport": src_dport.strip(),
+            "dest_ip": dest_ip.strip(), "dest_port": dest_port.strip() or None}
+
+
+def redirect_form(r: Redirect) -> dict:
+    return {"name": r.name, "src": r.src, "proto": r.proto, "src_dport": r.src_dport,
+            "dest_ip": r.dest_ip, "dest_port": r.dest_port or ""}
+
+
 def register(app: FastAPI) -> None:
     h = app.state.helpers
     stage = app.state.staging
@@ -72,18 +104,30 @@ def register(app: FastAPI) -> None:
                     policies=("accept", "reject", "drop"), networks=cfg.networks, error=error)
 
     def rules_page(request: Request, session: users.Session, status_code: int = 200,
-                   error: str | None = None):
+                   error: str | None = None, editing: str | None = None, draft: dict | None = None):
         cfg, _ = stage.load()
+        form = None
+        if editing is not None and session.user.is_admin:
+            form = edit_form(next((r for r in cfg.rules if r.name == editing), None), draft, rule_form)
+            if form is None and error is None:
+                error, status_code = RECORD_GONE, 404
         return page(request, "firewall_rules.html", session, status_code, zones=cfg.zones,
                     rules=cfg.rules, policies=("accept", "reject", "drop"),
                     rule_protos=("tcp", "udp", "icmp", "any"), weekdays=list(WEEKDAYS),
-                    windows={r.name: window(r) for r in cfg.rules}, error=error)
+                    windows={r.name: window(r) for r in cfg.rules}, error=error,
+                    editing=editing if form else None, form=form)
 
     def redirects_page(request: Request, session: users.Session, status_code: int = 200,
-                       error: str | None = None):
+                       error: str | None = None, editing: str | None = None, draft: dict | None = None):
         cfg, _ = stage.load()
+        form = None
+        if editing is not None and session.user.is_admin:
+            form = edit_form(next((r for r in cfg.redirects if r.name == editing), None), draft, redirect_form)
+            if form is None and error is None:
+                error, status_code = RECORD_GONE, 404
         return page(request, "firewall_redirects.html", session, status_code, zones=cfg.zones,
-                    redirects=cfg.redirects, networks=cfg.networks, error=error)
+                    redirects=cfg.redirects, networks=cfg.networks, error=error,
+                    editing=editing if form else None, form=form)
 
     def quarantine_page(request: Request, session: users.Session, status_code: int = 200,
                         error: str | None = None):
@@ -98,12 +142,14 @@ def register(app: FastAPI) -> None:
         return zones_page(request, session)
 
     @app.get("/firewall/rules", response_class=HTMLResponse)
-    def rules_view(request: Request, session: users.Session = Depends(current)):
-        return rules_page(request, session)
+    def rules_view(request: Request, edit_name: str | None = Query(None, alias="edit"),
+                   session: users.Session = Depends(current)):
+        return rules_page(request, session, editing=edit_name)
 
     @app.get("/firewall/redirects", response_class=HTMLResponse)
-    def redirects_view(request: Request, session: users.Session = Depends(current)):
-        return redirects_page(request, session)
+    def redirects_view(request: Request, edit_name: str | None = Query(None, alias="edit"),
+                       session: users.Session = Depends(current)):
+        return redirects_page(request, session, editing=edit_name)
 
     @app.get("/firewall/quarantine", response_class=HTMLResponse)
     def quarantine_view(request: Request, session: users.Session = Depends(current)):
@@ -189,14 +235,29 @@ def register(app: FastAPI) -> None:
                   weekdays: list[str] = Form(default=[]),
                   session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         def fn(cfg: Config):
-            cfg.rules.append(Rule(name=name.strip(), src=src.strip(), target=target.strip() or None,
-                                  dest=dest.strip() or None, proto=proto.strip() or None,
-                                  src_ip=src_ip.strip() or None, dest_ip=dest_ip.strip() or None,
-                                  dest_port=dest_port.strip() or None,
-                                  start_time=start_time.strip() or None, stop_time=stop_time.strip() or None,
-                                  weekdays=[d for d in weekdays if d in WEEKDAYS] or None))
+            cfg.rules.append(Rule(**rule_fields(name, src, dest, proto, src_ip, dest_ip, dest_port, target,
+                                                start_time, stop_time, weekdays)))
         return edit(request, session, conn, csrf, "firewall.rule.add", fn, "/firewall/rules",
                     lambda e: rules_page(request, session, 400, e))
+
+    @app.post("/firewall/rules/{old}/edit", dependencies=[Depends(check_origin)])
+    def rules_edit(request: Request, old: str, csrf: str = Form(""), was: str = Form(""),
+                   name: str = Form(""), src: str = Form(""), dest: str = Form(""), proto: str = Form(""),
+                   src_ip: str = Form(""), dest_ip: str = Form(""), dest_port: str = Form(""),
+                   target: str = Form(""), start_time: str = Form(""), stop_time: str = Form(""),
+                   weekdays: list[str] = Form(default=[]),
+                   session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
+        def fn(cfg: Config):
+            # The rule keeps its place in the list: its position decides which rule answers first.
+            rule = check_unchanged(next((r for r in cfg.rules if r.name == old), None), was)
+            apply_fields(rule, rule_fields(name, src, dest, proto, src_ip, dest_ip, dest_port, target,
+                                           start_time, stop_time, weekdays))
+        typed = {"name": name, "src": src, "dest": dest, "proto": proto, "src_ip": src_ip, "dest_ip": dest_ip,
+                 "dest_port": dest_port, "target": target, "start_time": start_time, "stop_time": stop_time,
+                 "weekdays": weekdays, "was": was}
+        return edit(request, session, conn, csrf, "firewall.rule.edit", fn, "/firewall/rules",
+                    lambda e: rules_page(request, session, 400, e,
+                                         None if e in STALE else old, None if e in STALE else typed))
 
     @app.post("/firewall/rules/{name}/delete", dependencies=[Depends(check_origin)])
     def rules_delete(request: Request, name: str, csrf: str = Form(""),
@@ -217,11 +278,23 @@ def register(app: FastAPI) -> None:
                       dest_port: str = Form(""),
                       session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         def fn(cfg: Config):
-            cfg.redirects.append(Redirect(name=name.strip(), src=src.strip(), proto=proto.strip(),
-                                          src_dport=src_dport.strip(), dest_ip=dest_ip.strip(),
-                                          dest_port=dest_port.strip() or None))
+            cfg.redirects.append(Redirect(**redirect_fields(name, src, proto, src_dport, dest_ip, dest_port)))
         return edit(request, session, conn, csrf, "firewall.redirect.add", fn, "/firewall/redirects",
                     lambda e: redirects_page(request, session, 400, e))
+
+    @app.post("/firewall/redirects/{old}/edit", dependencies=[Depends(check_origin)])
+    def redirects_edit(request: Request, old: str, csrf: str = Form(""), was: str = Form(""),
+                       name: str = Form(""), src: str = Form(""), proto: str = Form(""),
+                       src_dport: str = Form(""), dest_ip: str = Form(""), dest_port: str = Form(""),
+                       session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
+        def fn(cfg: Config):
+            redirect = check_unchanged(next((r for r in cfg.redirects if r.name == old), None), was)
+            apply_fields(redirect, redirect_fields(name, src, proto, src_dport, dest_ip, dest_port))
+        typed = {"name": name, "src": src, "proto": proto, "src_dport": src_dport, "dest_ip": dest_ip,
+                 "dest_port": dest_port, "was": was}
+        return edit(request, session, conn, csrf, "firewall.redirect.edit", fn, "/firewall/redirects",
+                    lambda e: redirects_page(request, session, 400, e,
+                                             None if e in STALE else old, None if e in STALE else typed))
 
     @app.post("/firewall/redirects/{name}/delete", dependencies=[Depends(check_origin)])
     def redirects_delete(request: Request, name: str, csrf: str = Form(""),

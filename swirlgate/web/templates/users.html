@@ -1,40 +1,40 @@
 {% extends "base.html" %}
-{% block title %}Users · swirlgate{% endblock %}
+{% block title %}{% trans %}Users{% endtrans %} · swirlgate{% endblock %}
 {% block main %}
 {# The page is open to every signed-in user. An admin sees the list and the add/role/reset forms; everyone sees the
    three own-account sections at the bottom. The routes' messages are translated where printed; the section titles
    reuse the catalog's words. #}
 {% if me.is_admin %}
-<h1>Users</h1>
-<p class="muted">Admins change the network and users. Viewers see everything except other accounts and the audit log. Everyone sets their own password, appearance and language below.</p>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<h1>{% trans %}Users{% endtrans %}</h1>
+<p class="muted">{% trans %}Admins change the network and users. Viewers see everything except other accounts and the audit log. Everyone sets their own password, appearance and language below.{% endtrans %}</p>
+{% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
 <div class="table-wrap">
 <table>
-  <thead><tr><th>Username</th><th>Role</th><th>Last sign-in</th><th>Reset password</th><th></th></tr></thead>
+  <thead><tr><th>{% trans %}Username{% endtrans %}</th><th>{% trans %}Role{% endtrans %}</th><th>{% trans %}Last sign-in{% endtrans %}</th><th>{% trans %}Reset password{% endtrans %}</th><th></th></tr></thead>
   <tbody>
   {% for u in rows %}
   <tr>
-    <td>{{ u.username }}{% if u.id == me.id %} <span class="muted">(you)</span>{% endif %}</td>
+    <td>{{ u.username }}{% if u.id == me.id %} <span class="muted">{% trans %}(you){% endtrans %}</span>{% endif %}</td>
     <td>
       <form method="post" action="/users/{{ u.id }}/role" class="row">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <select name="role">{% for r in roles %}<option{% if r == u.role %} selected{% endif %}>{{ r }}</option>{% endfor %}</select>
-        <button class="small">Set</button>
+        <button class="small">{% trans %}Set{% endtrans %}</button>
       </form>
     </td>
     <td>{{ u.last_login_at | ts }}</td>
     <td>
       <form method="post" action="/users/{{ u.id }}/password" class="row">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <input type="password" name="password" autocomplete="new-password" minlength="10" placeholder="new password" required>
-        <button class="small">Reset</button>
+        <input type="password" name="password" autocomplete="new-password" minlength="10" placeholder="{% trans %}new password{% endtrans %}" required>
+        <button class="small">{% trans %}Reset{% endtrans %}</button>
       </form>
     </td>
     <td>
       {% if u.id != me.id %}
       <form method="post" action="/users/{{ u.id }}/delete">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button class="small danger">Remove</button>
+        <button class="small danger">{% trans %}Remove{% endtrans %}</button>
       </form>
       {% endif %}
     </td>
@@ -45,13 +45,13 @@
 </div>
 
 <details{% if error %} open{% endif %}>
-<summary>Add a user</summary>
+<summary>{% trans %}Add a user{% endtrans %}</summary>
 <form method="post" action="/users" class="narrow">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label>Username <input name="username" autocomplete="off" required></label>
-  <label>Password <input type="password" name="password" autocomplete="new-password" minlength="10" required></label>
-  <label>Role <select name="role">{% for r in roles %}<option{% if r == "viewer" %} selected{% endif %}>{{ r }}</option>{% endfor %}</select></label>
-  <button>Add user</button>
+  <label>{% trans %}Username{% endtrans %} <input name="username" autocomplete="off" required></label>
+  <label>{% trans %}Password{% endtrans %} <input type="password" name="password" autocomplete="new-password" minlength="10" required></label>
+  <label>{% trans %}Role{% endtrans %} <select name="role">{% for r in roles %}<option{% if r == "viewer" %} selected{% endif %}>{{ r }}</option>{% endfor %}</select></label>
+  <button>{% trans %}Add user{% endtrans %}</button>
 </form>
 </details>
 {% endif %}

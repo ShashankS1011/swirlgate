@@ -64,3 +64,15 @@ def test_viewer_cannot_stage(viewer, tmp_path):
     assert client.get("/history").status_code == 200
     assert client.post("/history/20251119-120000/stage", data={"csrf": csrf}).status_code == 403
     assert not stage.staged_path.exists()
+
+
+def test_list_follows_the_order_the_entries_were_written_not_their_names(env, tmp_path):
+    """A box that booted with its clock behind writes an entry whose name sorts before an older one."""
+    import json
+    client, *_ = env
+    d = hist(tmp_path)
+    (d / "20240101-000000.toml").write_text(OLD)        # written last, clock behind
+    (d / "index.json").write_text(json.dumps({"next": 4, "seq": {
+        "20251119-120000.toml": 1, "20251119-130000.toml": 2, "20240101-000000.toml": 3}}))
+    r = client.get("/history")
+    assert r.text.index("20240101-000000") < r.text.index("20251119-130000") < r.text.index("20251119-120000")

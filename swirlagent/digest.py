@@ -65,7 +65,6 @@ def notification_text(title_line: str, lines: list[str], limit: int = NOTIFY_TEX
             sections.append((head, [ln]))
         else:
             sections[-1][1].append(ln)
-    rank = {h: k for k, h in enumerate(FIRST_SECTIONS)}
     # Every section of each heading leads, in the model's order (each line at most LINE_MAX): a forged
     # copy ahead of the real section takes at most LINE_MAX before it (three such copies would push it out again; a
     # steered model can fill its real section anyway, so this is no new channel)
@@ -82,6 +81,7 @@ def notification_text(title_line: str, lines: list[str], limit: int = NOTIFY_TEX
     return "\n".join(out + [REST_POINTER])
 
 
+COALESCE_S = 600                          # a catch-up with nothing new, this soon after the last one, is not made again
 HELD_RETRY_S = 600                        # a refused digest message is tried again this often
 HELD_MAX_S = 6 * 3600                     # ... and dropped once it is this old (the next digest says it better)
 LOOK_BACK_HOURS = 24                      # how far back the firewall's alerts tool reads
@@ -107,7 +107,7 @@ def last_day() -> str | None:
 
 def _write(**changes) -> None:
     path = marker()
-    body = {k: v for k, v in _stored().items() if k in ("day", "period", "held")}
+    body = {k: v for k, v in _stored().items() if k in ("day", "period", "held", "caught_at")}
     body.update(changes)
     body = {k: v for k, v in body.items() if v is not None}
     tmp = path.with_name(path.name + ".tmp")
@@ -262,13 +262,15 @@ def told_incidents(now: float, book=None) -> list[dict]:
         v = inc.verdict if isinstance(inc.verdict, dict) else {}
         heard = (v.get("verdict") in ("real", "unclear") and v.get("severity") in ("warn", "urgent")) \
             or inc.told or inc.framed_told or bool(inc.acted) or inc.protected_rule or inc.fallback
-        if heard:
+        from .defense import HELD_TAIL           # the one definition (verdicts writes it too)
+        said = [e["what"] for e in inc.log if str(e.get("what", "")).endswith(HELD_TAIL)]
+        # An incident whose device a running isolation held may have had no message at all: it still gets its row
+        # (marked held), or the digest would not know a person's isolation had it covered
+        if heard or said:
             row = {"incident": inc.id, "host": inc.host}
             from .defense import evidence_of
             if (e := evidence_of(inc)) is not None:
                 row["evidence_of"] = e              # whose the evidence is (the ruling)
-            from .defense import HELD_TAIL           # the one definition (verdicts writes it too)
-            said = [e["what"] for e in inc.log if str(e.get("what", "")).endswith(HELD_TAIL)]
             if said and not (inc.urgent_told or inc.told or inc.acted):
                 # Its messages were held back because another's isolation held the device: not "heard", held (its timeline says
                 # who held it). A held refusal puts `urgent_told` back and sets no `told`, so the latches say what was delivered.
@@ -289,17 +291,27 @@ def tester_lines(now: float, book=None) -> list[dict]:
     return [{"host": h, "incidents": n} for h, n in sorted(count.items())][:TOLD_MAX]
 
 
-def _scan_over(r: dict) -> bool:
+def repeat_lines(now: float, book=None) -> list[dict]:
+    """The incidents of the last day whose evidence came again after they closed ({incident, host, verdict, repeats,
+    last_seen}, local time), newest first: the verdict stood and the model was not asked again."""
+    from . import incidents
+    book = incidents.Book.load() if book is None else book
+    rows = [i for i in book.incidents.values() if i.repeats and i.repeat_at is not None
+            and 0 <= now - i.repeat_at <= TOLD_WITHIN_S]
+    return [{"incident": i.id, "host": i.host, "verdict": (i.verdict or {}).get("verdict"), "repeats": i.repeats,
+             "last_seen": _local(i.repeat_at)} for i in sorted(rows, key=lambda i: -i.repeat_at)][:TOLD_MAX]
+
+
+def _scan_over(r: dict, th=None) -> bool:
     from . import signals
     conns, failed = r.get("conns"), r.get("failed")
     if not isinstance(conns, int) or not isinstance(failed, int) or conns <= 0:
         return False
-    over = (r.get("responders") or 0) >= signals.SCAN_RESPONDERS or \
-        (r.get("max_responder_ports") or 0) >= signals.SCAN_PORTS
-    return over and failed * 100 >= signals.SCAN_FAILED_PCT * conns
+    return signals.scan_over(r.get("responders") or 0, r.get("max_responder_ports") or 0, conns, failed,
+                             th or signals.DEFAULT_THRESHOLDS)
 
 
-def away_news(channel, since: float, now: float, told: list[dict]) -> bool | None:
+def away_news(channel, since: float, now: float, told: list[dict], th=None) -> bool | None:
     """Does the firewall hold anything since `since` the owner has not been told? A severity-1 or 2
     Suricata rule involving an inside host that is not the host of an incident already told (a severe rule with no
     inside address at all is news), a CrowdSec ban of its own made since then, or a Zeek scan over the signal's
@@ -324,7 +336,7 @@ def away_news(channel, since: float, now: float, told: list[dict]) -> bool | Non
         return None                            # nothing the firewall could show: no ground to stay quiet
     if isinstance(suri, dict) and suri.get("available") is True:
         for r in suri.get("by_sid") or []:
-            if not isinstance(r, dict) or r.get("severity") not in (1, 2):
+            if not isinstance(r, dict) or r.get("severity") not in (1, 2) or signals.informational(r):
                 continue
             src, dst = signals._row_addrs(r, "top_src"), signals._row_addrs(r, "top_dst")
             # The hosts the row is about as the signals key them: when every source is inside,
@@ -339,9 +351,60 @@ def away_news(channel, since: float, now: float, told: list[dict]) -> bool | Non
                 return True
     rows = scans.get("origins") if isinstance(scans, dict) else None
     for r in rows if isinstance(rows, list) else []:
-        if isinstance(r, dict) and str(r.get("origin")).lower() not in hosts and _scan_over(r):
+        if isinstance(r, dict) and str(r.get("origin")).lower() not in hosts and _scan_over(r, th):
             return True
     return False
+
+
+def accepted_warnings(channel) -> list[dict]:
+    """The doctor warnings the owner accepted ({check, by, since, reason}, the box's local time), for the daily
+    digest's one line about them: they are known states, not news and not something to act on. [] when the doctor
+    is not readable or the firewall does not say which are accepted (an older one)."""
+    from .checkup import accepted_of
+    try:
+        out = channel.call("doctor")
+    except (ToolRefused, ChannelDown):
+        return []
+    rows = []
+    for c in out.get("checks") if isinstance(out, dict) and isinstance(out.get("checks"), list) else []:
+        if not isinstance(c, dict) or c.get("level") != "warn" or not isinstance(c.get("name"), str):
+            continue
+        a = accepted_of(c)
+        if a is None:
+            continue
+        row = {"check": loop.shorten(c["name"], 40), "by": a["by"], "since": _local(a["at"])}
+        if a["reason"]:
+            row["reason"] = loop.shorten(a["reason"], 120)
+        rows.append(row)
+    return rows[:TOLD_MAX]
+
+
+def with_told(packet: dict, now: float) -> list[dict]:
+    """The incidents of the last day the owner has heard of, in the packet: `already_told` (a message went out) and
+    `held` (a running isolation held the device and nothing went out), each row with the ruling's `evidence_of` when
+    there is one. Returns every row (the catch-up's news check reads the hosts). A book that cannot be read leaves
+    the packet as it was."""
+    try:
+        told = told_incidents(now)
+    except Exception as e:                  # noqa: BLE001 — the digest goes without the rows
+        log.event("digest_told_unread", error=type(e).__name__)
+        return []
+    sent_rows, held_rows = [r for r in told if "held" not in r], [r for r in told if "held" in r]
+    if sent_rows:
+        packet["already_told"] = sent_rows
+    if held_rows:
+        packet["held"] = held_rows
+    return told
+
+
+def _with_repeats(packet: dict, now: float) -> None:
+    try:
+        rows = repeat_lines(now)
+    except Exception as e:                  # noqa: BLE001 — the digest goes without the lines
+        log.event("digest_repeats_unread", error=type(e).__name__)
+        return
+    if rows:
+        packet["repeats"] = rows
 
 
 def catch_up(channel, state, away: Away, now: float) -> bool:
@@ -371,39 +434,46 @@ def catch_up(channel, state, away: Away, now: float) -> bool:
     in_slot = time.localtime(now).tm_hour == state.digest_hour
     packet = catch_up_packet(offline_at, back_at, now, timed_actions(channel))
     # What the owner has already been told is not news, and a quiet break is no message
-    told = told_incidents(now)
-    sent_rows, held_rows = [r for r in told if "held" not in r], [r for r in told if "held" in r]
-    if sent_rows:
-        packet["already_told"] = sent_rows
-    if held_rows:
-        packet["held"] = held_rows
+    told = with_told(packet, now)
     try:
         testers = tester_lines(now)
     except Exception:                       # noqa: BLE001 — the catch-up goes without them
         testers = []
     if testers:                             # the owner: a declared tester's activity is not news
         packet["testers"] = testers
-    news = away_news(channel, offline_at, now, told + [{"incident": None, "host": t["host"]} for t in testers])
+    _with_repeats(packet, now)
+    news = away_news(channel, offline_at, now, told + [{"incident": None, "host": t["host"]} for t in testers],
+                     getattr(state, "thresholds", None))
     if news is False:
         packet["quiet"] = True
+        last = _stored().get("caught_at")
+        if isinstance(last, (int, float)) and not isinstance(last, bool) and 0 <= now - last < COALESCE_S:
+            # A brain switched offline and online again and again: each switch would spend a model call and one of the
+            # hour's reports on the same "nothing new"
+            away.dealt(key)
+            log.event("digest_catch_up_coalesced", since_last_s=int(now - last))
+            return False
     # a quiet catch-up never takes the day: the daily digest still brings what stands (backup, hardening)
-    _ask(channel, state, packet, _today(now), "digest_catch_up_failed", mark_day=in_slot and news is not False,
-         now=now, tell=news is not False)
+    made = _ask(channel, state, packet, _today(now), "digest_catch_up_failed", mark_day=in_slot and news is not False,
+                now=now, tell=news is not False)
     away.dealt(key)
+    if made:
+        _write(caught_at=now)           # a failed one made no digest: the next quiet catch-up is not "the same again"
     return True
 
 
 def _ask(channel, state, packet: dict, day: str, failed: str, *, mark_day: bool = True,
-         now: float | None = None, tell: bool = True) -> None:
+         now: float | None = None, tell: bool = True) -> bool:
     """`mark_day` False (a catch-up outside the digest hour): the day stays the daily digest's. A catch-up in the
     hour marks it only when its message went out (a refused one would leave the owner with none that day). `tell`
-    False (a catch-up with nothing the owner was not told): the report only, whatever severity the model gave."""
+    False (a catch-up with nothing the owner was not told): the report only, whatever severity the model gave.
+    True when the model answered and the digest was made."""
     out = loop.run("digest", packet, channel=channel, model=state.model)
     if not out.ok:
         log.event(failed, why=out.why)
         if mark_day and not packet.get("catch_up"):
             mark(day)
-        return
+        return False
     a = out.answer
     # The title is the agent's (the model's may quote what a device chose); the model's
     # title and text go in the body, introduced as its words
@@ -428,6 +498,7 @@ def _ask(channel, state, packet: dict, day: str, failed: str, *, mark_day: bool 
     reports.send(channel, {"kind": "digest", "severity": a["severity"], "title": title, "body": body})
     if mark_day and (sent or not packet.get("catch_up")):
         mark(day)
+    return True
 
 
 def send_held(channel, now: float) -> None:
@@ -476,5 +547,14 @@ def run(channel, state, *, now: Callable[[], float] = time.time, away: Away | No
         testers = []
     if testers:
         packet["testers"] = testers
+    _with_repeats(packet, now())
+    with_told(packet, now())
+    try:
+        accepted = accepted_warnings(channel)
+    except Exception as e:                  # noqa: BLE001 — the digest goes without the line
+        log.event("digest_accepted_unread", error=type(e).__name__)
+        accepted = []
+    if accepted:
+        packet["accepted_warnings"] = accepted
     _ask(channel, state, packet, day, "digest_failed", now=now())
     return True

@@ -5,9 +5,18 @@ import subprocess
 from swirlgate import crowdsec_sync as cs
 
 
+KEY = "k3yFromTheLocalApi0123456789abcdefghijklmnop="
+OLD_KEY = "an0ldKeyThatTheFileAlreadyHolds0123456789ab"
+PLACEHOLDER = "<API_KEY>"
+VENDOR_NAME = "cs-firewall-bouncer-1766000000"
+
+
 class Fake:
-    def __init__(self, fail=(), table=True, active=True, inspect='{"items": []}', parsers=(), starting=False):
+    def __init__(self, fail=(), table=True, active=True, inspect='{"items": []}', parsers=(), starting=False,
+                 bouncers=("swirlgate-firewall-bouncer",), bouncer_active=None):
         self.calls, self.fail, self.table, self.active, self.inspect = [], set(fail), table, active, inspect
+        self.bouncer_active = active if bouncer_active is None else bouncer_active
+        self.bouncers = list(bouncers)   # the names the local API lists
         self.parsers = set(parsers)
         self.starting = starting        # the engine is `activating` (is-active exits 3)
 
@@ -24,10 +33,19 @@ class Fake:
         elif "is-active" in argv:
             if self.starting and argv[-1] == cs.ENGINE:
                 rc, out = 3, "activating\n"
+            elif argv[-1] == cs.BOUNCER:
+                rc, out = (0, "active\n") if self.bouncer_active else (3, "inactive\n")
             else:
                 rc, out = (0, "active\n") if self.active else (3, "inactive\n")
         elif argv[:3] == ["cscli", "allowlists", "inspect"]:
             rc, out = (0, self.inspect) if self.inspect is not None else (1, "")
+        elif argv[:3] == ["cscli", "bouncers", "list"]:
+            out = json.dumps([{"name": n} for n in self.bouncers])
+        elif argv[:3] == ["cscli", "--error", "bouncers"] and argv[3] == "delete":
+            self.bouncers.remove(argv[4])
+        elif argv[:3] == ["cscli", "--error", "bouncers"] and argv[3] == "add":
+            self.bouncers.append(argv[4])
+            out = KEY + "\n"
         elif argv[:3] == ["cscli", "parsers", "list"]:
             out = json.dumps({"parsers": [{"name": n, "status": "enabled"} for n in sorted(self.parsers)]})
         elif argv[:4] == ["cscli", "--error", "parsers", "remove"]:
@@ -43,13 +61,16 @@ class Fake:
         return self.calls.index(list(argv))
 
 
-def setup(tmp_path, community="off", allow=(), registered=False, console_management=False):
+def setup(tmp_path, community="off", allow=(), registered=False, console_management=False, key=OLD_KEY):
     marker = tmp_path / "on"; marker.write_text("")
     state = tmp_path / "state.json"
     state.write_text(json.dumps({"community": community, "allow": list(allow),
                                  "console_management": console_management}))
     creds = tmp_path / "creds.yaml"; creds.write_text("url: x\n" if registered else "")
-    return dict(marker=marker, state_file=state, credentials=creds)
+    yaml = tmp_path / "bouncer.yaml"
+    yaml.write_text(f"api_url: http://127.0.0.1:8080/\napi_key: {key}\nnftables:\n  ipv4:\n    enabled: true\n")
+    yaml.chmod(0o600)
+    return dict(marker=marker, state_file=state, credentials=creds, bouncer_yaml=yaml)
 
 
 def test_section_gone_stops_both_and_deletes_the_table(tmp_path):
@@ -196,9 +217,10 @@ def test_the_two_etc_overrides_are_managed(tmp_path):
     """Rendered outside /run (CrowdSec reads them only there); a removed section must take them along."""
     from pathlib import Path
     from swirlgate import apply
+    from swirlgate.modules import crowdsec as cs_module
     paths = apply.Paths(tmp_path)
-    files = {Path("/etc/crowdsec/config.yaml.local"): "x: 1\n",
-             Path("/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml.local"): "y: 1\n",
+    files = {Path("/etc/crowdsec/config.yaml.local"): cs_module.HEADER + "x: 1\n",
+             Path("/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml.local"): cs_module.HEADER + "y: 1\n",
              Path("/run/swirlgate/crowdsec/on"): ""}
     changed, _ = apply.install(files, paths)
     assert changed == set(files)
@@ -335,16 +357,19 @@ class ApplyRun:
 
     def __call__(self, argv):
         self.calls.append(argv)
+        if argv == SYNC + ["--bouncer-key"]:
+            _, problem = cs.ensure_bouncer(self.units, self.paths.root / "bouncer.yaml")
+            return subprocess.CompletedProcess(argv, 1 if problem else 0, "", problem or "")
         if argv[:3] == SYNC:
             problems = cs.sync(self.units, engine_changed="--engine" in argv, bouncer_changed="--bouncer" in argv,
                                marker=self.paths.real(cs_module.MARKER), state_file=self.paths.real(cs_module.STATE),
-                               credentials=self.paths.root / "creds.yaml",
+                               credentials=self.paths.root / "creds.yaml", bouncer_yaml=self.paths.root / "bouncer.yaml",
                                cache=self.paths.real(Path(cs.crowdsec_status.CAPI_CACHE)))
             return subprocess.CompletedProcess(argv, 1 if problems else 0, "", "\n".join(problems))
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def syncs(self):
-        return [c for c in self.calls if c[:3] == SYNC]
+        return [c for c in self.calls if c[:3] == SYNC and c != SYNC + ["--bouncer-key"]]
 
 
 def restarts(units, unit):
@@ -356,6 +381,8 @@ def _apply(tmp_path, extra, units, base=None):
     cfg, errors = config.loads((base or EXAMPLE.read_text()) + extra)
     assert errors == [], errors
     run = ApplyRun(paths, units)
+    if not (tmp_path / "bouncer.yaml").exists():
+        (tmp_path / "bouncer.yaml").write_text(f"api_key: {OLD_KEY}\n")
     assert apply.activate(cfg, paths, run, modules=[cs_module.MODULE]) == []
     return run
 
@@ -369,7 +396,8 @@ def test_a_no_op_apply_restarts_nothing(tmp_path):
     other = EXAMPLE.read_text().replace('hostname = "gw-test"', 'hostname = "gw-other"')
     assert other != EXAMPLE.read_text()
     assert _apply(tmp_path, BASE, units, base=other).syncs() == []
-    assert units.calls == []
+    # all that runs is the bouncer's registration check: reads only, nothing restarted or written
+    assert [c for c in units.calls if c[:3] != ["cscli", "bouncers", "list"] and c[:3] != ["systemctl", "is-active", "--quiet"]] == []
 
 
 def test_a_changed_acquisition_restarts_the_engine_once(tmp_path):
@@ -417,5 +445,207 @@ def test_an_upgrade_runs_the_hub_step_when_crowdsec_is_on():
     from pathlib import Path
     post = (Path(__file__).resolve().parent.parent / "packaging/debian/postinst").read_text()
     i = post.index("if [ -e /run/swirlgate/crowdsec/on ]; then")
-    assert "python3 -m swirlgate.crowdsec_sync --hub" in post[i:i + 300]
+    assert "python3 -I -m swirlgate.crowdsec_sync --hub" in post[i:i + 300]
     assert post.index("swirlgate-priv reactivate") < i           # after the re-render
+
+
+# --- the bouncer's registration ------------------------------------------------------------------
+
+def api_key_of(path):
+    return next(l.split(": ", 1)[1] for l in path.read_text().splitlines() if l.startswith("api_key:"))
+
+
+def adds(run):
+    return [c for c in run.calls if c[:4] == ["cscli", "--error", "bouncers", "add"]]
+
+
+def test_a_placeholder_key_is_registered_and_written_once(tmp_path):
+    kw = setup(tmp_path, key=PLACEHOLDER)
+    run = Fake(bouncers=())
+    assert cs.sync(run, **kw) == []
+    assert adds(run) == [["cscli", "--error", "bouncers", "add", cs.BOUNCER_NAME, "-o", "raw"]]
+    assert api_key_of(kw["bouncer_yaml"]) == KEY
+    assert "nftables:" in kw["bouncer_yaml"].read_text()                  # the rest of the file is kept
+    assert oct(kw["bouncer_yaml"].stat().st_mode & 0o777) == "0o600"
+    # the key reaches the bouncer: it is restarted after the write, never before
+    assert run.index("cscli", "--error", "bouncers", "add", cs.BOUNCER_NAME, "-o", "raw") < run.index("systemctl", "restart", cs.BOUNCER)
+    run2 = Fake(bouncers=run.bouncers)
+    assert cs.sync(run2, **kw) == [] and adds(run2) == []                 # the second Apply leaves it
+
+
+def test_a_working_pair_is_left_alone_across_two_applies(tmp_path):
+    kw = setup(tmp_path)
+    for _ in range(2):
+        run = Fake()
+        assert cs.sync(run, **kw) == []
+        assert adds(run) == [] and not any(c[2:4] == ["bouncers", "delete"] for c in run.calls)
+        assert not any(c[:2] == ["systemctl", "restart"] for c in run.calls)
+    assert api_key_of(kw["bouncer_yaml"]) == OLD_KEY
+
+
+def test_a_name_the_api_lists_with_a_placeholder_file_ends_with_a_working_pair(tmp_path):
+    kw = setup(tmp_path, key=PLACEHOLDER)
+    run = Fake()                                    # the API lists the name already
+    assert cs.sync(run, **kw) == []
+    assert run.index("cscli", "--error", "bouncers", "delete", cs.BOUNCER_NAME) < run.index(
+        "cscli", "--error", "bouncers", "add", cs.BOUNCER_NAME, "-o", "raw")
+    assert run.bouncers == [cs.BOUNCER_NAME] and api_key_of(kw["bouncer_yaml"]) == KEY
+
+
+def test_an_empty_or_missing_key_line_counts_as_no_key(tmp_path):
+    for text in ("api_key:\n", "api_key: ''\n", "nftables: {}\n"):
+        kw = setup(tmp_path)
+        kw["bouncer_yaml"].write_text(text)
+        assert cs.sync(Fake(bouncers=()), **kw) == []
+        assert api_key_of(kw["bouncer_yaml"]) == KEY
+
+
+def test_a_real_key_no_registration_backs_and_a_dead_unit_ends_with_a_working_pair(tmp_path):
+    """Our name absent, the section on, the unit not running (it loops on a refused key): made again."""
+    kw = setup(tmp_path)
+    run = Fake(bouncers=(), bouncer_active=False)
+    assert cs.sync(run, **kw) == []
+    assert len(adds(run)) == 1 and api_key_of(kw["bouncer_yaml"]) == KEY
+    assert run.index("cscli", "--error", "bouncers", "add", cs.BOUNCER_NAME, "-o", "raw") < run.index("systemctl", "restart", cs.BOUNCER)
+
+
+def changes(run):
+    return [c for c in run.calls if c[:2] in (["systemctl", "restart"], ["systemctl", "stop"]) or c[:3] == ["cscli", "--error", "bouncers"]
+            or c[:2] == ["nft", "flush"]]
+
+
+def test_a_vendor_named_registration_with_a_real_key_and_an_active_unit_is_left_alone(tmp_path):
+    kw = setup(tmp_path)
+    for _ in range(2):
+        run = Fake(bouncers=(VENDOR_NAME,))
+        assert cs.sync(run, **kw) == [] and changes(run) == []
+    assert api_key_of(kw["bouncer_yaml"]) == OLD_KEY
+
+
+def test_a_vendor_named_registration_with_the_section_off_is_left_alone(tmp_path, monkeypatch):
+    """Nothing runs the bouncer yet, so nothing proves the vendor's key wrong: the install step leaves it."""
+    kw = setup(tmp_path)
+    for active in (True, False):
+        run = Fake(bouncers=(VENDOR_NAME,), bouncer_active=active)
+        monkeypatch.setattr(cs, "_run", run)
+        monkeypatch.setattr(cs, "BOUNCER_YAML", kw["bouncer_yaml"])
+        monkeypatch.setattr(cs, "MARKER", tmp_path / "off")
+        assert cs.main(["--bouncer-key"]) == 0 and changes(run) == []
+    assert api_key_of(kw["bouncer_yaml"]) == OLD_KEY
+
+
+def test_a_vendor_named_registration_whose_unit_is_dead_with_the_section_on_is_made_again(tmp_path):
+    kw = setup(tmp_path)
+    run = Fake(bouncers=(VENDOR_NAME,), bouncer_active=False)
+    assert cs.sync(run, **kw) == []
+    assert cs.BOUNCER_NAME in run.bouncers and api_key_of(kw["bouncer_yaml"]) == KEY
+
+
+def test_a_real_key_with_nothing_registered_and_the_section_off_is_made_again(tmp_path, monkeypatch):
+    kw = setup(tmp_path)
+    run = Fake(bouncers=(), bouncer_active=False)
+    monkeypatch.setattr(cs, "_run", run)
+    monkeypatch.setattr(cs, "BOUNCER_YAML", kw["bouncer_yaml"])
+    monkeypatch.setattr(cs, "MARKER", tmp_path / "off")
+    assert cs.main(["--bouncer-key"]) == 0 and api_key_of(kw["bouncer_yaml"]) == KEY
+
+
+def test_a_failed_registration_is_reported_and_the_bouncer_is_not_started(tmp_path):
+    kw = setup(tmp_path, key=PLACEHOLDER)
+    run = Fake(bouncers=(), fail=("cscli --error bouncers add",), table=False)
+    problems = cs.sync(run, **kw)
+    assert any("registering the firewall bouncer" in p for p in problems)
+    assert not any(c[:3] == ["systemctl", "restart", cs.BOUNCER] for c in run.calls)
+    assert api_key_of(kw["bouncer_yaml"]) == PLACEHOLDER
+
+
+def test_a_bouncer_list_that_does_not_answer_is_reported_and_nothing_is_started(tmp_path):
+    kw = setup(tmp_path, key=PLACEHOLDER)
+    run = Fake(fail=("cscli bouncers list",), table=False)
+    problems = cs.sync(run, **kw)
+    assert any("bouncer list" in p for p in problems)
+    assert not any(c[:3] == ["systemctl", "restart", cs.BOUNCER] for c in run.calls)
+    assert adds(run) == []
+
+
+def test_a_stale_registration_that_cannot_be_deleted_is_reported(tmp_path):
+    kw = setup(tmp_path, key=PLACEHOLDER)
+    run = Fake(fail=("cscli --error bouncers delete",))
+    problems = cs.sync(run, **kw)
+    assert any("stale" in p for p in problems) and adds(run) == []
+
+
+def test_the_missing_bouncer_file_is_reported(tmp_path):
+    kw = setup(tmp_path)
+    kw["bouncer_yaml"].unlink()
+    assert any("not installed" in p for p in cs.sync(Fake(), **kw))
+
+
+def test_the_key_is_in_no_command_and_no_message(tmp_path, capsys):
+    kw = setup(tmp_path, key=PLACEHOLDER)
+    run = Fake(bouncers=())
+    problems = cs.sync(run, **kw)
+    assert not any(KEY in " ".join(c) for c in run.calls)
+    assert not any(KEY in p for p in problems)
+    # a failure after the key was made (the unit does not start) says nothing of it either
+    kw = setup(tmp_path, key=PLACEHOLDER)
+    run = Fake(bouncers=(), fail=("systemctl restart " + cs.BOUNCER,))
+    problems = cs.sync(run, **kw)
+    assert problems and not any(KEY in p for p in problems)
+    assert KEY not in capsys.readouterr().err
+
+
+def test_a_key_that_is_not_a_key_is_not_written(tmp_path):
+    kw = setup(tmp_path, key=PLACEHOLDER)
+
+    class Odd(Fake):
+        def __call__(self, argv):
+            r = super().__call__(argv)
+            if argv[:4] == ["cscli", "--error", "bouncers", "add"]:
+                return subprocess.CompletedProcess(argv, 0, "Error: boom\nsecond line\n", "")
+            return r
+    problems = cs.sync(Odd(bouncers=()), **kw)
+    assert any("registering the firewall bouncer" in p for p in problems)
+    assert api_key_of(kw["bouncer_yaml"]) == PLACEHOLDER and "boom" not in " ".join(problems)
+
+
+def test_bouncer_key_mode_restarts_the_running_bouncer_only_when_it_made_a_key(tmp_path, monkeypatch):
+    kw = setup(tmp_path, key=PLACEHOLDER)
+    run = Fake(bouncers=())
+    monkeypatch.setattr(cs, "_run", run)
+    monkeypatch.setattr(cs, "BOUNCER_YAML", kw["bouncer_yaml"])
+    monkeypatch.setattr(cs, "MARKER", kw["marker"])
+    assert cs.main(["--bouncer-key"]) == 0
+    assert api_key_of(kw["bouncer_yaml"]) == KEY and run.has("systemctl", "restart", cs.BOUNCER)
+    run.calls.clear()
+    assert cs.main(["--bouncer-key"]) == 0
+    assert not any(c[:2] == ["systemctl", "restart"] for c in run.calls)
+
+
+def test_bouncer_key_mode_with_the_section_off_starts_nothing(tmp_path, monkeypatch):
+    kw = setup(tmp_path, key=PLACEHOLDER)
+    run = Fake(bouncers=())
+    monkeypatch.setattr(cs, "_run", run)
+    monkeypatch.setattr(cs, "BOUNCER_YAML", kw["bouncer_yaml"])
+    monkeypatch.setattr(cs, "MARKER", tmp_path / "off")
+    assert cs.main(["--bouncer-key"]) == 0
+    assert api_key_of(kw["bouncer_yaml"]) == KEY and not any(c[0] == "systemctl" for c in run.calls)
+
+
+def test_an_apply_that_changes_no_crowdsec_file_still_mends_a_bouncer_without_a_key(tmp_path):
+    _apply(tmp_path, BASE, Fake())
+    (tmp_path / "bouncer.yaml").write_text(f"api_key: {PLACEHOLDER}\n")
+    units = Fake(bouncers=())
+    run = _apply(tmp_path, BASE, units)
+    assert run.syncs() == [] and SYNC + ["--bouncer-key"] in run.calls
+    assert api_key_of(tmp_path / "bouncer.yaml") == KEY and len(adds(units)) == 1
+
+
+def test_an_apply_whose_bouncer_registration_fails_reports_it(tmp_path):
+    _apply(tmp_path, BASE, Fake())
+    (tmp_path / "bouncer.yaml").write_text(f"api_key: {PLACEHOLDER}\n")
+    paths = apply.Paths(tmp_path)
+    cfg, _ = config.loads(EXAMPLE.read_text() + BASE)
+    run = ApplyRun(paths, Fake(bouncers=(), fail=("cscli --error bouncers add",)))
+    out = apply.activate(cfg, paths, run, modules=[cs_module.MODULE])
+    assert any("registering the firewall bouncer" in p for p in out)

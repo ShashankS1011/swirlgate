@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from . import allow, aptproxy, calibration, log
+from . import allow, aptproxy, calibration, log, signals
 from .channel import ChannelDown, ToolRefused
 from .model import Model, ModelError
 
@@ -30,6 +30,10 @@ class ModelState:
         self.model_ok: bool | None = None
         self.model_unlisted: str | None = None    # the endpoint answers but its list does not name this model
         self.digest_hour = 7
+        self.thresholds = signals.DEFAULT_THRESHOLDS    # brain_config's `thresholds`; none sent: the defaults
+        # (api, url, model, temperature) of a model whose server refused the temperature: a replacement object for the
+        # same four starts without it; any change of them asks again
+        self._temperature_refused: tuple | None = None
         self.poll_cfg: dict = {}               # brain_config's `poll` as sent (monitor.interval validates the poll_* keys)
         self._fetched: float | None = None
         self._entry: str | None = None
@@ -54,6 +58,7 @@ class ModelState:
         limits = cfg.get("limits") if isinstance(cfg.get("limits"), dict) else {}
         top = limits.get("max_action_minutes")
         self.ceiling = top if isinstance(top, int) and not isinstance(top, bool) and top >= 1 else None
+        self.thresholds = signals.Thresholds.from_config(cfg.get("thresholds"))
         poll = cfg.get("poll") if isinstance(cfg.get("poll"), dict) else {}
         self.poll_cfg = poll
         hour = poll.get("digest_hour")
@@ -65,10 +70,18 @@ class ModelState:
             self.model = None
             return
         try:
-            self.model = Model.from_config(raw)
+            model = Model.from_config(raw)
         except ModelError as e:
             log.event("model_config_unusable", error=str(e))
             self.model = None
+            return
+        key = (model.api, model.url, model.model, model.temperature)
+        if self._temperature_refused != key:
+            self._temperature_refused = None
+        elif model.temperature is not None:
+            model.temperature = None
+        model.on_temperature_refused = lambda: setattr(self, "_temperature_refused", key)
+        self.model = model
 
     def sync_apt(self, updates) -> None:
         """Tell the root helper whether apt goes through the firewall's update proxy (only when it changed).

@@ -8,7 +8,8 @@ The proposed `actions` are parsed and stored with the verdict, never executed he
 triage runs in any hour. With the owner's lists (calibration.Owner), the incident says `host_is` "this host is a
 declared tester" (or "this host is protected") and lists `protected_targets`, the protected hosts its severe IDS
 alerts or its scan (`zeek.scan`) were aimed at: the agent's words and addresses, from brain_config and the rules'
-facts, never from a device."""
+facts, never from a device. `evidence_of` is the agent's own ruling on whose the evidence is (defense.evidence_of), when it has
+one: the same line the digest and the incident report read."""
 from __future__ import annotations
 
 from collections import deque
@@ -47,10 +48,7 @@ class Guard:
 
 
 def _listed(channel, tool: str) -> bool:
-    try:
-        return any(t.get("name") == tool for t in channel.tools())
-    except ChannelDown:
-        return False
+    return any(t.get("name") == tool for t in channel.tools())      # ChannelDown is no "not listed"
 
 
 def raw_lease(channel, host: str) -> dict | None:
@@ -134,6 +132,11 @@ def packet(incident, channel, mode: str, owner: calibration.Owner | None = None,
         found = defense.neighbour_macs(channel, incident.host)
         if len(found) == 1:
             out["neighbour"] = {"ip": defense.norm_addr(incident.host), "mac": next(iter(found))}
+    from .defense import evidence_of
+    if (line := evidence_of(incident)) is not None:
+        # Whose the evidence is, by the agent's own ruling (never a device's words): a look again at an incident whose
+        # verdict was refused as another device's, or whose evidence is split between two
+        out["incident"]["evidence_of"] = line
     spared = owner.spared(incident.host, lease) if incident.host != "box" else None
     if spared is not None:
         out["incident"]["host_is"] = calibration.note_of(spared)

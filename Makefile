@@ -1,12 +1,13 @@
 # make test               every test
-# make docs               the documentation site into site/ (also shipped in the .deb)
+# make docs               the documentation site into site/ (the website's copy, with the brand kit)
+# make docs-box           the same without the brand kit into site-box/ (the copy shipped in the .deb)
 # make test T=test_x      one module
 # make test T=agent/test_x  one module of the agent (tests/agent/); make test-agent: all of them
 # WEB=1 make test ...     also install the console deps; web tests then FAIL instead of skipping
 PY := .venv/bin/python
 export SWIRLGATE_REQUIRE_WEB := $(WEB)
 
-.PHONY: test test-agent venv dev docs deb
+.PHONY: test test-agent venv dev docs docs-box deb
 
 DOCS_BIN := .venv-docs/bin/zensical
 
@@ -21,6 +22,15 @@ docs: $(DOCS_BIN) $(PY)
 	rm -rf site
 	$(DOCS_BIN) build --strict --clean
 	$(PY) tools/docs_csp.py site
+
+# The same pages for the .deb, without the brand kit and the README's pictures (tools/docs_box.py): a box never
+# shows them. Strict too: the page's removal must leave no broken link.
+docs-box: $(DOCS_BIN) $(PY)
+	$(PY) tools/gen_docs.py
+	$(PY) tools/docs_box.py zensical-box.toml
+	rm -rf site-box
+	$(DOCS_BIN) build --strict --clean -f zensical-box.toml
+	$(PY) tools/docs_csp.py site-box
 
 $(PY):
 	python3 -m venv .venv && .venv/bin/pip install -q -e '.[dev]'

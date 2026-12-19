@@ -51,5 +51,5 @@ Deciding whether to trust it? Start with [how it is built and tested](explanatio
 [threat model](explanation/threat-model.md) for the model next to the firewall, and
 [swirlgate next to OPNsense, VyOS and OpenWrt](explanation/compared.md).
 
-The same pages ship on every box: the console serves them at `/docs`, so they are there when the
+The same pages ship on every box: the console serves them at `/docs` to a signed-in user, so they are there when the
 internet is not.

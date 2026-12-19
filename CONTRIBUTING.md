@@ -13,7 +13,7 @@ You do not need to write code to contribute.
   (`dpkg-query -W swirlgate`) and the output of `sudo swirlgate doctor`. Take addresses, names and keys you
   do not want public out of what you paste.
 - **Report hardware.** A box swirlgate runs well on, or one it does not: the board, the network cards
-  (their model, and what `swirlgate ports` shows for them) and what you saw. This is how the [hardware page](docs/explanation/hardware.md) grows.
+  (their model, and what `swirlgate ports` shows for them: the driver and the link speed of each) and what you saw. This is how the [hardware page](docs/explanation/hardware.md) grows.
 - **Improve the documentation.** A step that was unclear to you is unclear to the next reader too.
 - **Translate the console.** A new language, or the pages a language still lacks: see
   [Translating the console](#translating-the-console).

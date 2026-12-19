@@ -82,11 +82,35 @@
 <main>
 {% if me and pending_state and pending_state.state == "pending" %}
 <div class="banner pending" role="alert">
+{% if pending_rolling_back %}
+{% trans %}<strong>A change is being rolled back.</strong> <a href="/changes/pending">See where it is</a>.{% endtrans %}
+{% elif pending_blocked %}
+<strong>{% trans %}Change on trial{% endtrans %}.</strong> {{ gettext(pending_blocked) }} <a href="/changes/pending">{% trans %}Roll back now{% endtrans %}</a>
+{% elif pending_applying %}
+{% trans %}<strong>A change is being applied.</strong> <a href="/changes/pending">See where it is</a>; it can be confirmed when it is done.{% endtrans %}
+{% else %}
 {% trans %}<strong>An apply is waiting to be confirmed.</strong> <a href="/changes/pending">Confirm it</a> before the countdown ends, or the box rolls itself back.{% endtrans %}
+{% endif %}
 </div>
 {% elif me and unapplied %}
 <div class="banner">
 {% trans %}<a href="/changes">Unapplied changes</a> — the running config is not what these pages show.{% endtrans %}
+</div>
+{% endif %}
+{% if me and pending_state and pending_state.config_refused %}
+<div class="banner pending" role="alert">
+{% trans %}<strong>The configuration will not load at the next boot.</strong> The installed version refuses a value in /etc/swirlgate/swirlgate.toml. Run <code>sudo swirlgate doctor</code> for the key, its line and the value, correct it, then run <code>sudo swirlgate config repair</code>.{% endtrans %}
+</div>
+{% endif %}
+{% if me and pending_state and pending_state.boot_fallback %}
+<div class="banner pending" role="alert">
+{% if pending_state.boot_fallback.used %}
+{% trans file=pending_state.boot_fallback.used %}<strong>This box started on an earlier configuration.</strong> The installed version could not render the configuration in /etc/swirlgate/swirlgate.toml, so the confirmed configuration {{ file }} from the history is running instead. Install the version that wrote the file, or correct it and apply; run <code>swirlgate doctor</code> for the detail.{% endtrans %}
+{% elif pending_state.boot_fallback.lifeline %}
+{% trans where=pending_state.boot_fallback.lifeline.where %}<strong>This box started with a management network only.</strong> The installed version could not render the configuration in /etc/swirlgate/swirlgate.toml, and no confirmed configuration in the history can be rendered either, so only {{ where }} is up: the console and SSH answer there and nothing is routed. Run <code>sudo swirlgate doctor</code> for what is wrong with the file, correct it and apply.{% endtrans %}
+{% else %}
+{% trans %}<strong>This box started without a configuration.</strong> The installed version could not render the configuration in /etc/swirlgate/swirlgate.toml, and no confirmed configuration in the history can be rendered either. Run <code>swirlgate doctor</code> on the box for the detail.{% endtrans %}
+{% endif %}
 </div>
 {% endif %}
 {% if renames %}
@@ -105,6 +129,8 @@
 {% endif %}
 {% block main %}{% endblock %}
 </main>
-<footer>swirlgate {{ version }} · <a href="/docs/">{% trans %}Documentation{% endtrans %}</a></footer>
+{# docs_home has a default: a console started from an older version does not supply it #}
+{% set docs_home = docs_home | default("/docs/") %}
+<footer>{% if me %}swirlgate {{ version }} · {% endif %}<a href="{{ docs_home }}"{% if not docs_home.startswith("/") %} rel="noopener noreferrer"{% endif %}>{% trans %}Documentation{% endtrans %}</a></footer>
 </body>
 </html>

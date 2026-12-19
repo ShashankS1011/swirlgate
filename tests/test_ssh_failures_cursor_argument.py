@@ -148,7 +148,7 @@ ALNUM_LOWER = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 def test_every_console_verb_with_an_argument_is_listed_here():
     named = {n for n in verbs.CONSOLE_VERBS if verbs.VERBS[n].args}
-    assert named == {"addon-install", "addon-remove", "suricata-window", "crowdsec-unban", "openvpn-profile",
+    assert named == {"addon-install", "addon-remove", "addon-data", "addon-remove-data", "suricata-window", "crowdsec-unban", "openvpn-profile",
                      "ipsec-psk", "acme-secret", "dns-queries", "journal", "snapshots-rollback",
                      "snapshots-drop-old-root", "notify-secret", "notify-test", "action-release",
                      "neighbour-probe"}
@@ -161,6 +161,7 @@ def test_the_values_each_verb_is_handed_pass_the_sockets_argument_check():
     from swirlgate.web import pages_logs, pages_snapshots
     cases = []
     cases += [["addon-install", n] for n in addons.REGISTRY] + [["addon-remove", n] for n in addons.REGISTRY]
+    cases += [["addon-data", n] for n in addons.REGISTRY] + [["addon-remove-data", n] for n in addons.REGISTRY]
     cases += [["suricata-window", m, h] for m in ("1", "1440")
               for h in ("any", "192.0.2.255", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", "::1", "::ffff:192.0.2.1")]
     cases += [["crowdsec-unban", a] for a in ("192.0.2.1", "2001:db8::1", "::1", "192.0.2.0/24")]
@@ -172,7 +173,7 @@ def test_the_values_each_verb_is_handed_pass_the_sockets_argument_check():
     cases += [["dns-queries", m] for m in ("1", "1440")]
     cases += [["journal", b, p, s] for b in pages_logs.BOOT_PARAM.values() for p in journal_log.PRIORITIES
               for s in journal_log.SOURCES]
-    assert pages_snapshots.SNAPSHOT_NUMBER.pattern == "^[0-9]{1,9}$"
+    assert pages_snapshots.SNAPSHOT_NUMBER.pattern == r"^[0-9]{1,9}\Z"
     cases += [["snapshots-rollback", "999999999"], ["snapshots-drop-old-root", "@rootfs.before-999999999-20251130-235959"]]
     assert snapshots.OLD_ROOT_RE.match(cases[-1][1])
     cases += [["notify-secret", n] for n in _worst(ALNUM_LOWER, "a", 32)] + [["notify-test", "a" * 32]]

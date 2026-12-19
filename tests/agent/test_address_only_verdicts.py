@@ -105,7 +105,8 @@ def test_when_the_second_look_gives_no_verdict_the_first_verdicts_message_still_
     ch, inc, model = round_of("management", Looks(NOT_ITS, RuntimeError("model gone")))
     assert ch.told("isolate_device") == []
     [n] = not_isolated(ch)                                                  # what it wanted, not done: said once
-    assert OTHER_MAC in n["title"]
+    assert f"NOT isolated {SRC}" in n["title"] and OTHER_MAC not in n["title"]     # about the incident's own host
+    assert OTHER_MAC in n["text"]                                           # the model's own target, as a suggestion
     assert model.tasks.count("triage") == 2                                 # and no third look from _defense_round
 
 

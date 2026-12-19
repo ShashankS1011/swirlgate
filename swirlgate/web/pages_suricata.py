@@ -29,7 +29,7 @@ from swirlgate.web.pages import FormError, editor
 # What a rule's name says about it, for the table's "What it is" column: ET's and Suricata's own
 # naming (ET INFO, ET HUNTING, …; SURICATA … for the engine's protocol checks). The first match wins.
 KINDS = (
-    ("SURICATA ", "Suricata's own protocol check: on a home network usually noise"),
+    ("SURICATA ", "Suricata's own protocol check: on a typical network usually noise"),
     ("ET INFO ", "Information: not a threat by itself"),
     ("ET HUNTING ", "Hunting: worth a look only if you did not expect it"),
     ("ET POLICY ", "Policy: something a network's owner may or may not allow"),
@@ -57,7 +57,7 @@ IPS_MIN_RAM = 3_500_000_000
 IPS_RAM_MESSAGE = "IPS needs at least 4 GB of memory, and this box has less"
 HISTORY = Path("var/lib/swirlgate/history")
 HISTORY_NAME = re.compile(r"\d{8}-\d{6}\Z")
-# How far back ids_since reads: one confirmed config per apply, so this is months on a home box.
+# How far back ids_since reads: one confirmed config per apply, so this is months on a box that is not changed every day.
 HISTORY_LIMIT = 1000
 
 
@@ -107,6 +107,12 @@ def ids_since(sys_root: Path) -> tuple[float, bool] | None:
 def by_rule(sys_root) -> list[dict]:
     s = addon_summary.read(sys_root / addon_summary.SUMMARY.relative_to("/")).get("suricata") or {}
     return s.get("by_rule") or []
+
+
+def inline_numbers(sys_root, now: float | None = None) -> dict | None:
+    """What the inline verdicts were, for the block shown in ips mode; None while the summary has none."""
+    s = addon_summary.read(sys_root / addon_summary.SUMMARY.relative_to("/")).get("suricata")
+    return addon_summary.inline_view(s, time.time() if now is None else now)
 
 
 # The names of turned-off rules, for display only. A rule that is off raises no alert, so after a day it
@@ -277,6 +283,7 @@ def register(app: FastAPI) -> None:
                     ids_since=time.strftime("%Y-%m-%d", time.localtime(since[0])) if since else None,
                     ids_at_least=bool(since and since[1]),
                     ram_short=ram_too_small(app.state.sys_root),
+                    inline=inline_numbers(app.state.sys_root) if mode == "ips" and s.get("enabled") else None,
                     networks=[{"net": n, "watched": n.name in chosen} for n in cfg.networks],
                     alerts=alerts_page([a | {"block": block_target(a, own)} for a in alerts()],
                                        request.query_params.get("alerts"), request.query_params.get("sid")),

@@ -40,6 +40,9 @@ if [ "$1" = configure ]; then
     install -d -m 755 -o root -g root /etc/swirlgate /var/lib/swirlgate /var/lib/swirlgate/dns-block.d \
         /var/lib/swirlgate/dns-block
     install -d -m 700 -o swirlgate -g swirlgate /var/lib/swirlgate/console
+    # The saved install-time pair of the console's certificate: root only, because the console's own directory is
+    # writable by its user and root restores from this copy.
+    install -d -m 700 -o root -g root /var/lib/swirlgate/console-keys
     # Notifications: root (the helper, apply, the watch) and the swirlgate sender (spool files out,
     # state.json renamed in) both write here, so the directories are group swirlgate and setgid; the
     # secrets directory is read by the sender only.
@@ -68,13 +71,19 @@ if [ "$1" = configure ]; then
         | grep -E '^/usr/lib/systemd/system/swirlgate-[A-Za-z0-9._-]+@?\.(service|socket|timer|path)$' \
         | sed 's#.*/##' | sort -u > /var/lib/swirlgate/package-units.new \
         && [ -s /var/lib/swirlgate/package-units.new ] \
-        && mv /var/lib/swirlgate/package-units.new /var/lib/swirlgate/package-units; } || \
+        && { sync /var/lib/swirlgate/package-units.new 2>/dev/null || true; } \
+        && mv /var/lib/swirlgate/package-units.new /var/lib/swirlgate/package-units \
+        && { sync /var/lib/swirlgate 2>/dev/null || true; }; } || \
         rm -f /var/lib/swirlgate/package-units.new
     # Debian's dnscrypt-proxy reads /etc/dnscrypt-proxy/ and its socket would take 127.0.2.1:53; swirlgate renders its
     # own config under /run and runs swirlgate-doh.service instead. Mask Debian's whether or not the package is
     # installed, and stop it if it is running.
     systemctl mask dnscrypt-proxy.service dnscrypt-proxy.socket dnscrypt-proxy-resolvconf.service >/dev/null 2>&1 || true
     systemctl stop dnscrypt-proxy.socket dnscrypt-proxy.service >/dev/null 2>&1 || true
+    # On a first install Debian's units were started by their own package before this script masked them, and one of
+    # them may have failed by then (its resolvconf step does, where systemd-resolved answers for resolvconf). A masked
+    # unit never runs again, so its failure would stand in `systemctl --failed` until the next boot.
+    systemctl reset-failed dnscrypt-proxy.service dnscrypt-proxy.socket dnscrypt-proxy-resolvconf.service >/dev/null 2>&1 || true
     # Debian's pmacct units (pmacctd, nfacctd, sfacctd, uacctd) read /etc/pmacct/*.conf and /etc/default/, which
     # swirlgate never writes: swirlgate renders one pmacctd config per network under /run and runs them itself through
     # swirlgate-netflow.service. Mask Debian's whether or not the package is installed, the way dnscrypt-proxy's are,
@@ -98,14 +107,14 @@ if [ "$1" = configure ]; then
     systemctl reenable swirlgate-actions.service >/dev/null 2>&1 || true
     systemctl enable swirlgate-render.service swirlgate-boot-state.service swirlgate-firewall.service swirlgate-actions.service swirlgate-dnsmasq.service \
         swirlgate-doh.service swirlgate-web.service swirlgate-pppoe.service swirlgate-sqm.service \
-        swirlgate-issue.service >/dev/null 2>&1
+        swirlgate-issue.service >/dev/null 2>&1 || echo "swirlgate: could not enable one of swirlgate's services (masked or failing); swirlgate doctor will show it" >&2
     systemctl enable swirlgate-uplink-dns.path >/dev/null 2>&1 || true
     systemctl enable swirlgate-brain-wake.path >/dev/null 2>&1 || true
     # the box's own screen follows a config change and the first console account (swirlgate-issue.path)
     systemctl enable swirlgate-issue.path >/dev/null 2>&1 || true
     # The console's way to root (swirlgate/privsock.py). Enabled with the others; started below, before
     # the console restarts, so the new console never runs without it.
-    systemctl enable swirlgate-priv.socket swirlgate-priv-ro.socket >/dev/null 2>&1
+    systemctl enable swirlgate-priv.socket swirlgate-priv-ro.socket >/dev/null 2>&1 || echo "swirlgate: could not enable swirlgate-priv.socket or swirlgate-priv-ro.socket (masked or failing); swirlgate doctor will show it" >&2
     # swirlgate-netflow is enabled too: its ConditionPathExists keeps it down until [netflow] is applied.
     # Asked for on its own and forgivingly: masking this one unit is a reasonable thing for an
     # operator who wants no flows leaving the box, and it must not cost them the whole upgrade.
@@ -119,13 +128,18 @@ if [ "$1" = configure ]; then
     systemctl enable swirlgate-brain-proxy.service >/dev/null 2>&1 || true
     # The journal uploader is idle unless swirlgate rendered /run/systemd/journal-upload.conf.d/swirlgate.conf
     # (the package ships the condition for that, see swirlgate/modules/journal_export.py).
-    systemctl enable systemd-journal-upload.service >/dev/null 2>&1
+    systemctl enable systemd-journal-upload.service >/dev/null 2>&1 || echo "swirlgate: could not enable systemd-journal-upload.service (masked or failing); swirlgate doctor will show it" >&2
+    # A timed action an older version started has no record of its own in the ledger, so it would show its whole
+    # length until the next look. One look now, by the new code, takes the kernel's time for it (and reads the sets
+    # only when such an action exists). It comes before the restarts below, which take seconds: until it is made,
+    # the list shows such an action as `up to` its whole length.
+    timeout 60 /usr/bin/python3 -I -m swirlgate.actions look || echo "swirlgate: the look at the timed actions after the upgrade failed; see: sudo swirlgate action list" >&2
     # Timers must also run before the next reboot.
     # (`enable --now` fails inside a chroot — the installer, image builds — so start separately, and
     # only when systemd is running.)
-    systemctl enable swirlgate-blocklist.timer swirlgate-addon-keys.timer swirlgate-backup.timer swirlgate-blockfeed.timer swirlgate-logtrim.timer swirlgate-addon-summary.timer swirlgate-notify.timer swirlgate-watch.timer swirlgate-brain-watch.timer swirlgate-cert.timer >/dev/null 2>&1
+    systemctl enable swirlgate-blocklist.timer swirlgate-addon-keys.timer swirlgate-backup.timer swirlgate-blockfeed.timer swirlgate-logtrim.timer swirlgate-addon-summary.timer swirlgate-notify.timer swirlgate-watch.timer swirlgate-brain-watch.timer swirlgate-cert.timer swirlgate-actions-look.timer >/dev/null 2>&1 || echo "swirlgate: could not enable one of swirlgate's timers (masked or failing); swirlgate doctor will show it" >&2
     if [ -d /run/systemd/system ]; then
-        systemctl start swirlgate-blocklist.timer swirlgate-addon-keys.timer swirlgate-backup.timer swirlgate-blockfeed.timer swirlgate-logtrim.timer swirlgate-addon-summary.timer swirlgate-notify.timer swirlgate-watch.timer swirlgate-brain-watch.timer swirlgate-cert.timer >/dev/null 2>&1 || true
+        systemctl start swirlgate-blocklist.timer swirlgate-addon-keys.timer swirlgate-backup.timer swirlgate-blockfeed.timer swirlgate-logtrim.timer swirlgate-addon-summary.timer swirlgate-notify.timer swirlgate-watch.timer swirlgate-brain-watch.timer swirlgate-cert.timer swirlgate-actions-look.timer >/dev/null 2>&1 || echo "swirlgate: could not start one of swirlgate's timers (masked or failing); swirlgate doctor will show it" >&2
         systemctl start swirlgate-uplink-dns.path swirlgate-uplink-dns.service >/dev/null 2>&1 || true
         systemctl start swirlgate-brain-wake.path >/dev/null 2>&1 || true
         systemctl start swirlgate-issue.path >/dev/null 2>&1 || true
@@ -140,33 +154,72 @@ if [ "$1" = configure ]; then
         done
         # Both helper sockets, then the console, before the re-render below (up to 300 s): the new
         # full helper refuses the read-only verbs an old console would still send it.
-        systemctl restart swirlgate-priv.socket swirlgate-priv-ro.socket || true
-        systemctl restart swirlgate-web.service || true
+        systemctl restart swirlgate-priv.socket swirlgate-priv-ro.socket || echo "swirlgate: could not restart swirlgate-priv.socket or swirlgate-priv-ro.socket (masked or failing); swirlgate doctor will show it" >&2
+        systemctl restart swirlgate-web.service || echo "swirlgate: could not restart swirlgate-web.service (masked or failing); swirlgate doctor will show it" >&2
+        # The preinst stopped the console for the unpack and left a timer that would start it if this script never ran.
+        systemctl stop swirlgate-web-return.timer swirlgate-web-return.service >/dev/null 2>&1 || true
+        # What this version makes of the running config, before the box can be rebooted into it: a form an earlier
+        # release took (a line break around a key, 9.0 for 9) is rewritten in its plain form, the file as it was
+        # kept in the history; a config this version refuses is recorded, notified and printed with the line to
+        # correct (swirlgate/configcheck.py). Never fails the upgrade.
+        timeout 60 /usr/bin/python3 -I -m swirlgate.configcheck upgrade || echo "swirlgate: checking the config after the upgrade failed; see: sudo swirlgate doctor" >&2
+    # The confirmed config, rendered by the new code. What the helper answers when it refuses (or when the box stays on its
+    # boot fallback) is printed and written to the journal: after the install nothing else would say why.
+    reactivate_step() {
+        ra_out=$(timeout 300 /usr/sbin/swirlgate-priv reactivate 2>&1) && ra_rc=0 || ra_rc=$?
+        ra_why=$(printf '%s' "$ra_out" | python3 -I -c 'import json, sys
+text = sys.stdin.read()
+try:
+    out = json.loads(text)
+    parts = [out.get("error")] + list(out.get("failures") or []) + [out.get("fallback_kept")]
+except (ValueError, AttributeError):
+    parts = [text]
+print("; ".join(" ".join(str(p).split()) for p in parts if p)[:600])' 2>/dev/null) || ra_why=$ra_out
+        [ "$ra_rc" = 0 ] && [ -z "$ra_why" ] && return 0
+        [ -n "$ra_why" ] || ra_why="the helper exited with status $ra_rc"
+        ra_msg="swirlgate: re-rendering the config after the upgrade reported a problem: $ra_why; see: sudo swirlgate doctor"
+        echo "$ra_msg" >&2
+        if command -v logger >/dev/null 2>&1; then logger -t swirlgate -p daemon.warning -- "$ra_msg" || :; fi
+        return 0
+    }
         # The confirmed config, rendered by this version's code (a new version may render it differently). Skipped while a
         # change waits for confirmation, and harmless on a box with no config yet.
         if [ -f /etc/swirlgate/swirlgate.toml ]; then
-            timeout 300 /usr/sbin/swirlgate-priv reactivate >/dev/null 2>&1 || echo "swirlgate: re-rendering the config after the upgrade reported a problem; see: sudo swirlgate doctor" >&2
+            reactivate_step
             # The egress chains an older version attached carry no ifindex record, which the doctor cannot take on trust: made
             # again (and recorded) now; reactivate reloads them only on a change.
-            timeout 60 /usr/bin/python3 -m swirlgate.egress attach >/dev/null 2>&1 || echo "swirlgate: attaching the egress chains after the upgrade reported a problem; see: sudo swirlgate doctor" >&2
+            timeout 60 /usr/bin/python3 -I -m swirlgate.egress attach >/dev/null 2>&1 || echo "swirlgate: attaching the egress chains after the upgrade reported a problem; see: sudo swirlgate doctor" >&2
         fi
         # On an upgrade: an apply that changes no CrowdSec file runs no sync, and the engine restarts only for a reason, so
         # an older hub parser (the private-address whitelist) would stay until the next boot. The hub step reloads the engine
         # only when the parser had to go.
         if [ -e /run/swirlgate/crowdsec/on ]; then
-            timeout 120 python3 -m swirlgate.crowdsec_sync --hub >/dev/null 2>&1 || echo "swirlgate: the CrowdSec hub step after the upgrade reported a problem; see: sudo swirlgate doctor" >&2
+            timeout 120 python3 -I -m swirlgate.crowdsec_sync --hub >/dev/null 2>&1 || echo "swirlgate: the CrowdSec hub step after the upgrade reported a problem; see: sudo swirlgate doctor" >&2
+            # A bouncer registered with no key (an install that stopped half-way) is mended here, not at the next change.
+            timeout 120 python3 -I -m swirlgate.crowdsec_sync --bouncer-key >/dev/null 2>&1 || echo "swirlgate: the CrowdSec bouncer's registration after the upgrade reported a problem; see: sudo swirlgate doctor" >&2
         fi
     fi
     sysctl -q -p /usr/lib/sysctl.d/90-swirlgate.conf >/dev/null 2>&1 || true
-    # SSH: keys only, no root. Placed only when an admin has a key or the box came from the swirlgate
-    # installer (/etc/swirlgate/appliance), so installing swirlgate over SSH with a password never locks
-    # anyone out; `swirlgate doctor` keeps saying so until it is in place.
+    # SSH: keys only, no root. Placed only when every account that can become root (a member of the group sudo, admin
+    # or wheel) has an SSH key, or the box came from the swirlgate installer (/etc/swirlgate/appliance), or the file
+    # is already there. One administrator's key is not enough: a second one who signs in with a password would be
+    # locked out at the next login. Installing swirlgate over SSH with a password never locks anyone out;
+    # `swirlgate doctor` keeps saying so until it is in place.
     if [ -d /etc/ssh/sshd_config.d ]; then
         D=/etc/ssh/sshd_config.d/10-swirlgate.conf
         keys=
-        for f in /home/*/.ssh/authorized_keys /run/swirlgate/ssh/*.keys; do
-            grep -qE '^(ssh-|ecdsa-|sk-)' "$f" 2>/dev/null && keys=1
+        keyless=
+        admins=$(for g in sudo admin wheel; do getent group "$g" 2>/dev/null | cut -d: -f4 | tr , '\n'; done | sort -u | grep -v '^root$' || true)
+        for u in $admins; do
+            [ -n "$u" ] || continue
+            home=$(getent passwd "$u" 2>/dev/null | cut -d: -f6)
+            has=
+            for f in "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2" "/run/swirlgate/ssh/$u.keys"; do
+                grep -qE '^(ssh-|ecdsa-|sk-)' "$f" 2>/dev/null && has=1
+            done
+            if [ -n "$has" ]; then keys=1; else keyless="$keyless $u"; fi
         done
+        [ -n "$keyless" ] && keys=
         if [ -f "$D" ] || [ -n "$keys" ] || [ -f /etc/swirlgate/appliance ]; then
             install -m 644 /usr/share/swirlgate/sshd-hardening.conf "$D"
             # sshd -t needs its privilege-separation dir, which only the running service creates
@@ -178,8 +231,12 @@ if [ "$1" = configure ]; then
                 rm -f "$D"; echo "swirlgate: sshd refused the hardening drop-in; left SSH as it was (sshd -t)"
             fi
         else
-            echo "swirlgate: SSH still accepts passwords: no user has an SSH key yet."
-            echo "       Add one (console: System → Security, or ~/.ssh/authorized_keys), then: apt reinstall swirlgate"
+            if [ -n "$keyless" ]; then
+                echo "swirlgate: SSH still accepts passwords: no SSH key yet for${keyless} (an account that can become root)."
+            else
+                echo "swirlgate: SSH still accepts passwords: no account that can become root (group sudo) has an SSH key yet."
+            fi
+            echo "       Add one for each (console: System → Security, or ~/.ssh/authorized_keys), then: apt reinstall swirlgate"
             # 09-swirlgate-keys.conf (the console's keys) still has to reach the running sshd
             [ -d /run/sshd ] || install -d -m 755 /run/sshd
             sshd -t 2>/dev/null && systemctl reload ssh.service >/dev/null 2>&1 || true
@@ -191,7 +248,7 @@ if [ "$1" = configure ]; then
     fi
     # A direct-link brain's update proxy that the running config wants and cannot have yet
     # (squid is not a dependency). One line with the ways out; never fails the upgrade.
-    timeout 30 python3 -m swirlgate.modules.brain_proxy --notices 2>/dev/null || true
+    timeout 30 python3 -I -m swirlgate.modules.brain_proxy --notices 2>/dev/null || true
     runuser -u swirlgate -- env SWIRLGATE_STATE_DIR=$C /usr/bin/swirlgate setup-code >/dev/null 2>&1 && \
         echo "swirlgate: console setup code: $(runuser -u swirlgate -- env SWIRLGATE_STATE_DIR=$C /usr/bin/swirlgate setup-code)" || true
 fi

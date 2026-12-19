@@ -99,7 +99,7 @@ def test_a_blocked_devices_not_isolated_message_says_it_is_blocked(conn, sent, t
     told = [m for m in sent.msgs if "NOT isolated" in m[2]]
     assert len(told) == 1, [m[2] for m in sent.msgs]
     text = told[0][3]
-    assert f"is blocked by admin until" in text and f"(action {b.id})" in text
+    assert f"is blocked by admin for another" in text and f"(action {b.id})" in text
     assert "stops the device's traffic through the firewall to other networks and the Internet" in text
     assert "does not cut it off from the devices on its own network" in text and "nothing more to do" not in text
 
@@ -173,7 +173,7 @@ def test_a_truly_held_device_is_not_on_the_phone_and_costs_no_model_call(conn, s
     assert [m for m in sent.msgs if "[brain]" in m[2]] == [] and isolates(ch) == []
     assert p.model_state.model.calls == 0
     inc = next(iter(p.book.incidents.values()))
-    assert any(e["what"].startswith(f"{MAC} is already isolated by admin until") for e in inc.log)
+    assert any(e["what"].startswith(f"{MAC} is already isolated by admin, ") for e in inc.log)
 
 
 def test_a_hold_ending_by_itself_is_acted_on_within_a_round_with_flat_evidence(conn, sent, tmp_path,  # noqa: F811

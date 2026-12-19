@@ -4,6 +4,7 @@ with a recording nft runner; nothing touches a machine."""
 import contextlib
 import io
 import json
+import re
 import subprocess
 import time
 import sys
@@ -38,8 +39,11 @@ class Nft:
 
 
 class Clock:
+    current = None            # the clock the box's monotonic time follows (see `conn`)
+
     def __init__(self, now=T0):
         self.now = now
+        Clock.current = self
 
     def __call__(self):
         return self.now
@@ -73,6 +77,8 @@ class EnginePriv:
 @pytest.fixture
 def conn(tmp_path, monkeypatch):
     monkeypatch.setenv("SWIRLGATE_STATE_DIR", str(tmp_path / "console"))
+    # the time an action has left is counted on the box's monotonic clock: it runs as the fake clock does
+    monkeypatch.setattr(actions, "_mono", lambda: Clock.current.now if Clock.current else time.monotonic())
     c = db.connect()
     yield c
     c.close()
@@ -353,6 +359,33 @@ def test_the_window_rolls_to_the_second(conn, sent):
     clock.now = T0 + 3700
     block(ctx, 4)
     assert len(ledger(conn)) == 4
+
+
+def test_rows_dated_after_now_hold_the_limit_for_at_most_an_hour(conn, sent):
+    """The clock steps back a year: the ledger's rows are dated in the future. They still count (the limit is a
+    brake), but only as of the moment they were first seen to be in the future, so they leave the window an hour
+    later and the refusal never names a longer wait."""
+    _, clock, _, ctx = limited(conn, 2)
+    block(ctx, 1)
+    block(ctx, 2)
+    clock.now -= 365 * 86400
+    with pytest.raises(mcp.ToolError, match=r"counts 2 \(2 of them dated after the box's own clock.*next is possible in 60 min"):
+        block(ctx, 3)
+    clock.now += 1800
+    with pytest.raises(mcp.ToolError, match=r"next is possible in 30 min"):
+        block(ctx, 3)
+    clock.now += 1801
+    assert block(ctx, 3)["limit"]["per_hour"] == 2
+
+
+def test_a_refusal_never_names_a_wait_longer_than_the_window(conn, sent):
+    _, clock, _, ctx = limited(conn, 1)
+    block(ctx, 1)
+    clock.now -= 10 * 365 * 86400
+    with pytest.raises(mcp.ToolError) as e:
+        block(ctx, 2)
+    minutes = int(re.search(r"next is possible in (\d+) min", str(e.value)).group(1))
+    assert minutes <= 60
 
 
 def test_only_this_brains_actions_count_and_a_release_does_not_give_the_place_back(conn, sent):
@@ -899,7 +932,8 @@ def test_the_action_announcement_names_the_device_and_when_it_ends():
                        released_at=None, released_by=None)
     title, text = actions.announcement("action.add", a, "address 192.168.40.140")
     assert title == "Isolated 02:00:00:aa:bb:cc (address 192.168.40.140) for 30 min (the brain)"
-    assert text.startswith("The brain (brain:test) isolated 02:00:00:aa:bb:cc (address 192.168.40.140) for 30 min, until ")
+    assert text.startswith("The brain (brain:test) isolated 02:00:00:aa:bb:cc (address 192.168.40.140) for 30 min; it ends by itself after that. ")
+    assert "until" not in text.split("Its reason")[0]
     assert "Its reason: 20251128-002: rule: severe IDS alerts" in text
 
 
@@ -953,6 +987,37 @@ def test_a_protected_mac_is_refused_by_the_engine_itself(rig, conn, sent):
     with pytest.raises(mcp.ToolError, match="protected"):
         run_tool("isolate_device", ctx, mac="02:00:00:00:00:01", reason="x")
     assert ledger(conn) == [] and any(d.startswith("isolate_device: protected") for _, d in refusals(conn))
+
+
+def test_a_target_only_the_change_on_trial_protects_is_refused_with_the_plain_text_and_a_note(rig, conn, sent):
+    """The refusal starts as every protected refusal does (an older agent reads it so) and says the protection is
+    not confirmed yet; it never names the entry."""
+    from dataclasses import replace
+    cfg, clock, engine, ctx = rig
+    trial = make_cfg('\n[actions]\nprotected = ["02:00:00:00:00:77"]\n')
+
+    class OnTrial(EnginePriv):
+        def __call__(self, verb, *args, input=None):
+            if verb != "action-add":
+                return super().__call__(verb, *args, input=input)
+            self.calls.append((verb, args, input))
+            req = json.loads(input)
+            try:
+                actions.add(self.conn, self.cfg, req["kind"], req["target"], req.get("minutes", 30), actor=req["actor"],
+                            reason=req.get("reason", ""), run=self.nft, now=self.clock(), on_trial=trial)
+            except actions.ActionError as e:
+                return 2, {"error": str(e)}
+            return 0, {}
+
+    ctx = replace(ctx, priv=OnTrial(conn, cfg, clock))
+    with pytest.raises(mcp.ToolError) as e:
+        run_tool("isolate_device", ctx, mac="02:00:00:00:00:77", reason="x")
+    assert str(e.value) == brain_act.PROTECTED_ON_TRIAL_MESSAGE
+    assert str(e.value).startswith(brain_act.PROTECTED_MESSAGE) and "02:00:00:00:00:77" not in str(e.value)
+    assert ledger(conn) == [] and any(d.startswith("isolate_device: protected") for _, d in refusals(conn))
+    with pytest.raises(mcp.ToolError) as e:                                   # protected by the running config
+        run_tool("isolate_device", ctx, mac="02:00:00:00:00:01", reason="x")
+    assert str(e.value) == brain_act.PROTECTED_MESSAGE
 
 
 def test_a_target_with_spaces_around_it_is_the_plain_target(rig, conn, sent):

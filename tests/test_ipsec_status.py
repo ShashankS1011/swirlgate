@@ -142,13 +142,13 @@ def test_ipsec_psk_takes_no_key_on_argv(tmp_path, monkeypatch, capsys):
     assert not (tmp_path / "etc/swirlgate/ipsec").exists()
 
 
-def test_ipsec_psk_needs_the_tunnel_in_the_running_config(tmp_path, monkeypatch, capsys):
-    """A key for a tunnel nobody applied would sit in /etc/swirlgate/ipsec with nothing to attach
-    it to; the answer says so and stores nothing."""
+def test_ipsec_psk_needs_the_tunnel_in_the_running_or_the_staged_config(tmp_path, monkeypatch, capsys):
+    """A key for a tunnel that is in neither configuration would sit in /etc/swirlgate/ipsec with nothing to
+    attach it to; the answer says so and stores nothing."""
     paths = box(tmp_path, with_tunnels=False)
     monkeypatch.setattr("sys.stdin", io.StringIO(KEY + "\n"))
     assert priv.main(["ipsec-psk", "office"], paths, runner()) == 2
-    assert "apply it first" in json.loads(capsys.readouterr().out)["error"]
+    assert "running or the staged config" in json.loads(capsys.readouterr().out)["error"]
     assert not (tmp_path / "etc/swirlgate/ipsec").exists()
 
 

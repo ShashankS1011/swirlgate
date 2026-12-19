@@ -21,7 +21,7 @@ from swirlgate.addons import crowdsec_status
 from swirlgate.modules.crowdsec import MARKER, STATE
 
 SECRET = "etc/swirlgate/sources/crowdsec/console.secret"
-KEY_RE = re.compile(r"^[A-Za-z0-9]{10,64}$")
+KEY_RE = re.compile(r"^[A-Za-z0-9]{10,64}\Z")
 KEY_MESSAGE = "10-64 letters and digits, as the Console shows it"
 RELOAD_UNIT = "crowdsec.service"
 

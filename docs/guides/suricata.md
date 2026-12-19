@@ -36,7 +36,7 @@ What it cannot see is traffic that never reaches the box: two devices behind the
 external switch or access point on one port talk to each other inside that switch.
 
 `eve.json` holds **alerts and Suricata's statistics only** (once a minute: packets seen, packets
-the capture dropped). Suricata can also log every DNS query, TLS handshake and HTTP request it
+the capture dropped, and in ips mode the verdict counters of [What ips mode drops](#what-ips-mode-drops)). Suricata can also log every DNS query, TLS handshake and HTTP request it
 sees, but that was nearly all of the file and written to disk all day; each alert already carries
 the details of its own connection, and [Zeek](zeek.md) keeps that metadata for every connection.
 
@@ -103,9 +103,11 @@ too slow to drain is not covered by `bypass` — that is what the four queues an
 
 ET Open's rules are all `alert`. A rule that only alerts marks the packet in `eve.json` and lets it
 continue — in ips mode exactly as in ids mode. So switching `mode` to `"ips"` with nothing but ET
-Open loaded blocks *nothing at all*; it only puts the packets where a `drop` rule could reach them.
-That is on purpose: turning ten thousand community rules into blocks on a home box is a good way to
-break the house on the first afternoon. What turns them into drops is the **Drop** button on the
+Open loaded blocks *no packet by a rule*; it only puts the packets where a `drop` rule could reach them.
+Suricata's own stream engine can still drop packets that no rule asked for
+([What ips mode drops](#what-ips-mode-drops) below).
+That is on purpose: turning ten thousand community rules into blocks on a live network is a good way to
+break it on the first afternoon. What turns them into drops is the **Drop** button on the
 Suricata page ([From ids to ips](#from-ids-to-ips-on-the-console) below), the Tuning section's `drop`
 list it writes, or the rules you write yourself, in `/etc/swirlgate/suricata.local.rules`:
 
@@ -114,6 +116,165 @@ drop tcp $HOME_NET any -> any 25 (msg:"no SMTP from inside"; sid:9900010; rev:1;
 ```
 
 Start with an `alert` version of the same rule, watch `eve.json` for a while, then change the word.
+
+## What ips mode drops
+
+Two things drop a packet in ips mode, and only the first is your doing.
+
+1. **A rule whose action is `drop`**: the rules in `[suricata] drop`, and the `drop` rules you write in
+   `/etc/swirlgate/suricata.local.rules`. Each one leaves an alert whose `alert.action` is `blocked` (the
+   Suricata page marks it *blocked*). A rule drops the packet that matched, and Suricata usually drops the rest of that
+   flow too, without an alert for each packet, so the packets a rule dropped can outnumber its
+   alerts.
+2. **The stream engine, by itself.** Inline, Suricata is the one that decides whether a packet belongs to a
+   connection it can follow. A packet it judges invalid is dropped with no rule and no alert: a TCP segment past
+   the receive window or outside the TCP rules, a packet that cannot be decoded, a fragment it cannot hold, a
+   packet that an application parser rejects, or a packet that the engine cannot hold because a memory limit is
+   reached. Without a setting of its own, Suricata also drops every packet of a TCP connection whose start it
+   did not see, and that is what a restart does to the connections that are open (below).
+
+Both are counted in `stats.ips` of Suricata's statistics record in `eve.json` (`accepted`, `blocked`, `rejected`,
+`replaced`), cumulatively since Suricata started. `blocked` is the sum of the two, which is why a box with an empty
+`drop` list can still have a `blocked` count above zero. `rejected` and `replaced` count packets that were
+answered with a reset or rewritten, and are normally zero.
+
+### What a restart of Suricata does to open connections
+
+Suricata's inline default for a packet it cannot handle normally is to drop the whole flow (its
+`exception-policy: auto`). A TCP connection that was open when Suricata started has no start in Suricata's
+tables, so its packets are "midstream", and with that default every one of them is dropped: calls, VPN tunnels,
+downloads and SSH sessions of the watched networks stop, and the applications must reconnect. While Suricata is
+down or loading its rules, the queue's `bypass` lets everything through; the damage comes when it is back.
+
+In ips mode swirlgate therefore starts Suricata with these settings (`--set`, one key at a time, because the
+`stream:` section of Debian's `/etc/suricata/suricata.yaml` holds the memory sizes and the checksum setting, which
+stay as they are). Nothing is set in ids mode.
+
+| setting | value | what it does | what it gives up |
+|---|---|---|---|
+| `stream.midstream-policy` | `pass-flow` | A TCP flow whose start Suricata did not see is passed as it is, for the rest of its life | The flow is not inspected: no rule matches in it, even a `drop` rule. Only a flow that has no start in Suricata's tables is affected: connections open at a restart, and a connection idle for longer than Suricata keeps the state of an idle flow (`flow-timeouts` in its configuration) |
+| `stream.memcap-policy` | `pass-flow` | When the stream engine's memory is full, the flows it cannot track are passed instead of dropped | Those flows are not inspected while the limit is reached |
+| `stream.reassembly.memcap-policy` | `pass-flow` | The same, for the memory that reassembles the data of a stream | The same |
+
+Everything else keeps what Suricata chooses inline: invalid packets, packets that cannot be decoded,
+fragmentation and flow-table limits, application-layer parser errors and the drops of your own rules. In
+those the packet is the problem, and passing it would let it past the engine that was put there to judge it.
+
+What an attacker gains from the first row is nothing that a restart does not already give: while Suricata is
+down, the queue lets every packet through uninspected. The firewall's own rules still decide first, because
+only packets they accepted reach the queue, so a flow that arrives from outside without having been opened from
+inside is refused before Suricata sees it.
+
+What triggers a restart of Suricata on a box:
+
+| what | how often | restarts Suricata? |
+|---|---|---|
+| The nightly rule update, a change of `sources`, `drop`, `disable` or `enable` | daily (only when the rules changed), on an apply | **No**: the new rules are handed over with a reload (`systemctl reload swirlgate-suricata.service`), and the open flows stay |
+| An apply that changes `mode`, `networks`, the number of queues or the subnets of the internal networks (`HOME_NET`) | when you change those | Yes |
+| A new `suricata` package | when Debian ships one | Yes (after the package run, so the new program runs) |
+| A crash | rare | Yes, after 10 seconds |
+| A reboot | | Yes; every connection ends with it anyway |
+
+The upgrade to a swirlgate that sets these policies restarts Suricata once (the upgrade renders the config
+again, and the settings only take effect when Suricata starts), so connections that are open during the
+upgrade need one reconnect.
+
+**An older version, until you upgrade.** A box that runs an older swirlgate in ips mode can be given the same
+settings by hand. Put a drop-in under `/etc/systemd/system/swirlgate-suricata.service.d/` that appends the
+`--set` options to the command line:
+
+```
+[Service]
+ExecStart=
+ExecStart=/usr/bin/suricata -c /etc/suricata/suricata.yaml --include /run/swirlgate/suricata.yaml --set vars.address-groups.HOME_NET=${HOME_NET} $CAPTURE --set stream.midstream-policy=pass-flow --set stream.memcap-policy=pass-flow --set stream.reassembly.memcap-policy=pass-flow
+```
+
+Then `sudo systemctl daemon-reload && sudo systemctl restart swirlgate-suricata.service`. That restart is itself
+the last one that cuts the open connections. Remove the drop-in after you upgrade. Whether your Suricata version
+accepts these keys: `suricata -T -c /etc/suricata/suricata.yaml --set stream.midstream-policy=pass-flow` ends
+with "configuration provided was successfully loaded".
+
+To see which options the running Suricata was started with: `sudo tr '\0' ' ' < /proc/$(systemctl show -p MainPID --value swirlgate-suricata.service)/cmdline; echo`
+(the unit's own `ExecStart` only reads `$CAPTURE $EXCEPTIONS`; the values are in
+`cat /run/swirlgate/suricata.env`, which is also what the next start will use).
+
+### What `HOME_NET` is on a box, and that a rule reload keeps it
+
+A rule such as `$HOME_NET any -> $EXTERNAL_NET any` is written against two variables. On a swirlgate box
+`HOME_NET` is the subnets of the box's own inside networks (every network with a static address and no gateway,
+listed under `networks` or not), and `EXTERNAL_NET` is everything else (`!$HOME_NET`). A private address that is
+none of your networks, such as another site behind a VPN or the subnet of a router in front of the box, is
+therefore *external* to Suricata, as it is to the firewall.
+
+swirlgate writes these variables, with every other address and port variable Suricata's own rules use
+(`$HTTP_SERVERS`, `$DNS_SERVERS`, `$HTTP_PORTS`, …), into the `vars:` section of
+`/run/swirlgate/suricata.yaml`. Suricata reads that file when it starts and again when it reloads the rules
+(`systemctl reload swirlgate-suricata.service`, which the nightly update, a change of `drop`, `disable`, `enable`
+or `sources` and `swirlgate suricata-update` do), so the rules judge the same traffic after a reload as after a
+restart. To read what Suricata will load, without asking the running process:
+`suricata --dump-config -c /etc/suricata/suricata.yaml --include /run/swirlgate/suricata.yaml | grep -E 'HOME_NET|EXTERNAL_NET'`.
+The unit also still passes `HOME_NET` on its command line, with the same value.
+
+**The version before this one** gave `HOME_NET` on the command line only. Measured on a box, the first reload of
+the rules after a start replaced it with the three private ranges (`192.168.0.0/16`, `10.0.0.0/8`,
+`172.16.0.0/12`) of Debian's own file, until the next restart: a rule that needs the destination to be
+`$EXTERNAL_NET` then no longer matched a flow to a private address that is not one of your networks, and a rule
+that needs the source to be outside `$HOME_NET` no longer matched one from there. Traffic to and from public
+addresses was judged as before, and so was every rule that does not name the variables. A box whose traffic
+stays between its own networks and the internet is not affected in practice. Until you upgrade, restart after
+a reload that matters to you (`sudo systemctl restart swirlgate-suricata.service`; in ips mode that lets the
+connections open at that moment pass uninspected, see above).
+
+### See the numbers
+
+- **Suricata page**, in ips mode: *Packets in the path* gives the packets passed and dropped since Suricata
+  started, the dropped packets and the alerts a rule blocked in the last minute, and a note after a restart (the
+  counters then start from zero). Nothing is shown in ids mode, or when Suricata's statistics carry no `ips`
+  block.
+- **The Suricata page** also shows why packets were dropped, in plain words: *dropped by a rule*, *the rest of
+  a flow a rule dropped*, *flows picked up midstream*, *invalid packets*, *memory limits* and *other*. A rule
+  drops the packet it matched, and Suricata then drops the rest of that flow without an alert for each packet;
+  those later packets are counted with the rule, not as a problem. The *midstream* row counts flows whose start
+  Suricata did not see; with the settings this version starts Suricata with
+  ([What a restart of Suricata does to open connections](#what-a-restart-of-suricata-does-to-open-connections))
+  it stays at zero, and a number there means Suricata still runs without them (it has not been restarted since
+  the upgrade) or something else sets its own. The rest of a dropped flow is shared among the reasons that
+  started dropped flows, in proportion, so the rows add up to the dropped packets.
+- **`swirlgate doctor`**: the `suricata-ips` line carries the same numbers. It is a **warning** when more than
+  1% of the packets of the last minute (at least 1000 of them) were dropped inline for a reason that is not
+  your own rules (everything but the first two rows above), and it names the groups. One packet in a hundred
+  lost is what a voice call or a VPN tunnel starts to notice, and below a thousand packets a minute a single
+  odd connection would decide the share. It is never a failure. A Suricata that does not report the reasons
+  (before 7.0) gives only the alerts a rule blocked to subtract: the rest of a flow a rule dropped is then
+  counted against you, and the line says the share is an estimate.
+- **MCP**: the `alerts` tool's `suricata.inline` object has the same numbers for an agent, and
+  `dropped_by_reason` (and the same inside `interval`) when Suricata reports the reasons.
+- **On the box**, to check them against the source: `sudo swirlgate suricata-stats` prints the newest three
+  statistics records (time, uptime, packets passed and dropped), the reasons of the newest one that are not zero
+  (Suricata's own names: `rules`, `flow_drop`, `stream_midstream`, ...) and how many alerts a rule blocked. It reads
+  the end of `/var/log/suricata/eve.json` itself; the box has no `jq`.
+
+The numbers are read from the once-a-minute statistics record, so they lag by up to a minute. The record is
+written every 60 seconds (`stats: interval: 60` in the rendered include); that is also all the statistics add to
+the log in ips mode, a record of a few kilobytes a minute.
+
+### An application breaks after switching to ips
+
+1. **Look at the counter** on the Suricata page, with the application failing. If *dropped* climbs while it
+   fails, the stream engine is dropping its packets; if it does not move, look elsewhere (the
+   [firewall](firewall.md) and DNS first).
+2. **Switch that network back to ids** (the mode radio, then Apply) and try again. If the problem goes, ips was
+   the cause. Going back keeps your lists.
+3. **Look at which flows.** A tool with the connection's address and a packet capture on the box
+   (`tcpdump -ni <device> host <address>`, after `sudo apt install tcpdump`: the box does not ship it) shows the packets that never come out the other side.
+4. **Then, and only then, the settings.** The usual causes, each a change to Suricata's own configuration that
+   you would make deliberately and read the documentation for first: connections that start before the queue is
+   in place (let them end, or restart the application), checksum offload on a NIC making valid packets look
+   invalid (swirlgate turns TCP segmentation offload off on its ports; checksum offload is a NIC setting, see
+   `ethtool -k <device>`, after `sudo apt install ethtool`), a stream or flow memory limit that is too small for the number of connections (the
+   `memcap` values and `swirlgate-suricata` in the journal say so). Do not loosen the checks as a first
+   step: an engine that stops judging packets invalid is an ips that no longer inspects what it was put there
+   to inspect.
 
 ## Sources: which rulesets are pulled in
 
@@ -162,11 +323,12 @@ WARN  suricata-sources  et/pro needs a secret code that is not stored: those rul
 
 ## Turning off noisy rules
 
-Most alerts on a home network come from a few rules that are not about attacks: Suricata's own
+Most alerts on a typical network come from a few rules that are not about attacks: Suricata's own
 protocol checks (`SURICATA …`, e.g. *TCP option invalid length*) and ET's INFO and HUNTING rules,
 which say what a device does — it uses Telegram, it looks up its own address. The Suricata page lists
 the last 24 hours **by rule**, smallest rule number (SID) first: the number, the rule, what kind it
-is, its severity, how many alerts and the latest.
+is, its severity, how many alerts and the latest. The table is read from the add-on summary that a timer writes once
+a minute, like the Status card, so it can lag the live counters by up to a minute.
 
 **Turn off** puts the rule's number in `disable`
 (below) as a staged change and the rule moves to **Turned-off rules** — the same table, closed until
@@ -222,7 +384,9 @@ can still save its page, and a box whose memory cannot be read is not refused.
 Two refusals keep the lists consistent: a rule that is turned off cannot be marked Drop (turn it back
 on first), and a rule marked Drop cannot be turned off (set it back to alert only first) — the config
 would name the same rule in `drop` and `disable`, which it refuses anyway. While the mode is IPS and
-nothing is marked Drop, the page says *nothing is blocked yet*: that is not a fault, only a reminder.
+nothing is marked Drop, the page says *nothing is blocked yet* and *No rule drops anything yet*: that is not a
+fault, only a reminder that the Drop list is empty. In ips mode the page also has *Packets in the path*
+([What ips mode drops](#what-ips-mode-drops)).
 Going back is the same radio: IDS takes the queue chain away on the next apply and keeps the lists.
 
 Viewers see the mode as one line (*Mode: IDS, alert only* / *Mode: IPS, in the path*) and the lists
@@ -288,8 +452,8 @@ a copy of the traffic costs far less than a verdict on it.
 
 | path | what |
 |---|---|
-| `/run/swirlgate/suricata.yaml` | swirlgate's include: the capture (af-packet in ids, nfq in ips), the rule files, the eve-log |
-| `/run/swirlgate/suricata.env` | `HOME_NET` (the listed networks' subnets, through `--set`) and `$CAPTURE` (`--af-packet`, or one `-q` per queue) |
+| `/run/swirlgate/suricata.yaml` | swirlgate's include: the capture (af-packet in ids, nfq in ips), the rule files, the eve-log, the address and port variables (`HOME_NET` among them) |
+| `/run/swirlgate/suricata.env` | `HOME_NET` (the inside networks' subnets, through `--set`; the include holds the same value) and `$CAPTURE` (`--af-packet`, or one `-q` per queue) and, in ips mode, `$EXCEPTIONS` (the `--set` options above) |
 | `/etc/swirlgate/suricata.local.rules` | your rules; swirlgate creates the empty file and never writes it |
 | `/etc/suricata/drop.conf`, `disable.conf`, `enable.conf` | the tuning lists, read by `suricata-update` when it builds `suricata.rules`; swirlgate writes them only when `[suricata]` names the list |
 | `/run/swirlgate/suricata-sources.list` | the sources to enable, one name per line; written only when `[suricata]` names `sources`, read by `/usr/lib/swirlgate/suricata-sources` |

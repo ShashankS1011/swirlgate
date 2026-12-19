@@ -1,4 +1,5 @@
-# Suricata as swirlgate drives it: Debian's suricata.yaml + swirlgate's include + HOME_NET via --set.
+# Suricata as swirlgate drives it: Debian's suricata.yaml + swirlgate's include (which also holds the address
+# variables, because a rule reload re-reads the include but not the command line) + HOME_NET via --set.
 # Debian's own suricata.service is masked by the add-on install (it would sniff eth0 with defaults).
 [Unit]
 Description=swirlgate: Suricata (ids: AF_PACKET copy, ips: NFQUEUE on the forward path)
@@ -14,8 +15,9 @@ ExecStartPre=/usr/bin/touch /etc/swirlgate/suricata.local.rules
 # Suricata refuse to start ("pid file exists but appears stale").
 ExecStartPre=/bin/rm -f /run/swirlgate-suricata.pid
 # $CAPTURE, not ${CAPTURE}: systemd splits an unquoted $VAR on spaces, so "CAPTURE=-q 0 -q 1" becomes
-# two arguments. ${CAPTURE} would be one argument holding a space and suricata would refuse it.
-ExecStart=/usr/bin/suricata -c /etc/suricata/suricata.yaml --include /run/swirlgate/suricata.yaml --set vars.address-groups.HOME_NET=${HOME_NET} $CAPTURE
+# two arguments. ${CAPTURE} would be one argument holding a space and suricata would refuse it. $EXCEPTIONS
+# is empty in ids mode.
+ExecStart=/usr/bin/suricata -c /etc/suricata/suricata.yaml --include /run/swirlgate/suricata.yaml --set vars.address-groups.HOME_NET=${HOME_NET} $CAPTURE $EXCEPTIONS
 ExecReload=/bin/kill -USR2 $MAINPID
 Restart=on-failure
 RestartSec=10

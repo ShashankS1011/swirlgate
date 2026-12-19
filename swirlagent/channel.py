@@ -262,6 +262,30 @@ def _post(url: str, pin: Pin, path: str, body: bytes, headers: dict[str, str]) -
         conn.close()
 
 
+REFUSAL_TEXT_MAX = 200
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def refusal_text(status: int, data: bytes) -> str:
+    """The first meaningful line of a client-error answer's short plain-text body, for the message that says what the
+    firewall answered (a console that refuses the name the agent reached it by says what to do in its body). The body is
+    the peer's text: control characters are removed and the line is cut; a body that looks like HTML, a long one or one
+    that is not text says nothing."""
+    if not 400 <= status < 500 or not data or len(data) > 2048 or b"\0" in data:
+        return ""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    if re.search(r"<\s*(!doctype|html|head|body|title|h1|p|div|pre)\b", text, re.I):
+        return ""
+    for line in text.splitlines():
+        line = _CONTROL.sub("", line).strip()
+        if any(c.isalnum() for c in line) and not line.startswith(str(status)):    # (a line that only echoes the status)
+            return line[:REFUSAL_TEXT_MAX]
+    return ""
+
+
 def pair_request(url: str, fingerprint: str, payload: dict) -> tuple[int, dict]:
     """POST /brain/pair, pinned to `fingerprint`. The answer's status and its JSON object ({} when it has none)."""
     status, data = _post(url, Pin(key=fingerprint), "/brain/pair", json.dumps(payload).encode(), {})
@@ -301,12 +325,15 @@ class Channel:
         except ValueError:
             answer = None
         if not isinstance(answer, dict):
-            raise ChannelDown(f"the firewall answered HTTP {status} and no JSON-RPC message")
+            raise ChannelDown(f"the firewall answered HTTP {status}"
+                              + (f" ({refusal_text(status, data)})" if refusal_text(status, data) else "")
+                              + " and no JSON-RPC message")
         if "error" in answer:
             err = answer["error"] if isinstance(answer["error"], dict) else {}
             raise ToolRefused(str(err.get("message", "refused"))[:300], refusal_reason(err), refusal_mode(err))
         if status >= 400 or not isinstance(answer.get("result"), dict):
-            raise ChannelDown(f"the firewall answered HTTP {status}")
+            hint = refusal_text(status, data)
+            raise ChannelDown(f"the firewall answered HTTP {status}" + (f" ({hint})" if hint else ""))
         return answer["result"]
 
     def call(self, tool: str, args: dict | None = None) -> dict:

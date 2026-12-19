@@ -1,5 +1,5 @@
 """swirlgate/web/static/updates-watch.js, run under node with a fake document, fetch and timers: the page keeps
-asking while the console is away, reloads only when a fresh copy of the page says `idle`, and does nothing on a
+asking the state endpoint while the console is away, reloads only when it says `idle`, and does nothing on a
 page that is not following a run. Skipped without node (the page's markup is tested in test_web_updates.py)."""
 import json
 import shutil
@@ -32,8 +32,7 @@ sandbox.fetch = (url, opts) => {
   if (step === "refused") return Promise.reject(new TypeError("Failed to fetch"));
   if (step === "redirect") return Promise.resolve({type: "opaqueredirect", ok: false});
   if (step === "500") return Promise.resolve({type: "basic", ok: false});
-  const body = '<head><meta name="swirlgate-upgrade" content="' + step + '"></head>';
-  return Promise.resolve({type: "basic", ok: true, text: () => Promise.resolve(body)});
+  return Promise.resolve({type: "basic", ok: true, json: () => Promise.resolve({state: step})});
 };
 require("vm").runInNewContext(script, sandbox);
 (async () => {
@@ -59,7 +58,12 @@ def test_it_keeps_asking_through_a_restart_and_reloads_when_the_page_says_idle()
     assert out["fetches"] == 6 and out["reloads"] == 1
     assert out["texts"][1] == "console is restarting" and out["texts"][2] == "console is restarting"
     assert out["texts"][3] == "running now" and out["texts"][4] == "running now"      # back, still running
-    assert out["urls"][0] == ["/updates", "same-origin", "no-store", "manual"]
+    assert out["urls"][0] == ["/updates/state", "same-origin", "no-store", "manual"]
+
+
+def test_an_answer_that_is_not_a_state_is_not_the_end():
+    out = drive(["", "running"])
+    assert out["reloads"] == 0 and out["fetches"] == 2
 
 
 def test_unknown_is_not_the_end_of_the_run():

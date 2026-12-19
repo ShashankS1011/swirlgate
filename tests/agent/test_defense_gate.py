@@ -65,13 +65,14 @@ def test_a_kind_the_firewall_does_not_list_now_is_not_done():
     assert d[0].go and d[1].why == "isolate_device is not granted to the brain right now"
 
 
-def test_listed_names_reads_the_tools_and_is_empty_when_the_firewall_is_down():
-    assert defense.listed_names(Chan(listed=("block_ip", "alerts"))) == {"block_ip", "alerts"}
+def test_listed_to_act_reads_the_tools_and_raises_when_the_firewall_is_down():
+    assert defense.listed_to_act(Chan(listed=("block_ip", "alerts"))) == {"block_ip", "alerts"}
 
     class Down(Chan):
         def tools(self):
             raise ChannelDown("no route")
-    assert defense.listed_names(Down()) == set()
+    with pytest.raises(ChannelDown):
+        defense.listed_to_act(Down())
 
 
 # --- the agent-side checks --------------------------------------------------------------------------------

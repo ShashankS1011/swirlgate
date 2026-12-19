@@ -132,8 +132,8 @@
   "title": "General",
   "w": 1280,
   "h": {
-   "light": 1145,
-   "dark": 1145
+   "light": 1086,
+   "dark": 1086
   },
   "links": [
    {
@@ -364,8 +364,8 @@
   "title": "Zones & forwarding",
   "w": 1280,
   "h": {
-   "light": 1395,
-   "dark": 1395
+   "light": 1514,
+   "dark": 1514
   },
   "links": [
    {
@@ -544,8 +544,8 @@
   "title": "Networks",
   "w": 1280,
   "h": {
-   "light": 1147,
-   "dark": 1147
+   "light": 860,
+   "dark": 860
   },
   "links": [
    {
@@ -1533,8 +1533,8 @@
   "title": "Security",
   "w": 1280,
   "h": {
-   "light": 1445,
-   "dark": 1445
+   "light": 1478,
+   "dark": 1478
   },
   "links": [
    {
@@ -1765,8 +1765,8 @@
   "title": "Updates",
   "w": 1280,
   "h": {
-   "light": 1031,
-   "dark": 1031
+   "light": 1029,
+   "dark": 1029
   },
   "links": [
    {
@@ -2693,8 +2693,8 @@
   "title": "Backup",
   "w": 1280,
   "h": {
-   "light": 921,
-   "dark": 921
+   "light": 898,
+   "dark": 898
   },
   "links": [
    {
@@ -2925,8 +2925,8 @@
   "title": "Notifications",
   "w": 1280,
   "h": {
-   "light": 1172,
-   "dark": 1172
+   "light": 1197,
+   "dark": 1197
   },
   "links": [
    {
@@ -3157,8 +3157,8 @@
   "title": "Certificate",
   "w": 1280,
   "h": {
-   "light": 2145,
-   "dark": 2145
+   "light": 2294,
+   "dark": 2294
   },
   "links": [
    {
@@ -3389,8 +3389,8 @@
   "title": "Audit",
   "w": 1280,
   "h": {
-   "light": 1256,
-   "dark": 1317
+   "light": 1317,
+   "dark": 1441
   },
   "links": [
    {
@@ -4521,8 +4521,8 @@
   "title": "Actions",
   "w": 1280,
   "h": {
-   "light": 2074,
-   "dark": 2074
+   "light": 1989,
+   "dark": 1989
   },
   "links": [
    {
@@ -4701,8 +4701,8 @@
   "title": "Ports",
   "w": 1280,
   "h": {
-   "light": 1760,
-   "dark": 1760
+   "light": 1372,
+   "dark": 1372
   },
   "links": [
    {
@@ -4920,8 +4920,8 @@
   "title": "DNS",
   "w": 1280,
   "h": {
-   "light": 1509,
-   "dark": 1509
+   "light": 1450,
+   "dark": 1450
   },
   "links": [
    {
@@ -5139,8 +5139,8 @@
   "title": "DHCP",
   "w": 1280,
   "h": {
-   "light": 1673,
-   "dark": 1673
+   "light": 1737,
+   "dark": 1737
   },
   "links": [
    {
@@ -5796,8 +5796,8 @@
   "title": "Adblock (DNS blocklist)",
   "w": 1280,
   "h": {
-   "light": 1702,
-   "dark": 1702
+   "light": 1679,
+   "dark": 1679
   },
   "links": [
    {
@@ -6234,8 +6234,8 @@
   "title": "IPv6",
   "w": 1280,
   "h": {
-   "light": 1251,
-   "dark": 1251
+   "light": 1161,
+   "dark": 1161
   },
   "links": [
    {
@@ -6453,8 +6453,8 @@
   "title": "WireGuard",
   "w": 1280,
   "h": {
-   "light": 949,
-   "dark": 949
+   "light": 948,
+   "dark": 948
   },
   "links": [
    {
@@ -6672,8 +6672,8 @@
   "title": "Suricata",
   "w": 1280,
   "h": {
-   "light": 1891,
-   "dark": 1891
+   "light": 1851,
+   "dark": 1851
   },
   "links": [
    {
@@ -6839,8 +6839,8 @@
   "title": "Zeek",
   "w": 1280,
   "h": {
-   "light": 1492,
-   "dark": 1492
+   "light": 1474,
+   "dark": 1474
   },
   "links": [
    {
@@ -7006,8 +7006,8 @@
   "title": "CrowdSec",
   "w": 1280,
   "h": {
-   "light": 3876,
-   "dark": 3876
+   "light": 3835,
+   "dark": 3835
   },
   "links": [
    {
@@ -7340,8 +7340,8 @@
   "title": "Brain",
   "w": 1280,
   "h": {
-   "light": 3701,
-   "dark": 3701
+   "light": 4402,
+   "dark": 4402
   },
   "links": [
    {

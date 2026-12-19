@@ -6,10 +6,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 
 
-def test_the_issue_path_unit_watches_the_config_and_the_setup_code():
+def test_the_issue_path_unit_watches_the_config_the_setup_code_and_the_state_file():
     text = (REPO / "packaging/systemd/swirlgate-issue.path").read_text()
     assert "PathChanged=/etc/swirlgate/swirlgate.toml" in text
     assert "PathChanged=/var/lib/swirlgate/console/setup-code" in text
+    assert "PathChanged=/var/lib/swirlgate/state.json" in text
     assert "Unit=swirlgate-issue.service" in text and "WantedBy=multi-user.target" in text
 
 
@@ -22,3 +23,11 @@ def test_postinst_enables_and_starts_it_and_a_remove_disables_it():
 def test_the_setup_code_file_is_the_one_the_unit_watches():
     from swirlgate import setup_code
     assert setup_code.FILENAME == "setup-code"
+
+
+def test_every_file_the_screen_reads_for_its_text_is_one_the_unit_watches():
+    """The renderer reads the state file for the line about a boot that did not run the configuration."""
+    script = (REPO / "packaging/lib/issue").read_text()
+    path_unit = (REPO / "packaging/systemd/swirlgate-issue.path").read_text()
+    state = "/var/lib/swirlgate/state.json"
+    assert state in script and f"PathChanged={state}" in path_unit

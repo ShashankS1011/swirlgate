@@ -223,7 +223,7 @@ def test_the_permissions_form_lists_ten_groups_in_three_modes_with_the_proposal_
     assert re.search(r'name="g_management_health" value="on" checked', page)
     assert not re.search(r'name="g_management_devices" value="on" checked', page)
     assert re.search(r'name="g_defense_isolate" value="on" checked', page)
-    assert page.count("household data") == 3 + 1                         # three rows and the sentence above them
+    assert page.count("activity data") == 3 + 1                         # three rows and the sentence above them
     assert "Stage the permissions" in page
 
 
@@ -344,3 +344,36 @@ def test_the_key_pin_survives_a_renewal_with_the_same_key_and_changes_with_a_new
     assert admin.get("/brain").text.count(first) == 1                      # a new certificate, the same pin
     again = write_cert(console)                                            # a new key
     assert again != first and again in admin.get("/brain").text
+
+
+def test_the_staged_diff_of_the_direct_link_holds_only_the_new_pieces(bare):
+    """The new zone is written like the zone before it; a line diff must not show its lines under that zone's
+    name, as if an untouched section had gained keys."""
+    admin, csrf, stage, priv, running = bare
+    assert 'name = "lab"' in running.read_text()          # the zone the new one is written like
+    r = admin.post("/brain/link", data={"csrf": csrf, "link": "direct", "port": "usb0",
+                                        "box_address": "198.18.0.1/30", "brain_address": "198.18.0.2"},
+                   follow_redirects=False)
+    assert r.status_code == 303, r.text
+    diff = stage.diff()
+    assert [x for x in diff if x.startswith("-") and not x.startswith("---")] == []
+    added = [x[1:] for x in diff if x.startswith("+") and not x.startswith("+++")]
+    new_pieces = {"", "[[network]]", 'name = "brain"', "ports = [", '    "usb0",', "]", 'zone = "brain"',
+                  'proto = "static"', 'address = "198.18.0.1/30"', "[[zone]]", 'input = "reject"',
+                  'output = "accept"', 'forward = "reject"', "masquerade = false", "force_dns = false",
+                  "[brain]", 'link = "direct"', 'network = "brain"', 'address = "198.18.0.2"'}
+    assert set(added) <= new_pieces and added.count("[[network]]") == 1 and added.count("[[zone]]") == 1
+    # every added zone line sits in the brain zone's own block: the diff names no other zone as its context
+    zone_at = diff.index("+[[zone]]")
+    assert diff[zone_at + 1] == '+name = "brain"'
+    for at, line in enumerate(diff):
+        if line == ' name = "lab"':
+            assert not diff[at + 1].startswith("+"), diff[at - 2:at + 4]
+
+
+def test_a_default_the_admin_wrote_stays_in_the_written_config():
+    text = '[[zone]]\nname = "lab"\ninput = "reject"\noutput = "accept"\n'
+    cfg, errors = config.loads(text)
+    out = config.dumps(cfg)
+    assert 'input = "reject"' in out and 'output = "accept"' in out
+    assert config.dumps(config.loads(out)[0]) == out

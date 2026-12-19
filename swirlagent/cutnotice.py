@@ -16,7 +16,7 @@ sources) is no message: what is cut first is the least severe and the outside no
 from __future__ import annotations
 
 from . import log, notices
-from .signals import _inside, _int, _ip, _rows, _suricata
+from .signals import _inside, _int, _ip, _rows, _suricata, _info_sids, informational
 
 QUIET_S = 1800
 AGAIN_S = 3600
@@ -58,12 +58,16 @@ def hosts_seen(suri: dict) -> tuple[list[str], int]:
         a = _ip(a)
         if a and a not in seen:
             seen.append(a)
+    weak = _info_sids(suri)
     for e in _rows(suri, "sources"):
         a = _ip(e.get("src"))
-        if a and e.get("inside") is True and isinstance(e.get("severe"), list) and e["severe"] and a not in seen:
+        # (a source whose only severe rules are of a weak class is not a host with severe alerts)
+        severe = [v for v in e["severe"] if not isinstance(v, dict) or _int(v.get("sid")) not in weak] \
+            if isinstance(e.get("severe"), list) else []
+        if a and e.get("inside") is True and severe and a not in seen:
             seen.append(a)
     for r in _rows(suri, "by_sid"):
-        if r.get("severity") != 1:
+        if r.get("severity") != 1 or informational(r):       # a weak class is no severe alert on its priority alone
             continue
         for key in ("top_src", "top_dst"):
             for e in r.get(key) or []:

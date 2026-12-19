@@ -11,6 +11,47 @@ cfg, _ = config.load(Path("/etc/swirlgate/swirlgate.toml"))
 net = cfg.network("lan") or cfg.network("mgmt")
 print(net.device if net else "")' 2>/dev/null)
 [ -n "$port" ] && [ -e /sys/class/net/$port ] || port=
+# A boot that could not read /etc/swirlgate/swirlgate.toml says what it runs instead (state.json `boot_fallback`):
+# the device of a management-only network, and one line for the screen with where that network came from.
+fb=$(python3 -c 'import json, time
+try:
+    st = json.load(open("/var/lib/swirlgate/state.json"))
+    fb = st.get("boot_fallback") or {}
+    un = st.get("unsettled") or {}
+except (OSError, ValueError, AttributeError):
+    fb, un = {}, {}
+life = fb.get("lifeline") or {}
+ref = fb.get("refused") or []
+first = ref[0] if ref and isinstance(ref[0], dict) else {}
+why = " ".join(str(first.get("why") or "no reason recorded").split())[:90]
+which = "%s: %s" % (first.get("name"), why)
+print(life.get("device") or "")
+if life:
+    print("this boot runs a management network only: %s, taken from %s" % (life.get("where"), life.get("source")))
+elif fb.get("used"):
+    print("this boot runs the earlier configuration %s; the file in /etc cannot be read%s" % (fb["used"], "; newer ones were refused (%s)" % which if ref else ""))
+elif fb.get("refused"):
+    print("the configuration in /etc cannot be read and every way back was refused when it was activated (the newest, %s): this box is locked, only this screen answers (see /var/lib/swirlgate/state.json)" % which)
+elif fb:
+    print("the configuration in /etc cannot be read and none could be run instead: this box has no network")
+elif un:
+    why = " ".join(str(un.get("why") or "no reason recorded").split())[:160]
+    at = un.get("at")
+    # the add-ons are started by a unit a few seconds into the boot: until it is a minute old that is no news
+    if un.get("rest"):
+        if isinstance(at, int) and time.time() - at > 60:
+            print("the add-ons of the confirmed configuration were not started (sudo swirlgate doctor)")
+    elif un.get("repair"):
+        print("the confirmed configuration runs, but the file in /etc does not hold it: %s (sudo swirlgate doctor)" % why)
+    else:
+        print("this box does not run its confirmed configuration: %s (sudo swirlgate doctor)" % why)
+# a boot with no network at all (locked, or nothing to run): no address will ever be there to print
+if fb and not fb.get("used") and not life:
+    print("no-address")' 2>/dev/null)
+fbdev=$(printf '%s\n' "$fb" | sed -n 1p)
+fbline=$(printf '%s\n' "$fb" | sed -n 2p)
+noaddr=$(printf '%s\n' "$fb" | sed -n 3p)
+[ -n "$port" ] || { [ -n "$fbdev" ] && [ -e /sys/class/net/$fbdev ] && port=$fbdev; }
 fp=$(openssl x509 -in $C/tls.crt -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
 # the key's pin (SHA-256 of the SubjectPublicKeyInfo): what a brain's agent shows when it pairs. It stays the
 # same when the certificate is renewed with the same key.
@@ -24,11 +65,14 @@ mkdir -p /run/issue.d
 {
     # printf, not echo: dash's echo would turn agetty's \4 into a control character
     printf 'swirlgate %s\n' "$version"
-    if [ -n "$port" ]; then
+    if [ "$noaddr" = no-address ]; then
+        echo "  console      not reachable: this box has no network; sign in on this screen or the serial console"
+    elif [ -n "$port" ]; then
         printf '  console      https://\\4{%s}:8443   (on %s)\n' "$port" "$port"
     else
         printf '  console      https://\\4:8443\n'
     fi
+    [ -n "$fbline" ] && printf '  attention    %s\n' "$fbline"
     [ -n "$fp" ] && echo "  certificate  $fp"
     [ -n "$kp" ] && echo "  console key  $kp"
     [ -n "$code" ] && echo "  setup code   $code   (creates the first web console account)"

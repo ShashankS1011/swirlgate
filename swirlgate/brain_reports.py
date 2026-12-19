@@ -11,14 +11,14 @@ import re
 import sqlite3
 import time
 
-from swirlgate import audit, db
+from swirlgate import actions, audit, db
 
 KINDS = ("checkup", "incident", "digest", "note")
 SEVERITIES = ("info", "warn", "urgent")
 TITLE_MAX = 120
 BODY_MAX = 8000
 INCIDENT_MAX = 32
-INCIDENT_RE = re.compile(r"^[A-Za-z0-9-]{1,32}$")
+INCIDENT_RE = re.compile(r"^[A-Za-z0-9-]{1,32}\Z")
 KEEP = 200
 PER_HOUR = 30
 RESERVE = 10                 # beyond PER_HOUR, for an incident whose action ran or was refused
@@ -40,6 +40,12 @@ class ReportLimit(ReportError):
     """Refused only because the hourly cap (and its reserve) is full."""
 
 
+def _days(now: float) -> list[str]:
+    """The dates (UTC) an id's date may be: today and yesterday, and tomorrow, because a brain's ids carry the date on
+    its own clock, which in a zone ahead of UTC is already the next day for part of the evening."""
+    return [time.strftime("%Y%m%d", time.gmtime(now - d * 86400)) for d in (0, 1, -1)]
+
+
 SEQ_MARGIN = 100        # an id is noted only this far above the stored reports' counter (a brain cannot
 #                         push the day's sequence to 999999, nor write a settings row per made-up id)
 
@@ -48,7 +54,7 @@ def _plausible(conn: sqlite3.Connection, incident: str, now: float) -> bool:
     m = SEQ_RE.match(incident)
     if not m:
         return False
-    days = [time.strftime("%Y%m%d", time.gmtime(now - d * 86400)) for d in (0, 1)]
+    days = _days(now)
     if m.group(1) not in days:
         return False
     stored = _stored_seq(conn, days).get(m.group(1), 0)
@@ -109,11 +115,14 @@ def add(conn: sqlite3.Connection, *, kind, severity, title, body, incident=None,
         incident = ""
     elif not isinstance(incident, str) or (incident and not INCIDENT_RE.match(incident)):
         raise ReportError(f"incident: up to {INCIDENT_MAX} of A-Z a-z 0-9 and -")
-    used = conn.execute("SELECT COUNT(*) FROM brain_reports WHERE at > ?", (now - 3600,)).fetchone()[0]
+    # A report dated after now is of a clock that was set back since: it is not "in the last hour" (the cap still
+    # bounds a flood, whose reports are dated now).
+    used = conn.execute("SELECT COUNT(*) FROM brain_reports WHERE at > ? AND at <= ?",
+                        (now - 3600, now + actions.SLACK)).fetchone()[0]
     if used >= PER_HOUR and not (
             used < PER_HOUR + RESERVE and kind == "incident" and _acted_for(conn, incident, actor, now)
-            and conn.execute("SELECT COUNT(*) FROM brain_reports WHERE at > ? AND incident = ?",
-                             (now - 3600, incident)).fetchone()[0] < RESERVE_PER_INCIDENT):
+            and conn.execute("SELECT COUNT(*) FROM brain_reports WHERE at > ? AND at <= ? AND incident = ?",
+                             (now - 3600, now + actions.SLACK, incident)).fetchone()[0] < RESERVE_PER_INCIDENT):
         raise ReportLimit(f"at most {PER_HOUR} reports an hour: this one was not taken; fold what you have "
                           "into one report and try again later")
     cur = conn.execute("INSERT INTO brain_reports (at, actor, kind, severity, title, body, incident) "
@@ -136,7 +145,7 @@ def note_seq(conn: sqlite3.Connection, text, now: float | None = None) -> None:
     if not m:
         return
     now = time.time() if now is None else now
-    days = [time.strftime("%Y%m%d", time.gmtime(now - d * 86400)) for d in (0, 1)]
+    days = _days(now)
     day, n = m.group(1), int(m.group(2))
     if day not in days or not _plausible(conn, m.group(0).rstrip(":").strip(), now):
         return
@@ -160,7 +169,7 @@ def incident_seq(conn: sqlite3.Connection, now: float | None = None) -> dict:
     today and yesterday (UTC), as {"YYYYMMDD": n}. The brain's ids are YYYYMMDD-NNN; a brain whose incident
     book is new (state cleared, a reinstall) continues from here instead of handing out -001 again."""
     now = time.time() if now is None else now
-    days = [time.strftime("%Y%m%d", time.gmtime(now - d * 86400)) for d in (0, 1)]
+    days = _days(now)
     out = _stored_seq(conn, days)
     for day, n in _seq_seen(conn).items():          # the ids the brain used whose reports were refused too
         if day in days:
@@ -181,3 +190,20 @@ def _stored_seq(conn: sqlite3.Connection, days: list[str]) -> dict:
 
 def newest(conn: sqlite3.Connection, limit: int = SHOWN) -> list[sqlite3.Row]:
     return conn.execute("SELECT * FROM brain_reports ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+
+def listing(conn: sqlite3.Connection, limit: int = SHOWN, kind: str | None = None) -> list[sqlite3.Row]:
+    """The newest `limit` reports (of one kind), newest first."""
+    if kind is None:
+        return newest(conn, limit)
+    return conn.execute("SELECT * FROM brain_reports WHERE kind = ? ORDER BY id DESC LIMIT ?", (kind, limit)).fetchall()
+
+
+def one(conn: sqlite3.Connection, report_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM brain_reports WHERE id = ?", (report_id,)).fetchone()
+
+
+def plain(text: str) -> str:
+    """`text` for a terminal: the body is model output, and what the model could not put in a stored report
+    (control characters, escape sequences) must not reach a terminal through an older row either."""
+    return _CTRL.sub("", text)

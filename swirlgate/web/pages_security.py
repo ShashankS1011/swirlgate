@@ -1,13 +1,15 @@
 """The Security page: what `swirlgate doctor` says about this box, and the SSH keys that may log in.
 
 The checks need root (sshd -T, ss, the sudoers files), so they come from the root helper's read-only
-`doctor` verb. The keys are a config section ([[ssh_key]]), edited like every other section: staged
+`doctor` verb. A warning the owner has read and decided to keep can be accepted here (`doctor-accept`): it stays in the
+list, marked, with who and when, until it is withdrawn or what the check finds changes. The keys are a config section ([[ssh_key]]), edited like every other section: staged
 here, applied with the usual confirm window, rendered to /run/swirlgate/ssh/<user>.keys (see
 swirlgate/modules/ssh_keys.py). A console admin who adds a key gives that key a shell on the box: the
 page says so, and every change is in the audit log and the config history.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -49,7 +51,7 @@ def register(app: FastAPI) -> None:
         return {"checks": [], "error": (out or {}).get("error") or "the root helper did not answer"}
 
     def security_page(request: Request, session: users.Session, status_code: int = 200,
-                      error: str | None = None, form_key: str = ""):
+                      error: str | None = None, form_key: str = "", doctor_error: str | None = None):
         cfg, _ = stage.load()
         keys = []
         for i, k in enumerate(cfg.ssh_keys):
@@ -58,11 +60,33 @@ def register(app: FastAPI) -> None:
             except (sshkeys.SshKeyError, AttributeError, TypeError):
                 keys.append({"i": i, "user": k.user, "type": "?", "fingerprint": "invalid key", "comment": ""})
         return page(request, "security.html", session, status_code, doctor=checks(), keys=keys,
-                    accounts=login_users(app.state.sys_root), error=error, form_key=form_key)
+                    accounts=login_users(app.state.sys_root), error=error, form_key=form_key,
+                    doctor_error=doctor_error)
 
     @app.get("/security", response_class=HTMLResponse)
     def security_view(request: Request, session: users.Session = Depends(current)):
         return security_page(request, session)
+
+    def accepting(request: Request, session: users.Session, verb: str, body: dict):
+        """Accept or withdraw a warning through the root helper, which writes the list and the audit row (the
+        signed-in name is the row's actor). A refusal is the helper's own sentence."""
+        code, out = stage.priv(verb, input=json.dumps({**body, "actor": session.user.username}) + "\n")
+        if code or not isinstance(out, dict):
+            return security_page(request, session, 400, doctor_error=(out or {}).get("error")
+                                 or "the root helper did not answer")
+        return h["back"]("/security")
+
+    @app.post("/security/accept", dependencies=[Depends(check_origin)])
+    def warning_accept(request: Request, csrf: str = Form(""), check: str = Form(""), key: str = Form(""),
+                       reason: str = Form(""), session: users.Session = Depends(admin)):
+        h["check_csrf"](session, csrf)
+        return accepting(request, session, "doctor-accept", {"check": check, "key": key, "reason": reason})
+
+    @app.post("/security/withdraw", dependencies=[Depends(check_origin)])
+    def warning_withdraw(request: Request, csrf: str = Form(""), check: str = Form(""),
+                         session: users.Session = Depends(admin)):
+        h["check_csrf"](session, csrf)
+        return accepting(request, session, "doctor-withdraw", {"check": check})
 
     @app.post("/security/keys/add", dependencies=[Depends(check_origin)])
     def key_add(request: Request, csrf: str = Form(""), user: str = Form(""), key: str = Form(""),

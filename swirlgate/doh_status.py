@@ -61,3 +61,30 @@ def status(run: Callable[[list[str]], subprocess.CompletedProcess],
     if r.returncode != 0:
         return {"active": False, "answered": False, "ms": None, "error": "the DoH service is not running"}
     return {"active": True, **probe()}
+
+
+READY = "is ready - live servers:"
+WAITING = "waiting for at least one server to be reachable"
+
+
+def live_servers(run: Callable[[list[str]], subprocess.CompletedProcess]) -> int | None:
+    """How many of the configured servers the proxy says it can reach, read from its own log of this boot: what it
+    wrote last decides, and a restart of the unit starts the story again. None when the log says nothing yet or cannot
+    be read (not root, no journal). Nothing is sent to the network and no query is made."""
+    try:
+        r = run(["journalctl", "-u", "swirlgate-doh.service", "-b", "-n", "300", "--no-pager", "-o", "cat"])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r is None or r.returncode != 0:
+        return None
+    live = None
+    for line in r.stdout.splitlines():
+        if line.startswith(("Starting ", "Stopped ")):
+            live = None
+        elif WAITING in line:
+            live = 0
+        elif READY in line:
+            tail = line.split(READY, 1)[1].strip().split()
+            if tail and tail[0].isdigit():
+                live = int(tail[0])
+    return live

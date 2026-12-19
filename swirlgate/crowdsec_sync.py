@@ -3,7 +3,10 @@
 Run as root by the crowdsec module's reload: `python3 -m swirlgate.crowdsec_sync [--engine] [--bouncer]`
 (`--engine`: crowdsec's own files changed, restart the engine; `--bouncer`: the bouncer's did). Everything
 goes through `run(argv)`, so the order is tested without root, systemd or CrowdSec. `--hub [--no-reload]`
-does only the stock-whitelist step below, for the hub timer's and the engine's drop-ins.
+does only the stock-whitelist step below, for the hub timer's and the engine's drop-ins; `--bouncer-key`
+does only the bouncer's registration (`ensure_bouncer`, then a bouncer restart when it made a key and the
+section is on), for the add-on's install step, the package upgrade and every Apply that leaves [crowdsec] on
+but changes no CrowdSec file. A full sync runs that step too, before the bouncer is started or restarted.
 
 `console_management` is enforced by the bouncer's `origins` filter (modules/crowdsec.py, bouncer_text):
 CrowdSec 1.8 made `cscli console enable|disable console_management` a no-op. When the bouncer's file
@@ -29,8 +32,11 @@ tunnel, so `127.0.0.0/8` and `::1` are always in the `swirlgate` allowlist."""
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -43,12 +49,19 @@ STATE = DIR / "state.json"          # {"allow": [...], "community": "share|recei
 CAPI_CREDENTIALS = Path("/etc/crowdsec/online_api_credentials.yaml")
 ENGINE = "crowdsec.service"
 BOUNCER = "crowdsec-firewall-bouncer.service"
+BOUNCER_NAME = "swirlgate-firewall-bouncer"       # how the bouncer is known to the local API
+BOUNCER_YAML = Path("/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml")    # the vendor's file: holds the key
 TABLE = ["inet", "swirlgate_crowdsec"]
 ALLOWLIST = "swirlgate"
 STOCK_WHITELIST = "crowdsecurity/whitelists"      # every private address; kept out
 LOOPBACK = ("127.0.0.0/8", "::1")                  # the narrow part of it that stays allowed
 
 Run = Callable[[list[str]], subprocess.CompletedProcess]
+
+# What the local API hands out is a long token of base64 or URL-safe characters. Anything else in the
+# file's `api_key:` (nothing, the vendor's `${API_KEY}`, a hint in angle brackets) is a placeholder.
+KEY_RE = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
+KEY_LINE_RE = re.compile(r"^api_key:[ \t]*(.*?)[ \t]*$", re.M)
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
@@ -145,8 +158,101 @@ def hub(run: Run = _run, reload: bool = True) -> list[str]:
     return problems
 
 
+def file_key(path: Path) -> str | None:
+    """The bouncer file's `api_key:` when it is a real key; None for a missing file, no such line, an empty
+    value or a placeholder. Quotes around the value are not part of it."""
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    m = KEY_LINE_RE.search(text)
+    value = m.group(1).strip("\"'") if m else ""
+    return value if KEY_RE.fullmatch(value) else None
+
+
+def bouncer_names(run: Run) -> list[str] | None:
+    """The names of the bouncers the local API knows; None when cscli did not answer. (`cscli bouncers`
+    reads the engine's database, so it answers whether or not the engine runs.)"""
+    try:
+        r = run(["cscli", "bouncers", "list", "-o", "json"])
+    except FileNotFoundError:
+        return None
+    if r.returncode != 0:
+        return None
+    return [b["name"] for b in crowdsec_status.bouncers(crowdsec_status._json(r.stdout))]
+
+
+def registered(run: Run) -> bool | None:
+    """Whether the local API knows a bouncer named BOUNCER_NAME; None when cscli did not answer."""
+    names = bouncer_names(run)
+    return None if names is None else BOUNCER_NAME in names
+
+
+def _write_key(path: Path, key: str) -> None:
+    """Put `key` in the file's `api_key:` line (appended when there is none), keeping owner and mode; the
+    file is replaced whole, so a reader never sees half of it."""
+    text = path.read_text()
+    line = f"api_key: {key}"
+    new = KEY_LINE_RE.sub(lambda _m: line, text, count=1) if KEY_LINE_RE.search(text) else \
+        text + ("" if text.endswith("\n") or not text else "\n") + line + "\n"
+    st = path.stat()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".bouncer-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(new)
+        os.chmod(tmp, st.st_mode & 0o7777)
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except PermissionError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def ensure_bouncer(run: Run = _run, path: Path = BOUNCER_YAML, section_on: bool = True) -> tuple[bool, str | None]:
+    """Make sure the firewall bouncer is registered with the local API and its file holds the key.
+    Returns (the file was rewritten, a problem or None).
+
+    A file with a real key is left alone when the bouncer works or may work: its unit is active, or the API
+    lists our name, or it lists another bouncer (the vendor's own postinst registers one by itself under a
+    name of its own) while `section_on` is false and nothing runs the bouncer yet to prove the key wrong. So
+    a healthy box is never changed: no second registration, no new key on every Apply. It is made again when
+    the file has no real key, or has one that no registration backs while the section is on and the unit is
+    not running (the unit loops on "access forbidden"). A name the API lists whose key the file does not hold
+    is deleted and added under the same name (a key is shown once, so it cannot be read back). The key goes
+    from cscli's output into the file and nowhere else: not into an argument, a log or a message."""
+    if not path.is_file():
+        return False, f"{path} does not exist: the firewall bouncer package is not installed"
+    real_key = file_key(path) is not None
+    if real_key and _ok(run, ["systemctl", "is-active", "--quiet", BOUNCER]):
+        return False, None
+    names = bouncer_names(run)
+    if names is None:
+        return False, "could not read the CrowdSec bouncer list (cscli bouncers list); the bouncer was not started"
+    known = BOUNCER_NAME in names
+    if real_key and (known or (names and not section_on)):
+        return False, None
+    if known and not _ok(run, ["cscli", "--error", "bouncers", "delete", BOUNCER_NAME]):
+        return False, "could not replace the stale firewall bouncer registration; the bouncer was not started"
+    try:
+        r = run(["cscli", "--error", "bouncers", "add", BOUNCER_NAME, "-o", "raw"])
+    except FileNotFoundError:
+        return False, "cscli is not installed"
+    key = (r.stdout or "").strip()
+    if r.returncode != 0 or not KEY_RE.fullmatch(key):
+        return False, "registering the firewall bouncer with the CrowdSec local API failed; the bouncer was not started"
+    try:
+        _write_key(path, key)
+    except OSError as e:
+        return False, f"could not write the firewall bouncer's key to {path}: {e.strerror or 'error'}"
+    return True, None
+
+
 def sync(run: Run = _run, engine_changed: bool = False, bouncer_changed: bool = False, marker: Path = MARKER, state_file: Path = STATE,
-         credentials: Path = CAPI_CREDENTIALS, cache: Path | str = crowdsec_status.CAPI_CACHE) -> list[str]:
+         credentials: Path = CAPI_CREDENTIALS, cache: Path | str = crowdsec_status.CAPI_CACHE,
+         bouncer_yaml: Path = BOUNCER_YAML) -> list[str]:
     """Returns the problems, one line each; an empty list is success.
 
     `cache` is the file the status page's kept capi/console answer lives in: an Apply that restarts
@@ -186,13 +292,20 @@ def sync(run: Run = _run, engine_changed: bool = False, bouncer_changed: bool = 
         if not _ok(run, ["systemctl", "restart", ENGINE]):
             problems.append("crowdsec.service did not start (journalctl -u crowdsec)")
         crowdsec_status.clear_cache(cache)     # the page must show the state after the change
-    if bouncer_changed and existed:
-        # What the old filter let in goes; the restart pulls back what the new one takes.
-        for s in ("ban_v4", "ban_v6"):
-            _ok(run, ["nft", "flush", "set", *TABLE, s])
-    if bouncer_changed or not existed or not _ok(run, ["systemctl", "is-active", "--quiet", BOUNCER]):
-        if not _ok(run, ["systemctl", "restart", BOUNCER]):
-            problems.append("the firewall bouncer did not start (journalctl -u crowdsec-firewall-bouncer)")
+    # The bouncer is never started with a placeholder key: it would loop on "access forbidden" while the
+    # unit looks alive. A key that had to be made again is a changed file as far as the restart goes.
+    key_made, key_problem = ensure_bouncer(run, bouncer_yaml)
+    if key_problem:
+        problems.append(key_problem)
+    else:
+        bouncer_changed = bouncer_changed or key_made
+        if bouncer_changed and existed:
+            # What the old filter let in goes; the restart pulls back what the new one takes.
+            for s in ("ban_v4", "ban_v6"):
+                _ok(run, ["nft", "flush", "set", *TABLE, s])
+        if bouncer_changed or not existed or not _ok(run, ["systemctl", "is-active", "--quiet", BOUNCER]):
+            if not _ok(run, ["systemctl", "restart", BOUNCER]):
+                problems.append("the firewall bouncer did not start (journalctl -u crowdsec-firewall-bouncer)")
 
     want = set(state.get("allow", [])) | set(LOOPBACK)
     r = run(["cscli", "allowlists", "inspect", ALLOWLIST, "-o", "json"])
@@ -217,6 +330,17 @@ def main(argv: list[str] | None = None) -> int:
         for p in problems:
             print(p, file=sys.stderr)
         return 1 if problems else 0
+    if "--bouncer-key" in args:
+        made, problem = ensure_bouncer(_run, BOUNCER_YAML, MARKER.exists())
+        if problem:
+            print(problem, file=sys.stderr)
+            return 1
+        # A bouncer that is running (or looping on a refused key) takes the new key at a restart; with the
+        # section off nothing runs it, and the install step leaves it to the first Apply.
+        if made and MARKER.exists() and not _ok(_run, ["systemctl", "restart", BOUNCER]):
+            print("the firewall bouncer did not start (journalctl -u crowdsec-firewall-bouncer)", file=sys.stderr)
+            return 1
+        return 0
     problems = sync(engine_changed="--engine" in args, bouncer_changed="--bouncer" in args)
     for p in problems:
         print(p, file=sys.stderr)

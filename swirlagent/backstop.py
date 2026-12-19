@@ -178,7 +178,7 @@ def _act(dfn, channel, incident, mode: str, now: float, lease: dict | None, reas
         # again with defense's grants before anything is isolated
         lease = defense.host_tie(channel, host)
     incident.defense = True
-    listed = defense.listed_names(channel)
+    listed = defense.listed_to_act(channel)
     mac = defense.norm_mac(host) or (defense.norm_mac(lease.get("mac")) if isinstance(lease, dict) else None)
     if mac is None:
         # The tie was read before the mode was raised, when the mode's grants may not hold
@@ -235,7 +235,7 @@ def _act(dfn, channel, incident, mode: str, now: float, lease: dict | None, reas
                           rule=True)
         else:
             short = d.short or d.why
-            if before != "defense" and short in (defense.REFUSED_BY.format("tester"), defense.REFUSED_BY.format("protected")):
+            if before != "defense" and defense.firewall_spared({"why": short}) is not None:
                 # The agent could not tell (the firewall's mark missing, an older firewall): the firewall
                 # did. The rule raised defense for nothing: the mode goes back, and the incident is the spared kind
                 mode = _put_back(channel, incident, before, now, short)

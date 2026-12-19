@@ -9,12 +9,13 @@ What it keeps, and nothing more (no addresses: the card is a glance, the add-on'
 detail):
   suricata  alerts in the last 24 h by severity (hourly buckets) and by rule (sid, name, category,
             count: the Suricata page's table, where a noisy rule is turned off), the time of the
-            newest one, the capture's drop share between the last two stats records, rules loaded
+            newest one, the capture's drop share between the last two stats records, rules loaded;
+            in ips mode the inline counters of the newest stats record (see `inline`)
   zeek      connections in the last hour (per-minute buckets), local devices seen in 24 h, the
             size of its log directory, its processes running
   scans     not in the summary: per local originating address, over the last 10 minutes, what it
             did to other local hosts (distinct responders and ports, connections, failed ones), in
-            SCANS, root:swirlgate 0640: inside addresses are household data. See `scans()`
+            SCANS, root:swirlgate 0640: inside addresses are activity data. See `scans()`
   crowdsec  (only while [crowdsec] is in the running config and cscli is installed) the engine
             and the bouncer running, how many addresses are banned (from the community and its
             lists, by the Console, by this box), alerts in 24 h and the top scenario, how many lists.
@@ -61,6 +62,7 @@ DAY = 86400
 # connection failed when its state is one of FAILED_STATES and the responder sent no bytes (an RSTO that
 # carried data was a conversation). The caps bound the cursor file a full-port scan would otherwise fill:
 # past them the distinct counts are lower bounds and the origin says `capped`.
+SCAN_SLACK = 120             # seconds: a minute dated later than now by more is of a clock that was ahead
 SCAN_WINDOW = 600            # seconds: the sliding window, in whole minutes of conn.log's `ts`
 SCAN_FILE_ORIGINS = 50       # origins written to SCANS, the busiest first
 SCAN_TRACKED = 256           # origins kept in the cursor (the busiest)
@@ -137,10 +139,132 @@ def _running(comm: str, root: Path) -> int:
     return n
 
 
+# The inline counters. In ips mode Suricata's stats record carries `stats.ips`: packets the verdict accepted,
+# dropped (`blocked`), rejected and replaced. They count from Suricata's start and fall back to zero when it
+# restarts. A packet the stream engine drops by itself (invalid TCP state, ...) is `blocked` without any
+# alert, so the share of blocked packets is what tells an owner that ips breaks something no rule explains.
+IPS_KEYS = (("accepted", "a"), ("blocked", "b"), ("rejected", "r"), ("replaced", "p"))
+PENDING_MAX = 5000          # blocked-alert times kept between two stats records
+INLINE_FRESH = 900          # seconds: a sample older than this describes a Suricata that is no longer writing
+INLINE_WARN_PCT = 1.0       # share of packets dropped without a rule that the doctor calls a warning
+INLINE_MIN_PACKETS = 1000   # fewer packets than this in the interval say nothing about a share
+
+
+# `stats.ips.drop_reason` of Suricata 7: why each blocked packet was dropped. The names are Suricata's; a
+# reason this table does not know is counted as "other", so a newer Suricata cannot break the numbers.
+REASON_NAME = re.compile(r"[a-z_]{1,40}\Z")
+REASONS_MAX = 40            # names kept from one record; a record is not trusted to be small
+# What an owner's own rules caused. `flow_drop` is not a cause but a consequence: the packets that follow
+# the one that got its flow dropped, whatever dropped it; it is shared out by SHARES below.
+RULE_REASONS = ("rules", "threshold_detection_filter")
+GROUPS = {"midstream": ("stream_midstream",),
+          "invalid": ("decode_error", "defrag_error", "stream_error", "stream_urgent", "tunnel_packet_drop"),
+          "memory": ("defrag_memcap", "flow_memcap", "stream_memcap", "stream_reassembly", "applayer_memcap"),
+          "other": ("applayer_error", "nfq_error")}
+# The reasons that drop the whole flow after the packet they hit: the packets `flow_drop` counts belong to
+# these, in the proportion of the flows they started.
+FLOW_STARTERS = {"rule": ("rules",), "midstream": ("stream_midstream",),
+                 "invalid": ("stream_error", "stream_urgent"),
+                 "memory": ("stream_memcap", "stream_reassembly", "applayer_memcap"),
+                 "other": ("applayer_error",)}
+BREAKDOWN_KEYS = ("rule", "rule_flow", "midstream", "invalid", "memory", "other")
+
+
+def _whole(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _reasons(ips: dict) -> dict | None:
+    """The per-reason counters of one record, or None when the record has none (an older Suricata)."""
+    got = ips.get("drop_reason")
+    if not isinstance(got, dict):
+        return None
+    out: dict = {}
+    for name, n in got.items():
+        if len(out) >= REASONS_MAX:
+            break
+        if isinstance(name, str) and REASON_NAME.match(name) and _whole(n) is not None:
+            out[name] = n
+    return out
+
+
+def _ips_sample(t: float, s: dict, ips: dict) -> dict | None:
+    cur = {short: _whole(ips.get(name)) for name, short in IPS_KEYS}
+    if cur["a"] is None or cur["b"] is None:
+        return None
+    up = s.get("uptime")
+    cur["t"], cur["up"] = t, (float(up) if isinstance(up, (int, float)) and not isinstance(up, bool) and up >= 0 else None)
+    cur["d"] = _reasons(ips)
+    return cur
+
+
+def _ips_record(state: dict, run: dict, t: float, s: dict) -> None:
+    """Fold one stats record into the inline state. `run` carries what this call of `suricata` has seen so
+    far: the sample the previous call ended with (`base`), whether Suricata restarted since, and the blocked
+    alerts counted over that span."""
+    ips = s.get("ips")
+    sample = _ips_sample(t, s, ips) if isinstance(ips, dict) else None
+    pending = state.get("blk_pending", [])
+    if sample is None:                  # ids mode, stats without the inline block, an older Suricata: no zeros
+        for k in ("ips", "inline", "blk_pending", "blk_since"):
+            state.pop(k, None)
+        run["seen"] = False
+        return
+    last = state.get("ips")
+    if last is None:
+        restart = True
+    elif sample["up"] is not None and last.get("up") is not None:
+        restart = sample["up"] < last["up"]
+    else:
+        restart = any(sample[k] < last.get(k, 0) for _, k in IPS_KEYS)
+    if restart:
+        # Alerts written since Suricata started and before its first stats record belong to this run.
+        begin = t - (sample["up"] or 0.0)
+        since = sum(1 for x in pending if x >= begin - 2)
+        state["blk_since"] = run["rule"] = since
+        # With no earlier sample there is no interval: the counters may span days.
+        run["restarted"] = run["fresh"] = last is not None
+    else:
+        state["blk_since"] = state.get("blk_since", 0) + len(pending)
+        run["rule"] += len(pending)
+    state["blk_pending"] = []
+    state["ips"] = sample
+    run["seen"] = True
+
+
+def _inline(state: dict, run: dict) -> None:
+    cur, base = state["ips"], run["base"]
+    out = {"at": int(cur["t"]), "uptime_s": int(cur["up"]) if cur["up"] is not None else None,
+           "rule_blocked": state.get("blk_since", 0), "restarted": run["restarted"]}
+    out.update({name: cur[k] for name, k in IPS_KEYS})
+    if run["fresh"]:
+        # The counters are those since Suricata's start: they are the interval too.
+        span = cur["up"] if cur["up"] is not None else None
+        delta = {name: cur[k] or 0 for name, k in IPS_KEYS}
+    elif base is not None:
+        span = cur["t"] - base["t"]
+        delta = {name: (cur[k] or 0) - (base.get(k) or 0) for name, k in IPS_KEYS}
+    else:
+        span, delta = None, None
+    out["interval_s"] = int(span) if span is not None else None
+    out["interval"] = delta if span else None
+    out["interval_rule_blocked"] = run["rule"] if span else None
+    if cur.get("d") is not None:
+        out["drop_reasons"] = cur["d"]
+        if not span:
+            pass
+        elif run["fresh"]:
+            out["interval_drop_reasons"] = cur["d"]
+        elif base is not None and base.get("d") is not None:
+            out["interval_drop_reasons"] = {k: max(v - base["d"].get(k, 0), 0) for k, v in cur["d"].items()}
+    state["inline"] = out
+
+
 def suricata(state: dict, now: float, eve: Path = EVE, root: Path = Path("/")) -> dict:
     lines, state["cur"] = read_appended(eve, state.get("cur", {}))
     hours = {int(k): v for k, v in state.get("hours", {}).items()}
     rules = state.get("rules", {})
+    run = {"base": state.get("ips"), "restarted": False, "fresh": False, "rule": 0, "seen": None}
     for raw in lines:
         if b'"alert"' not in raw and b'"stats"' not in raw:
             continue
@@ -155,6 +279,8 @@ def suricata(state: dict, now: float, eve: Path = EVE, root: Path = Path("/")) -
             sev = min(max(int(al.get("severity") or 3), 1), 3)
             hours.setdefault(int(t // 3600), [0, 0, 0])[sev - 1] += 1
             state["last_alert"] = max(state.get("last_alert") or 0, t)
+            if al.get("action") == "blocked":
+                state["blk_pending"] = (state.get("blk_pending", []) + [t])[-PENDING_MAX:]
             if al.get("signature_id") is not None:
                 r = rules.setdefault(str(al["signature_id"]), {"hours": {}})
                 r.update(sig=str(al.get("signature") or "")[:200], cat=str(al.get("category") or "")[:100],
@@ -168,6 +294,9 @@ def suricata(state: dict, now: float, eve: Path = EVE, root: Path = Path("/")) -
             state["prev_stats"], state["stats"] = state.get("stats"), {
                 "packets": cap.get("kernel_packets"), "drops": cap.get("kernel_drops"),
                 "rules": engines[0].get("rules_loaded")}
+            _ips_record(state, run, _ts(ev.get("timestamp")) or now, s)
+    if run["seen"]:
+        _inline(state, run)
     hours = {h: v for h, v in hours.items() if h * 3600 > now - DAY}
     state["hours"] = hours
     for sid in list(rules):
@@ -185,9 +314,118 @@ def suricata(state: dict, now: float, eve: Path = EVE, root: Path = Path("/")) -
         seen = b["packets"] - a["packets"]
         if seen > 0:
             drop = round(100.0 * max(b["drops"] - a["drops"], 0) / seen, 2)
-    return {"running": _running("Suricata-Main", root) > 0, "alerts_24h": sum(sev),
-            "high": sev[0], "medium": sev[1], "low": sev[2], "last_alert": state.get("last_alert"),
-            "drop_pct": drop, "rules": b.get("rules"), "by_rule": by_rule}
+    out = {"running": _running("Suricata-Main", root) > 0, "alerts_24h": sum(sev),
+           "high": sev[0], "medium": sev[1], "low": sev[2], "last_alert": state.get("last_alert"),
+           "drop_pct": drop, "rules": b.get("rules"), "by_rule": by_rule}
+    if state.get("inline"):
+        out["inline"] = state["inline"]
+    return out
+
+
+def inline_view(sur: dict | None, now: float) -> dict | None:
+    """The inline numbers of a summary's suricata section, ready to show, or None when there are none (ids
+    mode, stats off, an older Suricata, or a sample too old to describe the box now). `since_pct` is the
+    share of dropped packets since Suricata started, `interval_pct` the share in the last interval, and
+    `unexplained_pct` that share without the alerts a rule blocked (a rule drop is an alert, so those are
+    the owner's own choice; the rest is the stream engine's)."""
+    raw = (sur or {}).get("inline")
+    if not isinstance(raw, dict) or _whole(raw.get("at")) is None or now - raw["at"] > INLINE_FRESH:
+        return None
+    nums = [_whole(raw.get(k)) for k, _ in IPS_KEYS]
+    if None in nums:
+        return None
+    out = dict(raw)
+    own = _breakdown(raw.get("drop_reasons"), raw["blocked"])
+    if own is not None:
+        out["breakdown"] = own
+    total = sum(nums)
+    out["since_pct"] = round(100.0 * raw["blocked"] / total, 2) if total else 0.0
+    out["since_total"] = total
+    iv = raw.get("interval")
+    ivn = [_whole(iv.get(k)) for k, _ in IPS_KEYS] if isinstance(iv, dict) else [None]
+    if None in ivn or not sum(ivn):
+        out["interval"] = None
+        out["interval_total"] = out["interval_pct"] = out["unexplained_pct"] = out["interval_per_min"] = None
+        return out
+    itotal = sum(ivn)
+    by_rule = _whole(raw.get("interval_rule_blocked")) or 0
+    out["interval_total"] = itotal
+    out["interval_pct"] = round(100.0 * iv["blocked"] / itotal, 2)
+    span = _whole(raw.get("interval_s"))
+    out["interval_per_min"] = round(iv["blocked"] * 60.0 / span, 1) if span else None
+    ivb = _breakdown(raw.get("interval_drop_reasons"), iv["blocked"])
+    if ivb is not None:
+        # Known reasons: what is not the owner's own rule (the packet a rule dropped and the rest of that flow).
+        out["interval_breakdown"] = ivb
+        out["unexplained_pct"] = round(100.0 * max(iv["blocked"] - ivb["rule"] - ivb["rule_flow"], 0) / itotal, 2)
+        out["unexplained_estimate"] = False
+    else:
+        # An older Suricata: only the alerts a rule blocked are known to be the owner's, so the rest of a flow
+        # that a rule dropped counts as unexplained. Labelled as an estimate wherever it is shown.
+        out["unexplained_pct"] = round(100.0 * max(iv["blocked"] - by_rule, 0) / itotal, 2)
+        out["unexplained_estimate"] = True
+    return out
+
+
+BREAKDOWN_WORDS = (("rule", "dropped by a rule"), ("rule_flow", "the rest of a flow a rule dropped"),
+                   ("midstream", "midstream"), ("invalid", "invalid"), ("memory", "memory limit"),
+                   ("other", "other"))
+
+
+def breakdown_text(b: dict | None, skip=("rule", "rule_flow")) -> str:
+    """The non-zero groups of a breakdown as `1213 midstream, 4 invalid`, for the doctor; the groups in `skip`
+    (the owner's own rules) are left out."""
+    if not isinstance(b, dict):
+        return ""
+    return ", ".join(f"{b[k]} {word}" for k, word in BREAKDOWN_WORDS if k not in skip and b.get(k))
+
+
+def _apportion(total: int, weights: dict[str, int]) -> dict[str, int]:
+    """Share `total` among the keys in proportion to their weights, in whole numbers that add up to `total`
+    (the largest remainders get the extra ones). Nobody is given a share when all weights are zero."""
+    whole = sum(weights.values())
+    if total <= 0 or whole <= 0:
+        return {k: 0 for k in weights}
+    out = {k: total * w // whole for k, w in weights.items()}
+    order = sorted(weights, key=lambda k: (-(total * weights[k] % whole), k))
+    for k in order[: total - sum(out.values())]:
+        out[k] += 1
+    return out
+
+
+def _breakdown(reasons, blocked) -> dict | None:
+    """Blocked packets in six plain groups: dropped by a rule, the rest of a flow a rule dropped, flows picked up
+    midstream, invalid packets, memory limits and everything else. None without per-reason counters. The packets
+    of `flow_drop` (the rest of a dropped flow) are shared among the reasons that started such flows, in
+    proportion; with none to share them with they stay in `other`. Packets the reasons do not add up to are
+    `other` too, so the groups always add up to `blocked`."""
+    if not isinstance(reasons, dict):
+        return None
+    n = lambda k: _whole(reasons.get(k)) or 0
+    started = {g: sum(n(k) for k in names) for g, names in FLOW_STARTERS.items()}
+    share = _apportion(n("flow_drop"), started)
+    out = {"rule": sum(n(k) for k in RULE_REASONS), "rule_flow": share["rule"]}
+    for g, names in GROUPS.items():
+        out[g] = sum(n(k) for k in names) + share[g]
+    if not any(started.values()):
+        out["other"] += n("flow_drop")
+    known = sum(out.values())
+    blocked = _whole(blocked) or 0
+    if blocked > known:
+        out["other"] += blocked - known
+    return {k: out[k] for k in BREAKDOWN_KEYS}
+
+
+def _dir_bytes(top: Path) -> int:
+    """The sizes of the files under `top`, links not followed (what `du --apparent-size` adds up)."""
+    size = 0
+    for dirpath, _, files in os.walk(top):
+        for name in files:
+            try:
+                size += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                pass
+    return size
 
 
 def zeek(state: dict, now: float, logs: Path = ZEEK_LOGS, root: Path = Path("/")) -> dict:
@@ -199,17 +437,19 @@ def zeek(state: dict, now: float, logs: Path = ZEEK_LOGS, root: Path = Path("/")
     # known_hosts.log alone undercounts: it logs a host once per day of its own store, so a device
     # seen at 23:00 is not logged again after midnight. So every connection a local host starts
     # (conn.log's local_orig, from networks.cfg) counts too.
-    seen = {h: float(t) for h, t in state.get("seen", {}).items()}
+    # Nothing was seen after now: a time of a clock that was ahead, kept as it came, would outlast its day and hold
+    # the entry (and any later "newest") in the future.
+    seen = {h: min(float(t), now) for h, t in state.get("seen", {}).items()}
 
     def saw(host, t) -> None:
         if host:
-            seen[host] = max(seen.get(host, 0.0), t or now)
+            seen[host] = max(seen.get(host, 0.0), min(t or now, now))
 
     lines, state["conn"] = read_appended(current / "conn.log", state.get("conn", {}))
     minutes = {int(k): v for k, v in state.get("minutes", {}).items()}
     if lines:
         minutes[int(now // 60)] = minutes.get(int(now // 60), 0) + len(lines)
-    scan = state.get("scan") if isinstance(state.get("scan"), dict) else {}
+    scan = _scan_unfuture(state.get("scan") if isinstance(state.get("scan"), dict) else {}, now)
     for raw in lines:
         if b'"local_orig":true' not in raw and b'"local_orig": true' not in raw:
             continue
@@ -232,13 +472,15 @@ def zeek(state: dict, now: float, logs: Path = ZEEK_LOGS, root: Path = Path("/")
     seen = {h: t for h, t in seen.items() if t > now - DAY}
     state["seen"] = seen                 # root-only cursor file; the summary carries the count only
     state.pop("hosts", None), state.pop("day", None)      # an older per-day form
-    size = 0
-    for dirpath, _, files in os.walk(logs):
-        for name in files:
-            try:
-                size += os.lstat(os.path.join(dirpath, name)).st_size
-            except OSError:
-                pass
+    size = _dir_bytes(logs)
+    try:
+        # Zeek's own layout: `logs/current` is a link to its spool, which os.walk does not follow, so the logs
+        # being written would not be counted (only the archived ones, a day at a time).
+        target = current.resolve()
+        if current.is_symlink() and target.is_dir() and logs.resolve() not in (target, *target.parents):
+            size += _dir_bytes(target)
+    except OSError:
+        pass
     return {"processes": _running("zeek", root), "connections_1h": sum(minutes.values()),
             "hosts_24h": len(seen), "log_bytes": size}
 
@@ -399,6 +641,22 @@ def known_addresses(root: Path = Path("/")) -> frozenset:
     return frozenset(a for a in out if a)
 
 
+def _scan_unfuture(scan: dict, now: float) -> dict:
+    """The memory of what an origin reached and when it was forgotten, less the minutes after now (written while the
+    clock was ahead): they are minutes that never were on this clock, and kept they would hold "first reached" back
+    for the hour the clock needs to catch up with them."""
+    limit = int((now + SCAN_SLACK) // 60)
+    for buckets in scan.values():
+        if not isinstance(buckets, dict):
+            continue
+        mem = buckets.get(SEEN)
+        if isinstance(mem, dict):
+            buckets[SEEN] = {r: m for r, m in mem.items() if not isinstance(m, int) or m <= limit}
+        if isinstance(buckets.get(LOST), int) and buckets[LOST] > limit:
+            del buckets[LOST]
+    return scan
+
+
 def _scan_trim(scan: dict, now: float, known: frozenset = frozenset()) -> dict:
     """Minutes that ended before the window drop, then origins with nothing left, then all but the
     SCAN_TRACKED busiest."""
@@ -409,7 +667,7 @@ def _scan_trim(scan: dict, now: float, known: frozenset = frozenset()) -> dict:
         if not isinstance(buckets, dict):
             continue
         keep = {m: b for m, b in buckets.items() if str(m).lstrip("-").isdigit() and isinstance(b, dict)
-                and (int(m) + 1) * 60 > now - SCAN_WINDOW}
+                and now - SCAN_WINDOW < (int(m) + 1) * 60 and int(m) * 60 <= now + SCAN_SLACK}
         mem = buckets.get(SEEN)
         mem = {r: m for r, m in mem.items() if isinstance(m, int) and m * 60 > hour} if isinstance(mem, dict) else {}
         lost = buckets.get(LOST)
@@ -497,6 +755,8 @@ def scans(state: dict, now: float, own: frozenset = frozenset(), protected: list
         conns = failed = 0
         capped = False
         per: dict[str, list] = {}
+        buckets = {m: b for m, b in buckets.items() if not str(m).lstrip("-").isdigit()
+                   or int(m) * 60 <= now + SCAN_SLACK}       # a minute of a clock that was ahead is no evidence
         for m, b in buckets.items():
             if not str(m).lstrip("-").isdigit():
                 continue

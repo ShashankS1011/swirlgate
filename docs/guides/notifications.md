@@ -38,11 +38,12 @@ other change: Apply, then Confirm) and see the status of each one: last success,
 many messages were suppressed. Viewers see the list without the forms.
 
 <div class="admonition note" markdown>
-<p class="admonition-title"><strong>Two steps: the channel, then its secret</strong></p>
+<p class="admonition-title"><strong>The channel and its secret in one form</strong></p>
 
-The form that adds a channel has no field for the secret. Add the channel, **Apply** and **Confirm**, and
-then press **Set secret** on the same page: a Telegram channel cannot send until its bot token is set.
-The secret is kept out of the configuration on purpose ([The secret](#the-secret)).
+The form that adds a channel has a field for its secret (a Telegram channel cannot send until its bot token
+is set). The channel is staged and starts with the next **Apply**; the secret is stored on the box as soon as you
+send the form, and is removed again if the channel is discarded or rolled back before it was ever applied. The
+secret is kept out of the configuration on purpose ([The secret](#the-secret)).
 
 </div>
 
@@ -75,8 +76,9 @@ readable by root and the `swirlgate` group):
   [doctor](../reference/doctor.md#notify) fails.
 - **Webhook:** an optional bearer token, sent as `Authorization: Bearer ...`.
 
-Set it with **Set secret** on the Notifications page (for a channel that is already applied: a channel you only just added has no state on the box yet) (a password field; the console never shows it
-again) or on the box, with the secret on standard input:
+Set it in the **Add a channel** form, in the **secret** field of a channel's edit row (empty keeps the stored
+secret; a new one replaces it at once, and a discard or a rollback does not bring the old one back), with **Set
+secret** (a password field; the console never shows it again) or on the box, with the secret on standard input:
 
 ```
 sudo swirlgate-priv notify-secret phone
@@ -85,9 +87,11 @@ sudo swirlgate-priv notify-secret phone
 then paste the token and press Enter. (Not `echo TOKEN | …`: that leaves the token in your shell
 history.)
 
-Printable ASCII without spaces, up to 256 characters; an empty line removes it. The page sets, replaces or removes a secret (**Remove secret**); on the box, send the empty line to the command. Deleting the channel
+Printable ASCII without spaces, up to 256 characters; an empty line removes it, and no input at all (an empty pipe, `</dev/null`) is refused and changes nothing. The page sets, replaces or removes a secret (**Remove secret**); on the box, send the empty line to the command. Deleting an applied channel
 from the config removes its secret file when you **confirm** the change (an audit row `notify.secret`
-says so): a change on trial, and the rollback that undoes it, leave every secret where it was. [Backups](backup.md) carry the secrets, so a
+says so): a change on trial, and the rollback that undoes it, leave that secret where it was. A secret
+stored for a channel that was never applied goes when the change is discarded or rolled back
+([how this works](../explanation/how-it-works.md#a-secret-typed-with-its-record)). [Backups](backup.md) carry the secrets, so a
 restore keeps the channels working.
 
 ## Try it
@@ -104,7 +108,9 @@ any other. It reads the spool (`/var/lib/swirlgate/notify/spool/`, at most 200 m
 that finds it full is dropped and counted) and posts to each channel that wants the message, with a
 10 second timeout.
 
-- A failed send is **retried every minute**; a message nobody took is **dropped after 24 hours**.
+- A failed send is **retried every minute**; a message nobody took is **dropped after 24 hours** of the box's uptime (counted on a clock that also runs while the box is suspended, while the box stays in the boot that queued it, so a date that is set wrong and corrected neither drops it early nor keeps it; across a reboot, by the dates it was stamped with). The sender does not
+  wait for the uplink after a boot: a message the boot itself queued is tried as soon as the box has a network, so a
+  destination on the LAN is reached while the uplink is still down.
 - At most **30 messages per channel and clock hour** that are not `urgent`. Past that a message is suppressed;
   when the hour turns, one message, *swirlgate: messages held back*, names the first five suppressed titles and
   how many more there were (at `warn` when one of them was a warning).
@@ -122,17 +128,21 @@ that finds it full is dropped and counted) and posts to each channel that wants 
     The
   same holds for the few messages whose number the firewall bounds itself, whatever their severity: *Brain
   notifications are being held back*, the brain's *being kept busy* (once an hour each), and the brain's messages
-  about an action it took or a host a person should isolate (their own budgets, see [the brain](brain.md#what-it-says-back)). (The
+  about an action it took or a host a person should isolate (their own budgets, see [the brain](brain-messages.md#what-it-says-back)). (The
   box's own urgent messages are bounded long before that: one per action, `actions_per_hour`, and once-an-hour
   notices.)
 
     Held means held for as long as any message: up to 24 hours, in the spool of 200, whose last 40 places
   are kept for the box's own messages (the brain's cannot fill them).
 
-- A message that waited in the spool for more than ten minutes (the channel was down) begins *(Sent late: queued at
-  …)*, so an old state is not read as now. A brain's *The brain is silent since …* and its *The brain is back* that
+- A message that waited in the spool for more than ten minutes (the channel was down) begins *(Sent late: queued 8 h ago; …)*, how long ago and never a clock time (a box with a wrong clock would print the wrong one), so an old state is not read as now. A brain's *The brain is silent since …* and its *The brain is back* that
   both waited, neither delivered, go as **one** `info` message, *The brain was silent from … to …*, not an urgent
   about something that ended hours ago beside its all-clear.
+- **The sender works when the configuration in `/etc` does not load**, which is when a message such as *Booted on an
+  earlier configuration* has to reach you. It uses the file in `/etc` when this version reads it; else the
+  configuration the box is running (the one a fallback boot chose, or the newest confirmed one in the history this
+  version reads); else, when there is no such entry, the `[[notify]]` channels in the file, each kept when it is valid
+  on its own. A channel that none of them has is never sent to.
 - The last error shown per channel never contains the token or the URL's query string.
 
 ## Webhook body

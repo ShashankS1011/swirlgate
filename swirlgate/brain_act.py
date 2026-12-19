@@ -175,12 +175,46 @@ def _text(conn, actor, tool, name, value) -> str:
 
 
 
-def used_this_hour(conn: sqlite3.Connection, actor: str, now: float) -> list[int]:
-    """`created_at` of this brain's actions in the last rolling hour, oldest first. A row exists only for an
-    action that was started: the engine takes the row back when nft refuses it."""
-    return [r[0] for r in conn.execute("SELECT created_at FROM actions WHERE actor = ? AND created_at > ? "
-                                       "AND kind IN (?, ?) ORDER BY created_at, id",
-                                       (actor, int(now) - HOUR, actions.BLOCK, actions.ISOLATE))]
+def used_this_hour(conn: sqlite3.Connection, actor: str, now: float, record: bool = False,
+                   mono: float | None = None, boot: str | None = None, dated_later: list | None = None) -> list[int]:
+    """When this brain's actions count from in the last rolling hour, oldest first. A row exists only for an
+    action that was started: the engine takes the row back when nft refuses it.
+
+    A row is in the window while less than an hour has passed on the ledger's own clock (`actions._mono`), whatever the
+    wall clock was set to meanwhile. The starts are on the record `actions.started_this_boot` reads, which carries a
+    row's age over a reboot (the new boot's elapsed time adds to the age the row had at the last look). A row the
+    record does not name (it is unreadable, or the row was made by an older version) counts for an hour from the first
+    time it is seen: from its date's age when that is in the last hour, from now when its date is after `now` (the
+    clock was set back since); a date older than an hour with no record is all there is to go on, and it is out.
+    `record`: write the moments of first sight down (the caller that decides on a refusal; a reader of the count only
+    looks). `dated_later`: given a list, the ids of the counted rows dated after `now` are added to it (a row whose
+    own date says nothing of when it started)."""
+    mono = actions._mono() if mono is None else mono
+    boot = actions._boot_id() if boot is None else boot
+    started = actions.started_this_boot(conn, boot)
+    ids = sorted({int(k.split(":")[0]) for k in started if k.split(":")[0].isdigit()})
+    rows = conn.execute(f"SELECT id, created_at FROM actions WHERE actor = ? AND kind IN (?, ?) AND "
+                        f"(created_at > ? OR id IN ({', '.join('?' * len(ids))})) ORDER BY created_at, id",
+                        (actor, actions.BLOCK, actions.ISOLATE, int(now) - HOUR, *ids)).fetchall()
+    out, first_seen = [], {}
+    for r in rows:
+        key = f"{r[0]}:{r[1]}"
+        begun = started.get(key)
+        if begun is not None and begun > mono:      # a start after now on this clock cannot be: the record is no use
+            begun = None
+        if begun is None:
+            begun = first_seen[key] = mono - max(0.0, now - r[1])
+        age = max(0.0, mono - begun)
+        if age < HOUR:
+            out.append(int(now - age))
+            if dated_later is not None and r[1] > now + actions.SLACK:
+                dated_later.append(r[0])
+    if record:
+        try:
+            actions.stamp_started(conn, mono, boot, first_seen)
+        except sqlite3.Error:
+            pass
+    return sorted(out)
 
 
 def count_last_hour(conn: sqlite3.Connection, actor: str, now: float) -> int:
@@ -229,12 +263,14 @@ def _not_done_notice(conn, actor: str, tool: str, target: str, device, why: str,
         return
     since = max(int(time.time()) - HOUR, actions.last_change(conn, all_names, time.time()))
     # A notice in the same second as an action's end counts as after it.
-    rows = conn.execute("SELECT detail FROM audit WHERE action = 'brain.notify.notdone' AND at >= ?",
-                        (since + (1 if since == int(time.time()) - HOUR else 0),)).fetchall()
+    # A notice dated after now is of a clock set back since: it is no notice of this hour (here and in the box's count).
+    ahead = int(time.time()) + actions.SLACK
+    rows = conn.execute("SELECT detail FROM audit WHERE action = 'brain.notify.notdone' AND at >= ? AND at <= ?",
+                        (since + (1 if since == int(time.time()) - HOUR else 0), ahead)).fetchall()
     keys = tuple(f"{verb} {n} |" for n in all_names for verb in ("isolate", "block"))   # any name of the device
     # Two counts: the device's (since its last end) and the box's (the last hour, strict).
-    box = conn.execute("SELECT COUNT(*) FROM audit WHERE action = 'brain.notify.notdone' AND at > ?",
-                       (int(time.time()) - HOUR,)).fetchone()[0]
+    box = conn.execute("SELECT COUNT(*) FROM audit WHERE action = 'brain.notify.notdone' AND at > ? AND at <= ?",
+                       (int(time.time()) - HOUR, ahead)).fetchone()[0]
     if any(str(r[0]).startswith(keys) for r in rows) or box >= NOT_DONE_PER_HOUR:
         return
     shown = device()
@@ -250,22 +286,30 @@ def _not_done_notice(conn, actor: str, tool: str, target: str, device, why: str,
 
 def _limit(conn, actor, tool, limit: int, now: float, pending: int = 0, device=lambda: "", target: str = "",
            names=None, tell: Callable[[], bool] = lambda: True, seen=None, later: list | None = None) -> None:
-    rows = used_this_hour(conn, actor, now)
+    undated: list = []
+    rows = used_this_hour(conn, actor, now, record=True, dated_later=undated)
     if len(rows) + pending < limit:
         return
     if len(rows) < limit:                 # the places are taken by requests still with the root helper
         raise refuse(conn, actor, tool, "limit", "other requests of the brain are still being handled and take the "
                                                  f"last of the {limit} places an hour: try again in a moment")
     free_at = rows[len(rows) - limit] + HOUR                 # the (n-limit+1)th oldest leaves the window
-    wait = max(1, math.ceil(free_at - now))
+    wait = min(HOUR, max(1, math.ceil(free_at - now)))     # never longer than the window itself
     when = f"{math.ceil(wait / 60)} min" if wait > 60 else f"{wait} s"
-    msg = (f"the brain may start {limit} actions an hour ([brain] actions_per_hour) and has started {len(rows)}: "
+    # A row dated after now is counted from when the box first recorded it, not by its date (and an old one that the
+    # clock now dates ahead did not start in the last hour): "has started N" would not be true of them.
+    started = (f"has started {len(rows)}" if not undated else
+               f"counts {len(rows)} ({len(undated)} of them dated after the box's own clock, counted from when the "
+               "box first recorded them)")
+    msg = (f"the brain may start {limit} actions an hour ([brain] actions_per_hour) and {started}: "
            f"the next is possible in {when}")
     err = refuse(conn, actor, tool, "limit", msg)
     if tell():                            # never "a person should isolate" an owner-protected target
         def notice(seen_now=None):
             _not_done_notice(conn, actor, tool, target, device,
-                             f"{len(rows)} of {limit} actions in the last hour; the next is possible in {when}", names,
+                             (f"{len(rows)} of {limit} actions in the last hour" if not undated else
+                              f"{len(rows)} of {limit} actions counted ({len(undated)} dated after the clock)")
+                             + f"; the next is possible in {when}", names,
                              seen if seen_now is None else (lambda: seen_now))
         # With `later`, the caller reads the neighbour table (the root helper) outside its lock, then decides,
         # counts and sends the notice under the lock again (the dedupe and the box cap stay serialised).
@@ -276,7 +320,7 @@ def _limit(conn, actor, tool, limit: int, now: float, pending: int = 0, device=l
 def _first_notice(conn: sqlite3.Connection, now: float, key: str = NOTIFIED_KEY) -> bool:
     """True once per hour: the first refusal in a rolling hour is the one that notifies."""
     last = db.get_setting(conn, key)
-    if last is not None and last.isdigit() and now - int(last) < HOUR:
+    if last is not None and last.isdigit() and -actions.SLACK <= now - int(last) < HOUR:   # a mark ahead of now is none
         return False
     db.set_setting(conn, key, str(int(now)))
     return True
@@ -285,6 +329,9 @@ def _first_notice(conn: sqlite3.Connection, now: float, key: str = NOTIFIED_KEY)
 
 PROTECTED_MESSAGE = ("that target is protected: the firewall never lets the brain block or isolate it, and nothing "
                      "was started")
+# The same text for a target that only the change on trial protects: it starts with PROTECTED_MESSAGE, so an agent
+# that does not know the difference reads it as the plain refusal. The list itself is still never repeated.
+PROTECTED_ON_TRIAL_MESSAGE = PROTECTED_MESSAGE + " (the protection is in a change that is still on trial)"
 
 
 def always_protected(cfg: config.Config) -> list:
@@ -461,13 +508,14 @@ def _too_many_turn_downs(conn, actor, tool, now: float, target: str = "") -> Non
     busy. A rule refused that way is tried again by the agent."""
     with _LOCK:
         e = _ENGINE_REFUSED.setdefault(actor, {"times": [], "seen": {}})
-        e["times"] = [t for t in e["times"] if not now - t >= ENGINE_WINDOW]
-        for k in [k for k, t in e["seen"].items() if now - t >= ENGINE_WINDOW]:
-            del e["seen"][k]
+        # A turn-down dated after now (the clock was set back since) is a brake on actions, so it still counts, but
+        # from now: it leaves the window ENGINE_WINDOW after it was first seen to be ahead, not when the date comes.
+        e["times"] = [min(t, now) for t in e["times"] if not now - t >= ENGINE_WINDOW]
+        e["seen"] = {k: min(t, now) for k, t in e["seen"].items() if not now - t >= ENGINE_WINDOW}
         n = len(e["times"])
         seen = (tool, target) in e["seen"]
         unseen_ok = False
-        if not seen and n >= ENGINE_REFUSALS and n < FLOOD and now - _UNSEEN_AT.get(actor, -1e18) >= UNSEEN_EVERY:
+        if not seen and n >= ENGINE_REFUSALS and n < FLOOD and now - min(_UNSEEN_AT.get(actor, -1e18), now) >= UNSEEN_EVERY:
             _UNSEEN_AT[actor] = now
             unseen_ok = True
     if n < ENGINE_REFUSALS:
@@ -499,7 +547,8 @@ def _engine(conn, actor, tool, out, now: float | None = None, target: str = "") 
     if text is None:
         raise refuse(conn, actor, tool, "helper", "the root helper did not answer: nothing was started")
     if _protected_message(text):
-        raise refuse(conn, actor, tool, "protected", PROTECTED_MESSAGE)
+        raise refuse(conn, actor, tool, "protected",
+                     PROTECTED_ON_TRIAL_MESSAGE if actions.ON_TRIAL_NOTE in text else PROTECTED_MESSAGE)
     raise refuse(conn, actor, tool, "engine", text[:300])
 
 
@@ -617,6 +666,11 @@ def maintain(conn: sqlite3.Connection, client: Client | None, cfg: config.Config
         raise refuse(conn, actor, tool, "arguments", f"task: one of {', '.join(TASK_NAMES)}")
     with _LOCK:
         last = db.get_setting(conn, COOLDOWN_KEY + task)
+        if last is not None and last.isdigit() and int(last) > now + actions.SLACK:
+            # Dated after now: the clock was set back since. The cooldown stays (a brake on actions) but from now on,
+            # not until the date comes.
+            last = str(int(now))
+            db.set_setting(conn, COOLDOWN_KEY + task, last)
         if last is not None and last.isdigit() and now - int(last) < COOLDOWN:       # a clock set back stays inside
             wait = min(COOLDOWN, math.ceil(COOLDOWN - (now - int(last))))
             raise refuse(conn, actor, tool, "cooldown",

@@ -24,7 +24,7 @@ isolation holds and its limits, and anti-spoofing.
 3. **Give a `reject` zone its DHCP and DNS** with a `[[rule]]`, or its devices get no address and no DNS.
 4. **Optional:** `force_dns` sends the zone's plain DNS to the box's resolver; the **Block DoH** box on
    **Firewall → Zones & forwarding** refuses the big public encrypted-DNS resolvers.
-5. **Changes → Apply.** `swirlgate render` prints the nftables ruleset the box made.
+5. **Changes → Apply.** `swirlgate render` prints every file the config renders to; the nftables ruleset is the one headed `/run/swirlgate/nftables.nft`.
 
 ```toml
 [[zone]]
@@ -48,6 +48,16 @@ proto = "udp"
 dest_port = "53,67"
 target = "accept"
 ```
+
+<div class="admonition warning" markdown>
+<p class="admonition-title"><strong>A guest network still sees device names</strong></p>
+
+The box's DNS answers the name of a device on any network to a client on any other network, and the address of
+a device back to its name. A zone that cannot reach your other networks can still ask what is on them. There is
+no setting to keep names inside their own network in this release: see
+[Device names are answered on every network](dns.md#device-names-are-answered-on-every-network).
+
+</div>
 
 ## The three policies
 

@@ -32,7 +32,7 @@ from fastapi.responses import HTMLResponse
 
 from swirlgate import snapshots, users
 
-SNAPSHOT_NUMBER = re.compile(r"^[0-9]{1,9}$")
+SNAPSHOT_NUMBER = re.compile(r"^[0-9]{1,9}\Z")
 
 
 def _pairs(snaps: list[dict]) -> list[dict]:

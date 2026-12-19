@@ -1,4 +1,4 @@
-"""`swirlagent`: pair / unpair / status / run (docs/guides/brain.md → Installing the agent).
+"""`swirlagent`: pair / unpair / status / run (docs/guides/brain-install.md → Installing the agent).
 
   swirlagent pair URL     (root) meet the firewall: show its key's fingerprint, ask for the
                           pairing code on the terminal, exchange it for this box's token, enable the unit

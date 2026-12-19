@@ -124,3 +124,33 @@ def test_a_host_name_model_on_a_direct_link_needs_this_boxs_dns():
     assert "[dhcp." not in no_dhcp
     cfg, errors = config.loads(no_dhcp)
     assert any("brain.model.url" in str(e) and "DNS" in str(e) for e in errors), errors
+
+
+def _dns_conf(dns_lines: str = "") -> list[str]:
+    return _render('[dhcp.lan]\n[dns]\nupstream = ["192.0.2.53"]\n' + dns_lines)[CONF].splitlines()
+
+
+def test_rebind_localhost_is_let_through_by_default():
+    assert "rebind-localhost-ok" in _dns_conf()
+    assert "rebind-localhost-ok" in _dns_conf("rebind_localhost_ok = true\n")
+
+
+def test_rebind_localhost_off_drops_only_that_option():
+    on, off = _dns_conf(), _dns_conf("rebind_localhost_ok = false\n")
+    assert "rebind-localhost-ok" not in off and "stop-dns-rebind" in off
+    assert [x for x in on if x != "rebind-localhost-ok"] == off
+
+
+def test_rebind_localhost_off_reaches_a_policy_instance():
+    pol = _render('[dhcp.lan]\n[dns]\nupstream = ["192.0.2.53"]\nrebind_localhost_ok = false\n'
+                  '[[dns.policy]]\nname = "strict"\nnetworks = ["lan"]\n')[dhcp.policy_path("strict")]
+    assert "stop-dns-rebind" in pol and "rebind-localhost-ok" not in pol
+
+
+def test_rebind_localhost_key_is_checked_and_round_trips():
+    assert any("dns.rebind_localhost_ok" in str(e) for e in config.loads('[dns]\nrebind_localhost_ok = "no"\n')[1])
+    cfg, _ = config.loads(BASE + '[dhcp.lan]\n[dns]\nupstream = ["192.0.2.53"]\n')
+    assert "rebind_localhost_ok" not in config.dumps(cfg)          # the default stays out of the file
+    cfg.dns.rebind_localhost_ok = False
+    again, errors = config.loads(config.dumps(cfg))
+    assert errors == [] and again.dns.rebind_localhost_ok is False

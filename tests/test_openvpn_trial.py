@@ -43,6 +43,7 @@ def box(tmp_path):
     p = Paths(root=tmp_path / "root")
     p.running.parent.mkdir(parents=True)
     p.running.write_text(conf("laptop", "phone"))
+    apply.record_confirmed(p, conf("laptop", "phone"))
     apply.reactivate(p, Run(), modules=M)          # the confirmed config, its CA and certificates
     return p
 
@@ -69,6 +70,7 @@ def test_the_allow_list_is_readable_by_nobody_whatever_the_umask(tmp_path, verb)
     p = Paths(root=tmp_path / "root")
     p.running.parent.mkdir(parents=True)
     p.running.write_text(conf("laptop"))
+    apply.record_confirmed(p, conf("laptop"))
     old = os.umask(0o077)
     try:
         if verb == "apply":

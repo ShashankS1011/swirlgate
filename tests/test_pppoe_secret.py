@@ -64,3 +64,21 @@ def test_status(tmp_path, capsys):
                    "peer": "100.64.0.1"}
     down = lambda argv: subprocess.CompletedProcess(argv, 1, "", "Device does not exist")  # noqa: E731
     assert pppoe_secret.status(tmp_path, "ppp-wan", down)["up"] is False
+
+
+@pytest.mark.parametrize("operstate, addr_info, up", [
+    ("UNKNOWN", [{"family": "inet", "local": "198.51.100.2", "address": "198.51.100.1", "prefixlen": 32}], True),
+    ("UP", [{"family": "inet", "local": "198.51.100.2", "address": "198.51.100.1", "prefixlen": 32}], True),
+    ("DOWN", [], False),
+    ("UNKNOWN", [], False),
+])
+def test_the_session_is_up_by_its_address_not_by_the_operstate_word(tmp_path, operstate, addr_info, up):
+    """A ppp device reports `UNKNOWN` for as long as its session is established: the console reads the address."""
+    ip = json.dumps([{"ifname": "ppp-wan", "operstate": operstate, "addr_info": addr_info}])
+    run = lambda argv: subprocess.CompletedProcess(argv, 0, ip, "")  # noqa: E731
+    assert pppoe_secret.status(tmp_path, "ppp-wan", run)["up"] is up
+
+
+def test_a_missing_ppp_device_is_not_up(tmp_path):
+    run = lambda argv: subprocess.CompletedProcess(argv, 1, "", "Device \"ppp-wan\" does not exist.")  # noqa: E731
+    assert pppoe_secret.status(tmp_path, "ppp-wan", run)["up"] is False
