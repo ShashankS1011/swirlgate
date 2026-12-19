@@ -75,7 +75,8 @@ Sharing each row with other people is part of the way above.
 - **The maintainer earns his living as a consultant** and may offer paid help with swirlgate: installation,
   support, or a feature somebody needs sooner. Work paid for that way goes into the same public tree under
   the same licence.
-- **The name and the logo** are the project's marks. The brand page in the documentation says how they may be
+- **The name and the logo** are the project's marks. The project is not a legal body, so today they belong to
+  the maintainer, Orkun Soylu. The brand page in the documentation says how they may be
   used.
 
 If any of this changes, it changes here first, in a pull request anybody can read.

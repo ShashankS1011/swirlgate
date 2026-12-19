@@ -58,7 +58,8 @@ monitoring by itself unless it is renewed. A new brain starts in `management`.
 
 ## What happens in an attack
 
-- **An attack on a device you protect:** a fixed rule acts **within seconds**. It isolates the attacking
+- **An attack on a device you protect:** a fixed rule acts **in about 40 seconds** (measured from the attacker's
+  first packet in seven runs: 36 to 89 seconds, median 39). It isolates the attacking
   inside device for 30 minutes, with or without a model, unless the model calls it a false alarm.
 - **An attack only the model can judge** (no protected device involved, no spreading pattern): the brain waits
   for the model's verdict. The model works on one thing at a time, so this **can take 1.5 to 3.5 minutes**
@@ -122,7 +123,7 @@ See [Choosing a model](brain.md#choosing-a-model).
   brain's own incident notes. It can describe an isolation the brain declined on purpose as a failure, or
   misstate the state of updates. **The message sent at the time of the incident is the one to trust.**
 - **Attacks only the model can judge wait for the model:** 1.5 to 3.5 minutes in testing. Attacks on
-  protected devices do not wait: the rule acts in seconds.
+  protected devices do not wait: the rule acts in about 40 seconds.
 - **Isolation cuts only what passes the box.** Split devices into separate networks or VLANs, or use the box's
   own ports, if you want the box between them.
 - **A `lan` link can be silenced or impersonated** by any device on that network. Use the `direct` link.
