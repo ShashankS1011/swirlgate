@@ -280,6 +280,24 @@ Three findings came out:
 
 **The `Host` header.** Fixed: [The `Host` header](#the-host-header).
 
+**A second round, on 0.0.60 as it was published.** The same side again, the LAN, this time for what a device can do
+to the box's own services without signing in: hold connections open. It was the maintainer's own test too, and it
+looked at the console and at sshd only. Two findings came out, a third while the fixes were tested, and one limit is
+left:
+
+| Finding | What was done |
+|---|---|
+| One device could keep everybody out of the console: about a thousand connections to port 8443, opened and held, used up every file the console may have open, and each page then answered "Internal Server Error" until they were let go. No sign-in was needed; firewall, DNS and DHCP kept working | Fixed in 0.0.61: the firewall refuses a connection from an address that already holds 64, the console may have 16384 files open, and a request that does not arrive is closed after 20 s (head) or 30 s (a body that stops). The rows are in [the table above](#in-place-root-helper-and-sandboxes) |
+| One device could keep others from signing in over SSH: sshd drops new connections from everyone once ten are open that have not signed in, and one device could hold those ten | Fixed in 0.0.61: `PerSourceMaxStartups 5`, one address gets five |
+| Found while the fixes were tested: the console kept the memory of every crowd it had served. Fifteen rounds of 2,560 held connections took it from 143 MB to 949 MB, with every connection long gone | Fixed in 0.0.61 as well: the console hands its free pages back to the system (about 230 MB at the peak of such a round, about 95 MB a minute later), and its unit has a ceiling of 512 MB |
+| Many addresses together still fill sshd's waiting room: with twenty addresses holding five connections each, five of six sign-ins from another address were refused during the 30 s the connections could be held | Left as it is, and said in the table above: sessions that are signed in and the console are not affected, and the attacker needs twenty addresses on the LAN |
+
+What the fixed console did under the same load, measured on real hardware: with 2,560 connections held from 40
+addresses, and with 6,272 from 98, a request from another address was answered every time (the second peaked at
+480 MB and was at 141 MB afterwards). With 9,536 held from 150 addresses the console stayed at its ceiling and kept
+answering on a box with swap; with swap closed to it, the kernel ended the console alone and it was back five
+seconds later.
+
 Before 0.0.61 the console also showed its exact version to anyone, on every page, in its health answer and in the documentation it served without a sign-in. What a client learns before it signs in is now the table under [In place: what a client learns before it signs in](#in-place-what-a-client-learns-before-it-signs-in).
 
 A problem you find goes through the private report described in the repository's `SECURITY.md`, not to a
