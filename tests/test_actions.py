@@ -235,8 +235,10 @@ def test_release_paths_that_are_errors(conn, cfg):
     a = block(conn, cfg, "203.0.113.7", 1)
     with pytest.raises(actions.ActionError, match="no action 99"):
         actions.release(conn, 99, actor="root", run=Nft(), now=NOW)
+    # One second past the end, not on it: the steady clock is a float, and `(start + 60) - start` comes out a hair
+    # under 60 for some readings of it, which leaves the action running at the very second it ends.
     with pytest.raises(actions.ActionError, match="already ended by itself"):
-        actions.release(conn, a.id, actor="root", run=Nft(), now=NOW + 60, mono=uptime(conn, 60))
+        actions.release(conn, a.id, actor="root", run=Nft(), now=NOW + 61, mono=uptime(conn, 61))
     b = block(conn, cfg, "203.0.113.8")
     actions.release(conn, b.id, actor="root", run=Nft(), now=NOW)
     with pytest.raises(actions.ActionError, match="already released"):
