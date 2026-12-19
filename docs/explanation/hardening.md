@@ -281,8 +281,8 @@ Three findings came out:
 **The `Host` header.** Fixed: [The `Host` header](#the-host-header).
 
 **A second round, on a development build of 0.0.61.** The same tool, the same side: a device on the LAN that is on
-the list of testers, with three hours and four language models (one of them run locally) as workers in turn under one
-planner. It was the maintainer's own test again. It ran into its time limit, and it had no console account: what is
+the list of testers, with three hours and five language-model endpoints as workers under one planner: three at work
+at a time, taking turns among the five, two of them local and running the same model. It was the maintainer's own test again. It ran into its time limit, and it had no console account: what is
 behind the sign-in (the pages that change settings, the backup upload, the add-on installs) was not examined, and its
 own report lists that as open. It found no way past the sign-in, no command execution and no file read. Its three
 findings are all about holding connections open without signing in, and 0.0.60 as published has no limit of that
