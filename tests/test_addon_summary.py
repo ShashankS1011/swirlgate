@@ -603,3 +603,25 @@ def test_spoofed_one_packet_origins_push_no_known_device_out(tmp_path, monkeypat
     assert len(scan[SCANNER][A.SEEN]) == 5                 # the known device kept its memory
     assert not any(o.startswith("198.18.") for o in scan)  # one-packet unknown origins: nothing kept
     assert sum(1 for o in scan if A.LOST in scan[o]) == 2 and "is lost" in capsys.readouterr().err
+
+
+def test_zeek_log_size_counts_the_current_logs_behind_a_link(tmp_path):
+    logs = tmp_path / "logs"
+    spool = tmp_path / "spool" / "zeek"
+    (logs / "2000-01-01").mkdir(parents=True)
+    spool.mkdir(parents=True)
+    (logs / "2000-01-01" / "conn.00:00:00-01:00:00.log.gz").write_bytes(b"x" * 100)
+    (spool / "conn.log").write_text("l\n" * 5)
+    (logs / "current").symlink_to(spool)
+    out = A.zeek({}, NOW, logs, tmp_path)
+    assert out["log_bytes"] == 110
+    # a plain `current` directory under the logs is counted once
+    (tmp_path / "plain" / "current").mkdir(parents=True)
+    (tmp_path / "plain" / "current" / "conn.log").write_text("l\n" * 5)
+    assert A.zeek({}, NOW, tmp_path / "plain", tmp_path)["log_bytes"] == 10
+
+
+def test_a_size_under_a_kibibyte_is_not_printed_as_a_fraction():
+    from swirlgate.web.app import TEMPLATES
+    size = TEMPLATES.env.filters["bytes"]
+    assert (size(0), size(10), size(1023), size(1024), size(1536)) == ("0 B", "10 B", "1023 B", "1.0 KiB", "1.5 KiB")

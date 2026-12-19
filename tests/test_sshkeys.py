@@ -143,4 +143,7 @@ def test_the_doctor_verb_prints_one_json_line(monkeypatch, capsys):
     monkeypatch.setattr(doctor, "run_all", lambda: [doctor.Check("x", "warn", "d", "f")])
     assert priv.main(["doctor"]) == 0
     out = capsys.readouterr().out
-    assert out.count("\n") == 1 and json.loads(out) == {"checks": [{"name": "x", "level": "warn", "detail": "d", "fix": "f"}]}
+    assert out.count("\n") == 1
+    (check,) = json.loads(out)["checks"]
+    assert {k: check[k] for k in ("name", "level", "detail", "fix")} == {"name": "x", "level": "warn", "detail": "d", "fix": "f"}
+    assert check["key"] and check["accepted"] is None       # its finding key; nobody accepted it

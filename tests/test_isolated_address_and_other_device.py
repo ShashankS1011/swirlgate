@@ -142,8 +142,8 @@ def test_version_skew_an_answer_without_the_field_behaves_as_before(conn, sent, 
 def test_an_older_agent_reads_the_new_answer_as_before(conn, sent, tmp_path, monkeypatch, case, mode, model):  # noqa: F811
     """An older agent with the new firewall: the same isolates as with the old one (the new field is one more key it does
     not read). The agent reads it: an agent that does not (`_noted_of` answering None) stands for the older one."""
-    from swirlagent import defense
-    monkeypatch.setattr(defense, "_noted_of", lambda v: None)
+    from swirlagent import device
+    monkeypatch.setattr(device, "_noted_of", lambda v: None)
     iso, msgs = skew(conn, sent, tmp_path, monkeypatch, case, mode, model, old_fw=False)
     assert iso == ([] if case == "held" else [MAC_B]), iso
     assert not [m for m in msgs if "isolated\":" in m[1]]
@@ -217,8 +217,8 @@ def test_fallback_rule_held(conn, sent, tmp_path, monkeypatch):  # noqa: F811
 def test_a_verdict_isolate_of_the_held_address_is_covered_not_unseen(monkeypatch):
     """`_check`: an isolate of an address a running isolation holds (the incident's host) is "already covered", tested
     before "not a device this incident saw" (no MAC ties the flushed address)."""
-    from swirlagent import defense
-    monkeypatch.setattr(defense, "_CONFLICT", {})
+    from swirlagent import defense, device
+    monkeypatch.setattr(device, "_CONFLICT", {})
     p = defense.Proposal("isolate_device", SRC, 30, "x")
     # the short-cut takes the names a running isolation holds (`held`), not every covered target
     assert defense._check(p, {"isolate_device"}, {SRC}, {SRC}, set(), 0, None, {SRC}) == defense.COVERED
@@ -227,13 +227,13 @@ def test_a_verdict_isolate_of_the_held_address_is_covered_not_unseen(monkeypatch
 
 
 def test_the_note_is_read_only_from_the_firewalls_answer():
-    from swirlagent import defense
-    assert defense._noted_of({"action": 3, "mac": MAC.upper(), "since": 1.0, "until": 2}) == \
+    from swirlagent import device
+    assert device._noted_of({"action": 3, "mac": MAC.upper(), "since": 1.0, "until": 2}) == \
         {"action": 3, "mac": MAC, "since": 1.0, "until": 2.0}
     for bad in (None, [], {"action": "3", "mac": MAC, "since": 1, "until": 2}, {"action": True, "mac": MAC, "since": 1,
                 "until": 2}, {"action": 3, "mac": "x", "since": 1, "until": 2}, {"action": 3, "mac": MAC, "since": None,
                                                                               "until": 2}):
-        assert defense._noted_of(bad) is None
+        assert device._noted_of(bad) is None
 
 
 # --- another device on the held device's address: the evidence belongs to who could have sent it ------

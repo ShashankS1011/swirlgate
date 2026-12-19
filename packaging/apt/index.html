@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>swirlgate apt repository</title>
+<meta name="description" content="The signed apt repository of swirlgate, an open-source firewall for Debian. How to add it, and where the documentation is.">
+<link rel="canonical" href="https://apt.swirlgate.org/">
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; }
+  h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+  pre { padding: .9rem 1rem; border: 1px solid #8884; border-radius: 6px; overflow-x: auto; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  code { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  p.lede { margin-top: 0; opacity: .8; }
+  footer { margin-top: 2.5rem; font-size: .9rem; opacity: .75; }
+</style>
+</head>
+<body>
+<h1>swirlgate apt repository</h1>
+<p class="lede">This address serves the Debian packages of <a href="https://swirlgate.org/">swirlgate</a>, an open-source firewall for x86 boxes on Debian 13. It is read by <code>apt</code>; there is nothing to browse here.</p>
+
+<h2>What is here</h2>
+<p>Two packages, <code>swirlgate</code> (the firewall) and <code>swirlagent</code> (the optional brain agent), in two suites: <code>stable</code> (releases) and <code>testing</code> (releases and release candidates). Every index is signed.</p>
+
+<h2>Add the repository</h2>
+<p>A box installed from the swirlgate ISO already has it. On a Debian 13 you already run:</p>
+<pre>sudo apt install curl
+sudo curl -fsSLo /usr/share/keyrings/swirlgate.gpg https://apt.swirlgate.org/swirlgate.gpg
+gpg --show-keys /usr/share/keyrings/swirlgate.gpg</pre>
+<p>The fingerprint <code>gpg</code> prints must be this one. If it prints another, delete the file and stop.</p>
+<pre>@FINGERPRINT@</pre>
+<p>Then write the source file and install:</p>
+<pre># /etc/apt/sources.list.d/swirlgate.sources
+Types: deb
+URIs: http://apt.swirlgate.org
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/swirlgate.gpg</pre>
+<pre>sudo apt update
+sudo apt install swirlgate</pre>
+<p>The same fingerprint is published in the project's <a href="https://github.com/swirlgate/swirlgate/blob/main/SECURITY.md">SECURITY.md</a> and in the documentation. The source uses plain HTTP on purpose: apt verifies every package against the signed index, and HTTPS works too.</p>
+
+<h2>Read more</h2>
+<ul>
+  <li><a href="https://swirlgate.org/docs/install/">Install guide</a>: the ISO, and installing on an existing Debian 13</li>
+  <li><a href="https://swirlgate.org/docs/guides/updates/">OS updates</a>: where swirlgate comes from, the key, how new versions arrive</li>
+  <li><a href="https://swirlgate.org/docs/">Documentation</a> and <a href="https://github.com/swirlgate/swirlgate">source code</a></li>
+  <li>For AI agents and tools: <a href="https://swirlgate.org/llms.txt">swirlgate.org/llms.txt</a> lists the documentation as markdown</li>
+</ul>
+
+<footer>swirlgate is free software under the GPL, version 3 or later.</footer>
+</body>
+</html>

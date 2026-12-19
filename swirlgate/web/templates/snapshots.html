@@ -1,15 +1,15 @@
 {% extends "base.html" %}
 {# One line per trans body. Stays as it is: snapshot numbers, dates, types (pre / post / single), descriptions, an
-   old root's name, sizes and everything in <code>. The helper's own lines (s_error, st.errors, rb.reason) and the
-   route's refusals stay English. The newest-pair count is snapper's own setting, so it arrives as a named
+   old root's name, sizes and everything in <code>. The helper's own lines (st.errors, rb.reason) stay English; the route's refusals are translated where printed.
+   The newest-pair count is snapper's own setting, so it arrives as a named
    placeholder. #}
 {% block title %}{% trans %}Snapshots · swirlgate{% endtrans %}{% endblock %}
 {% block main %}
 <h1>{% trans %}Snapshots{% endtrans %} &amp; {% trans %}OS rollback{% endtrans %}</h1>
 
-{% if s_error %}<p class="error">{{ s_error }}</p>{% endif %}
+{% if s_error %}<p class="error">{{ gettext(s_error) }}</p>{% endif %}
 {% for e in st.errors or [] %}<p class="error">{{ e }}</p>{% endfor %}
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
 
 {% if not rb.layout_ok %}
 <p class="error">{% trans reason=rb.reason %}No OS rollback on this box: {{ reason }}.{% endtrans %}</p>

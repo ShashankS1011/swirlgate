@@ -37,8 +37,11 @@ copied into backups). Store it once:
 sudo swirlgate pppoe-password
 ```
 
-The wizard's internet step and the Networks page ask for it too. The PPP MTU is 1492 unless you set
-`mtu`.
+The wizard's internet step and the Networks page ask for it too: the form that adds or edits a network takes the
+password in the same step as the network (stored as soon as you send the form, while the network waits for
+**Apply**; an empty field keeps the stored one, and a password stored for a network that is discarded or rolled back
+before it was ever applied is removed with it, see [how this works](../explanation/how-it-works.md#a-secret-typed-with-its-record)).
+The PPP MTU is 1492 unless you set `mtu`.
 
 ## A fixed address
 
@@ -91,6 +94,9 @@ clone_mac = "02:00:00:00:aa:01"  # what the wire sees: the MAC the provider regi
 and an Apply changes it on a running box without a reboot; removing `clone_mac` puts the NIC's own
 address back. A clone must be a unicast address, not all zeros, and not another port's MAC: two ports
 answering to one MAC confuse switches.
+
+Only `mac` says which NIC a port is: `swirlgate ports`, `validate` and `apply` all compare it with the permanent
+addresses of this machine's NICs, and a `clone_mac` never makes a port match one.
 
 ## Keeping latency low (SQM)
 

@@ -456,7 +456,7 @@ teardown() {
     #  - the brain's notifications (20 an hour, counted from the audit trail's brain.notify rows) and the
     #    budgets beside them (brain.notify.routine/.act/.busy/.held/.notdone…): a suite's "held back" notice
     #    would silence the next suite's for an hour.
-    [ -f /var/lib/swirlgate/console/swirlgate.db ] && python3 -c 'import sqlite3; c = sqlite3.connect("/var/lib/swirlgate/console/swirlgate.db", timeout=10); c.execute("DELETE FROM actions"); c.execute("DELETE FROM settings WHERE key IN (?, ?) OR key LIKE ?", ("brain_limit_notified_at", "brain_refusals_notified_at", "brain_maintain_%")); c.commit(); c.execute("DELETE FROM brain_reports"); c.execute("DELETE FROM audit WHERE action = ? OR action LIKE ?", ("brain.notify", "brain.notify.%")); c.commit()' 2>/dev/null
+    [ -f /var/lib/swirlgate/console/swirlgate.db ] && python3 -c 'import sqlite3; c = sqlite3.connect("/var/lib/swirlgate/console/swirlgate.db", timeout=10); c.execute("DELETE FROM actions"); c.execute("DELETE FROM settings WHERE key IN (?, ?, ?) OR key LIKE ?", ("brain_limit_notified_at", "brain_refusals_notified_at", "actions_clock", "brain_maintain_%")); c.commit(); c.execute("DELETE FROM brain_reports"); c.execute("DELETE FROM audit WHERE action = ? OR action LIKE ?", ("brain.notify", "brain.notify.%")); c.commit()' 2>/dev/null
     rm -rf /run/systemd/network/*-swirlgate-* /run/swirlgate/* /etc/swirlgate/swirlgate.toml /var/lib/swirlgate/state.json /var/lib/swirlgate/pending.toml /var/lib/swirlgate/dns-block /var/lib/swirlgate/geoip
     ip link del br-srv 2>/dev/null; ip link del wg0 2>/dev/null
     networkctl reload
@@ -2162,7 +2162,7 @@ acme_test() {   # the console's certificate from Let's Encrypt STAGING (DNS-01, 
         return 0
     fi
     [ -f /usr/lib/systemd/system/swirlgate-cert.service ] || { echo "FAIL  install the .deb first (swirlgate-cert.service)"; return 1; }
-    local NAME="bench-$(date +%s).$SWIRLGATE_BENCH_ACME_ZONE" C=/var/lib/swirlgate/console
+    local NAME="bench-$(date +%s).$SWIRLGATE_BENCH_ACME_ZONE" C=/var/lib/swirlgate/console K=/var/lib/swirlgate/console-keys
     teardown >/dev/null; setup >/dev/null; install_units
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot python3-certbot-dns-cloudflare >/dev/null 2>&1 \
         || { echo "FAIL  apt could not install certbot and its Cloudflare plugin"; return 1; }
@@ -2193,10 +2193,10 @@ PY
     ok "cert-renew issued a certificate" "echo '$OUT' | grep -q '\"action\": \"issued\"'"
     ok "its issuer is Let's Encrypt staging" "openssl x509 -in $C/tls.crt -noout -issuer | grep -qi staging"
     ok "and it names $NAME" "openssl x509 -in $C/tls.crt -noout -ext subjectAltName | grep -q 'DNS:$NAME'"
-    ok "the install-time pair was kept aside" "[ \"\$(fp $C/selfsigned.crt)\" = \"$ORIG\" ]"
+    ok "the install-time pair was kept aside" "[ \"\$(fp $K/selfsigned.crt)\" = \"$ORIG\" ]"
     ok "the certificate is for the console's own key (a paired brain pins the key, not the certificate)" \
-       "[ \"\$(openssl x509 -in $C/tls.crt -noout -pubkey)\" = \"\$(openssl x509 -in $C/selfsigned.crt -noout -pubkey)\" ]"
-    eq "the key file is the one installed" "cmp $C/tls.key $C/selfsigned.key && echo same" "same"
+       "[ \"\$(openssl x509 -in $C/tls.crt -noout -pubkey)\" = \"\$(openssl x509 -in $K/selfsigned.crt -noout -pubkey)\" ]"
+    eq "the key file is the one installed" "cmp $C/tls.key $K/selfsigned.key && echo same" "same"
     eq "the key is the console's own, root-readable only through its owner" "stat -c '%a %U' $C/tls.key" "600 swirlgate"
     wait_for 30 "[ \"\$(served)\" = \"\$(fp $C/tls.crt)\" ]"
     ok "the console serves the new certificate on 8443 after its delayed restart" "[ \"\$(served)\" = \"\$(fp $C/tls.crt)\" ]"
@@ -2639,7 +2639,7 @@ updates_test() {   # the pending list, the transient-unit upgrade, hooks, interr
     wait_unit
     ok "status reports it interrupted, with its start time" \
        "$CTL priv updates-status | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(d[\"upgrade\"][\"interrupted\"] is None)'"
-    ok "swirlgate updates says so in words too" "$CTL updates 2>/dev/null | grep -q 'ended without a record'"
+    ok "swirlgate updates says so in words too" "$CTL updates 2>/dev/null | grep -q 'ended without writing a record'"
 
     echo "-- 6. the reboot marker (the bench itself is never rebooted)"
     printf '' > /run/reboot-required

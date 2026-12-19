@@ -3,5 +3,7 @@
   "not_granted": {"tool": "counters", "group": "traffic", "mode": "management",
                   "message": "tool 'counters' needs the group 'traffic', which the management mode does not grant"},
   "offline": {"message": "the brain is offline"},
+  "protected_on_trial": {"message": "that target is protected: the firewall never lets the brain block or isolate it, and nothing was started (the protection is in a change that is still on trial)",
+                         "mark": "(the protection is in a change that is still on trial)"},
   "feature_off": {"tool": "dns_queries", "message": "query logging is off on this box ([dns] log_queries = false)"}
 }

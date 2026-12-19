@@ -28,34 +28,31 @@ def installed(root: Path | str = Path("/")) -> bool:
     return marker(NAME, root).is_file()
 
 
-NEEDS_ADDON = "needs the AI add-on: install it on the Add-ons page first"
+NEEDS_ADDON = ("needs the AI add-on, which is not installed: install it on the Add-ons page, "
+               "or run sudo swirlgate priv addon-install ai")
 NEEDS_PROXY = ("a direct link with updates = true needs the update proxy, and squid is not installed: install the "
                "update proxy: Add-ons → Brain → Install the update proxy, or `sudo swirlgate brain proxy-install` "
                "(or set updates = false)")
 
 
 def config_errors(cfg, root: Path | str = Path("/"), running=None) -> list:
-    """`[brain]` in a config the administrator wants to stage or apply needs the add-on.
+    """What a config the administrator wants to stage or apply needs and the box lacks: every add-on its
+    sections ask for (swirlgate/addons/needs.py), the brain's included, in one list; and the argument and
+    MAC rules that are checked in the same three places.
 
     Asked where a NEW config is accepted (the console's edit, `swirlgate validate`, apply) and not in
     config.validate: that one also runs at boot, before /var/lib/swirlgate (and so the marker) is
-    mounted, and on rollback and reactivate, which put back a config that was accepted already."""
-    from swirlgate.config import ConfigError, argument_name_errors, new_mac_errors
+    mounted, and on rollback and reactivate, which put back a config that was accepted already. `running`
+    is the config in effect, which apply, `swirlgate validate` and the console's edit pass in: a box
+    upgraded with a direct link already applied has the proxy on by default and no squid yet, and it must
+    still boot (the doctor's brain-updates says so); refusing every later apply until squid is installed
+    would hold unrelated changes hostage, so only a config that turns the proxy on newly is refused there."""
+    from swirlgate.addons import needs
+    from swirlgate.config import argument_name_errors, duplicate_errors, new_mac_errors
     names = argument_name_errors(cfg, running)        # asked in the same three places
+    names += duplicate_errors(cfg, running)           # likewise
     names += new_mac_errors(cfg, root, running)       # the MAC rules, likewise
-    if cfg.brain is not None and not installed(root):
-        return [ConfigError("brain", NEEDS_ADDON)] + names
-    # The same three places, for the same reason. `running` is the config in effect, which apply,
-    # `swirlgate validate` and the console's edit pass in. A box upgraded with a direct link already applied
-    # has the proxy on by default and no squid yet: it must still boot (the unit stays down for lack of
-    # squid and the doctor's brain-updates says so), and refusing every later apply until squid is installed
-    # would hold unrelated changes hostage, so only a config that turns the proxy on newly is refused there.
-    from swirlgate.modules import brain_proxy
-    if running is not None and brain_proxy.enabled(running):
-        return names
-    if brain_proxy.enabled(cfg) and not brain_proxy.squid_installed(root):
-        return [ConfigError("brain.updates", NEEDS_PROXY)] + names
-    return names
+    return needs.errors(cfg, root, running) + names
 
 
 def _state(root: Path | str) -> Path:

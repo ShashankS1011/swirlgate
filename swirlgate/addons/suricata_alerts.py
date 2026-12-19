@@ -307,7 +307,7 @@ def window(minutes: int, host: str | None = None, eve: Path = EVE, now: float | 
                 if t < since - SLACK_S:
                     reached = broke = True
                     break
-                if t < since:
+                if t < since or t > now + SLACK_S:      # a line from a clock that was ahead is not of these minutes
                     continue
             if b'"event_type":"alert"' not in raw or (needle is not None and needle not in raw):
                 continue
@@ -318,7 +318,7 @@ def window(minutes: int, host: str | None = None, eve: Path = EVE, now: float | 
             except ValueError:
                 continue
             t = _ts(ev.get("timestamp"))
-            if t is None or t < since:
+            if t is None or t < since or t > now + SLACK_S:
                 continue
             src, dst = _norm(ev.get("src_ip")), _norm(ev.get("dest_ip"))
             if want is not None and want not in (src, dst):
@@ -363,7 +363,7 @@ def window(minutes: int, host: str | None = None, eve: Path = EVE, now: float | 
             # time it did not see (a rotation it missed, a cold start), so the read is not complete either
             complete = False
         severe_complete = covers or (complete and broke)
-        _merge_index(rows, idx, since, want)
+        _merge_index(rows, idx, since, want, now + SLACK_S)
     out = sorted(rows.values(), key=lambda r: (r["severity"], rank(r["src_ip"], r["dest_ip"]) if rank else 1,
                                                -(_ts(r["timestamp"]) or 0)))
     kept, cut = out[:ROWS_MAX], out[ROWS_MAX:]
@@ -678,9 +678,12 @@ def _index_step(eve: Path, index: Path, st: os.stat_result, now: float) -> dict:
     rows = {k: r for k, r in rows.items() if r.get("t_last", 0) >= keep_from}
     dropped_to = old.get("dropped_to") if old else None
     if len(rows) > INDEX_ROWS:
-        order = sorted(rows, key=lambda k: rows[k]["t_last"])
+        # Rows dated after now (a clock that was ahead wrote them, or this one was set back) go first: they are the
+        # last of any use, and the index is not incomplete for a minute that never was.
+        order = sorted(rows, key=lambda k: (rows[k]["t_last"] <= now + SLACK_S, rows[k]["t_last"]))
         cut = order[:len(rows) - INDEX_ROWS]
-        dropped_to = max([dropped_to or 0.0] + [rows[k]["key"][0] + 60.0 for k in cut])
+        past = [rows[k]["key"][0] + 60.0 for k in cut if rows[k]["t_last"] <= now + SLACK_S]
+        dropped_to = max([dropped_to or 0.0] + past) if past or dropped_to is not None else None
         for k in cut:
             del rows[k]
     gaps = [g for g in gaps if g[1] is None or g[1] >= keep_from][-20:]
@@ -717,13 +720,14 @@ def _index_covers(idx: dict, since: float) -> bool:
     return not any((g[1] is None or g[1] >= since) for g in idx.get("gaps") or [])
 
 
-def _merge_index(rows: dict, idx: dict, since: float, want: str | None) -> None:
+def _merge_index(rows: dict, idx: dict, since: float, want: str | None, until: float = float("inf")) -> None:
     """The index's severity-1 rows of the window into the read's rows (same key; the larger count: the index holds at
-    least what the read saw of the same bytes)."""
+    least what the read saw of the same bytes). A row dated after `until` is no alert of these minutes: it was written
+    by a clock that was ahead, or this one was set back."""
     merged: dict[tuple, dict] = {}
     for r in idx["rows"].values():
         minute, sid, src, dst, action = r["key"]
-        if r["t_last"] < since or (want is not None and want not in (src, dst)):
+        if r["t_last"] < since or r["t_last"] > until or (want is not None and want not in (src, dst)):
             continue
         key = (sid, src, dst, 1, action)
         m = merged.get(key)

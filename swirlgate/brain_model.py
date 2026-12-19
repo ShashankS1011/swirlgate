@@ -19,7 +19,7 @@ from pathlib import Path
 from swirlgate import config, fsio
 
 SECRET = "etc/swirlgate/brain-model.secret"
-KEY_RE = re.compile(r"^[!-~]{1,512}$")
+KEY_RE = re.compile(r"^[!-~]{1,512}\Z")
 MESSAGE = "1-512 printable characters without a space"
 GROUP = "swirlgate"
 
@@ -37,9 +37,13 @@ def _chown(p: Path) -> None:
         shutil.chown(p, user="root", group=GROUP)
 
 
-def write(root: Path | str, key: str, chown: Callable[[Path], None] = _chown) -> Path:
+def check(key: str) -> None:
     if not KEY_RE.match(key):
         raise SecretError(MESSAGE)
+
+
+def write(root: Path | str, key: str, chown: Callable[[Path], None] = _chown) -> Path:
+    check(key)
     target = path(root)
     fsio.atomic_write(target, key + "\n", mode=0o640)
     chown(target)
@@ -71,9 +75,10 @@ def read(root: Path | str) -> str | None:
     return text if KEY_RE.match(text) else None
 
 
-def prune(root: Path | str, cfg: config.Config) -> bool:
-    """A confirmed config (apply.prune_secrets): the key goes with the model. True when a file was removed."""
-    if cfg.brain is not None and cfg.brain.model is not None:
+def prune(root: Path | str, cfg: config.Config, keep: bool = False) -> bool:
+    """A confirmed config (apply.prune_secrets): the key goes with the model, unless `keep` (a model that is only
+    staged or on trial, see pending_secrets.protected). True when a file was removed."""
+    if keep or (cfg.brain is not None and cfg.brain.model is not None):
         return False
     p = path(root)
     if p.is_file():

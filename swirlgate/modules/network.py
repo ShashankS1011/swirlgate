@@ -26,9 +26,11 @@ reload`, no reboot). Editing a .link file alone does nothing to a NIC that is al
 from __future__ import annotations
 
 import ipaddress
+import json
+import re
 from pathlib import Path
 
-from swirlgate.config import (Config, ConfigError, Network, Port, Vlan, Wireguard, WireguardPeer,
+from swirlgate.config import (MAC_RE, Config, ConfigError, Network, Port, Vlan, Wireguard, WireguardPeer,
                               ipsec_device)
 from swirlgate.modules import ipsec, wireguard_keys
 
@@ -68,17 +70,96 @@ def _unit(sections: list[tuple[str, list[str]]]) -> str:
     return HEADER + "\n\n" + "\n\n".join(blocks) + "\n"
 
 
-# TSO/GSO off on every port: a router forwards, and forwarded packets gain nothing from the NIC segmenting
+# TSO/GSO off on a port: a router forwards, and forwarded packets gain nothing from the NIC segmenting
 # them, while Intel's e1000e (I217/I218/I219) hangs its transmit unit under a forwarded line-rate upload
 # with TSO on ("Detected Hardware Unit Hang", then link down). The .link applies them when udev adds the
 # NIC, so a running box takes them at the next boot. TCPSegmentationOffload= is IPv4 only
 # (tx-tcp-segmentation): without the TCP6 key the NIC still segments IPv6.
 OFFLOADS_OFF = ["TCPSegmentationOffload=false", "TCP6SegmentationOffload=false",
                 "GenericSegmentationOffload=false"]
+# Drivers of a NIC that is a software device in a hypervisor: nothing there can hang on segmentation, and
+# the host's own segmentation is cheaper than the guest's (a routed virtio port carries about twice the
+# rate with TSO/GSO on). Every other driver, and a NIC that cannot be found, keeps the setting off: the
+# list is what has been measured, not what is probably safe.
+OFFLOADS_ON_DRIVERS = frozenset({"virtio_net"})
+# What the offload decision reads: the NIC's address and driver. A module global like the other renderers'
+# roots, so a test can point it at a fake tree.
+SYS_NET = Path("/sys/class/net")
 
 
-def _link(port: Port) -> str:
-    keys = [f"Name={port.name}"] + OFFLOADS_OFF
+# Where the drivers seen are kept, per permanent MAC. In /etc, not under /var/lib/swirlgate: the early boot renders
+# the .link files before that is mounted, and that render must see what an earlier boot learned.
+DRIVERS_FILE = Path("/etc/swirlgate/port-drivers.json")
+_DRIVER_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+
+
+def _seen_driver(want: set[str]) -> str | None:
+    try:
+        entries = sorted(SYS_NET.iterdir())
+    except OSError:
+        return None
+    for d in entries:
+        try:
+            if (d / "address").read_text().strip().lower() in want and (d / "device").exists():
+                return (d / "device" / "driver").resolve().name or None
+        except OSError:
+            continue
+    return None
+
+
+def _remembered(file: Path | None = None) -> dict[str, str]:
+    try:
+        data = json.loads((DRIVERS_FILE if file is None else file).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k.lower(): v for k, v in data.items()
+            if isinstance(k, str) and MAC_RE.match(k.lower()) and isinstance(v, str) and _DRIVER_NAME.match(v)}
+
+
+def _driver_of(port: Port) -> str | None:
+    """The kernel driver of the NIC behind a port, found by its MAC (the permanent one, or the cloned one
+    when an earlier apply put it on the wire). When no NIC carries either address (the render runs before udev has
+    bound a driver that is a module, or the NIC is not there), the driver seen for that port's MAC before is used, so
+    that the same config renders the same file whenever it is rendered. None when neither is known."""
+    seen = _seen_driver({a.lower() for a in (port.mac, port.clone_mac) if a})
+    return seen if seen is not None else _remembered().get(port.mac.lower())
+
+
+def remember_drivers(cfg: Config, file: Path | None = None) -> bool:
+    """Write down the driver of every port's NIC that can be seen now; a port whose NIC cannot be seen keeps what
+    was written, and a MAC no port has any more is dropped. True when the file changed. Called after the NICs exist
+    (an activation, `boot_state`), never from `render`."""
+    file = DRIVERS_FILE if file is None else file
+    old = _remembered(file)
+    new: dict[str, str] = {}
+    for port in cfg.ports:
+        seen = _seen_driver({a.lower() for a in (port.mac, port.clone_mac) if a})
+        value = seen if seen is not None and _DRIVER_NAME.match(seen) else old.get(port.mac.lower())
+        if value:
+            new[port.mac.lower()] = value
+    if new == old and file.exists():
+        return False
+    if not new and not file.exists():
+        return False
+    from swirlgate import fsio
+    fsio.atomic_write(file, json.dumps(new, sort_keys=True) + "\n")
+    return True
+
+
+def _capture_addon_on(cfg: Config) -> bool:
+    """Suricata and Zeek read the wire on the router's own ports; with segmentation on they would see
+    packets larger than the link's MTU, which has not been measured for either."""
+    return any(bool(cfg.extra.get(k, {}).get("enabled")) for k in ("suricata", "zeek"))
+
+
+def _offloads_off(cfg: Config, port: Port) -> bool:
+    return _capture_addon_on(cfg) or _driver_of(port) not in OFFLOADS_ON_DRIVERS
+
+
+def _link(cfg: Config, port: Port) -> str:
+    keys = [f"Name={port.name}"] + (OFFLOADS_OFF if _offloads_off(cfg, port) else [])
     if port.clone_mac:
         # networkd's own policy would pick an address after udev set this one; and a NIC whose
         # permanent MAC the .link matched is still the NIC, whatever address it now carries.
@@ -170,6 +251,10 @@ def _network_unit(cfg: Config, net: Network, routes: list[tuple[str, str]], vlan
         keys += ["ConfigureWithoutCarrier=yes", "IPv4Forwarding=yes"]
     elif net.proto == "dhcp":
         keys = ["DHCP=ipv4", "IPv4Forwarding=yes"]
+        if getattr(net, "management_only", False):
+            # the last-resort network (swirlgate/lifeline.py) is for reaching the console, which needs no router:
+            # a default route from the server would give the box a way out that its minimal ruleset does not restrict
+            extra.append(("DHCPv4", ["UseRoutes=false", "UseGateway=false"]))
     else:                                        # none: carrier and LLA only, no addresses
         keys = ["ConfigureWithoutCarrier=yes"]
 
@@ -320,7 +405,7 @@ class NetworkModule:
                 out[DIR / f"30-swirlgate-{name}.network"] = _port_unit(cfg, name, net, vlans)
 
         for port in cfg.ports:
-            out[LINK_DIR / f"10-swirlgate-{port.name}.link"] = _link(port)
+            out[LINK_DIR / f"10-swirlgate-{port.name}.link"] = _link(cfg, port)
             port_files(port.name, vlans_on[port.name])
         for v in cfg.vlans:
             out[DIR / f"25-swirlgate-{v.name}.netdev"] = _vlan_netdev(v)

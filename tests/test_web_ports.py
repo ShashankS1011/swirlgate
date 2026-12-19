@@ -15,7 +15,7 @@ def test_the_page_offers_the_field_with_the_ports_own_mac_as_placeholder(env):
     assert 'name="clone_mac"' in page
     assert 'placeholder="02:00:00:00:00:01"' in page
     assert "MAC on the wire" in page
-    assert "Some ISPs only answer the router whose MAC they know" in page
+    assert "Some ISPs only answer" not in page
 
 
 def test_set_a_clone_mac(env):

@@ -33,7 +33,7 @@
 {% if me.is_admin %}
 <details{% if geo_error %} open{% endif %}>
 <summary>{% if geoip %}{% trans %}Change the blocked countries{% endtrans %}{% else %}{% trans %}Block countries{% endtrans %}{% endif %}</summary>
-{% if geo_error %}<p class="error">{{ geo_error }}</p>{% endif %}
+{% if geo_error %}<p class="error">{{ gettext(geo_error) }}</p>{% endif %}
 <form method="post" action="/firewall/countries" class="narrow">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <label>{% trans %}Country codes{% endtrans %} <input name="countries" value="{{ geoip.countries | join(' ') if geoip else '' }}"

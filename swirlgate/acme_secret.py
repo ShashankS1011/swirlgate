@@ -13,7 +13,7 @@ from pathlib import Path
 from swirlgate import config, fsio
 
 SECRET = "etc/swirlgate/acme.secret"
-TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{8,256}$")     # what API tokens look like; no space, no quote
+TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{8,256}\Z")     # what API tokens look like; no space, no quote
 
 
 class SecretError(ValueError):

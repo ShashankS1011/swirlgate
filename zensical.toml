@@ -63,7 +63,16 @@ nav = [
     ] },
     { "The brain" = [
       { "Overview" = "guides/brain-overview.md" },
-      { "Full guide" = "guides/brain.md" },
+      { "The guide: start here" = "guides/brain.md" },
+      { "Connect it: link, clock, updates" = "guides/brain-link.md" },
+      { "Install, pair and remove" = "guides/brain-install.md" },
+      { "Online, offline, first checkup" = "guides/brain-running.md" },
+      { "Reports and messages" = "guides/brain-messages.md" },
+      { "Modes, permissions, limits" = "guides/brain-permissions.md" },
+      { "The model" = "guides/brain-model.md" },
+      { "What it watches" = "guides/brain-monitoring.md" },
+      { "Defense" = "guides/brain-defense.md" },
+      { "Limits, checks, files" = "guides/brain-troubleshooting.md" },
     ] },
   ] },
   { "Reference" = [
@@ -83,6 +92,7 @@ nav = [
     { "Brand and logos" = "brand/README.md" },
   ] },
   { "Release notes" = [
+    { "0.0.61" = "releases/0.0.61.md" },
     { "0.0.60" = "releases/0.0.60.md" },
   ] },
 ]

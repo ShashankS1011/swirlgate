@@ -18,6 +18,7 @@ import json
 import sqlite3
 import time
 
+from swirlgate.web.rowid import RowId
 from fastapi import Depends, FastAPI, Form, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -81,7 +82,7 @@ def register(app: FastAPI) -> None:
         return tokens_page(request, session, conn, 200, new=(name.strip(), token))
 
     @app.post("/mcp-tokens/{token_id}/revoke", dependencies=[Depends(check_origin)])
-    def tokens_revoke(request: Request, token_id: int, csrf: str = Form(""),
+    def tokens_revoke(request: Request, token_id: RowId, csrf: str = Form(""),
                       session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         h["check_csrf"](session, csrf)
         try:

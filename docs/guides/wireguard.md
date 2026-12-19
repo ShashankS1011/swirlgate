@@ -25,6 +25,27 @@ allowed_ips = ["10.13.14.2/32"]
 preshared_key = true         # optional: a second secret for this peer
 ```
 
+## Editing in the console
+
+On the WireGuard page the interface's name opens a form for its address, zone and listen port, and a peer's
+name opens a form for its name, public key, allowed addresses, endpoint and keepalive; **Save** changes the
+record where it is and stages it like any other change. What stays as it is, on purpose:
+
+- **An interface keeps its name.** Its private key is stored under the name and the peers' configuration holds
+  the public key made from it; to use another name, make a new interface. The IPv6 address the form does not
+  show is kept.
+- **A preshared key is never shown and an edit never replaces or removes it.** A peer that has none can be
+  given one by ticking the box; a peer that has one keeps its name, because the key is stored under it (remove
+  the peer and add it again to rename it).
+- **Changing a peer's public key** makes it a different device: the device must be given the new key.
+
+A save from a form that is out of date (the record was changed or removed in another tab) is refused.
+
+A peer's name is its own on its interface: a second peer with the same name there is refused, by the forms and in
+a file you apply (`swirlgate validate` says `name 'phone' used twice on wg0`), because the name keys the peer's
+preshared key file and the edit and remove. A box whose running configuration already has such a pair keeps
+starting and takes unrelated changes; only a new duplicate is refused.
+
 ## Keys
 
 Neither key is in `swirlgate.toml`, so neither is in the config history, the staged config or a config

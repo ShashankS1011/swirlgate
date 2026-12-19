@@ -153,7 +153,7 @@ def test_the_script_is_a_static_file_the_csp_allows_and_the_page_has_no_inline_s
     assert not re.search(r"<script(?![^>]*\bsrc=)", page.text) and not re.search(r"\son[a-z]+=", page.text)
     js = client.get("/static/updates-watch.js")
     assert js.status_code == 200 and "javascript" in js.headers["content-type"]
-    assert "swirlgate-upgrade" in js.text and "location.reload" in js.text and "eval(" not in js.text
+    assert "/updates/state" in js.text and "location.reload" in js.text and "eval(" not in js.text
 
 
 def test_interrupted_run_is_named_with_its_start(env):
@@ -367,3 +367,70 @@ def test_an_unfinished_package_is_named_above_everything_else(env):
     assert "dpkg has not finished these packages: crowdsec 1.8.3, odd&lt;b&gt;." in t and "odd<b>" not in t
     priv.up.update(unfinished=[])
     assert "dpkg has not finished" not in client.get("/updates").text
+
+
+def test_a_failed_run_names_the_packages_and_keeps_what_was_upgraded(env):
+    t = _page_for(env, dict(NEW, outcome="failed: apt-get upgrade", result="failed", apt_exit=100,
+                            upgraded=[{"name": "libnew-dep", "from": None, "to": "2.0"}],
+                            failed_packages=["crowdsec"], not_fetched=["vendor-x"], restarted=["crowdsec.service"],
+                            error="E: Sub-process /usr/bin/dpkg returned an error code (1)"))
+    assert "failed: apt-get upgrade" in t
+    assert "dpkg could not finish: crowdsec." in t and "sudo dpkg --configure -a</code>" in t
+    assert "Not downloaded: vendor-x." in t
+    assert "started again or restarted by the run: crowdsec.service" in t
+    assert "but these packages were upgraded" in t and "<code>libnew-dep</code>" in t
+
+
+def test_a_clean_run_has_none_of_those_lines(env):
+    t = _page_for(env, NEW)
+    assert "dpkg could not finish" not in t and "Not downloaded" not in t and "restarted by the run" not in t
+
+
+def test_the_state_answer_is_one_small_helper_call_and_no_page(env):
+    client, csrf, stage, priv, running = env
+    priv.up["upgrade"] = RUNNING
+    r = client.get("/updates/state")
+    assert r.status_code == 200 and r.json() == {"state": "running"}
+    assert r.headers["cache-control"] == "no-store"
+    assert [c for c in priv.calls if "updates" in (c if isinstance(c, str) else c[0])] == ["updates-running"]
+
+
+def test_two_tabs_within_one_interval_share_one_helper_call(env):
+    client, csrf, stage, priv, running = env
+    client.get("/updates/state")
+    client.get("/updates/state")
+    assert priv.calls.count("updates-running") == 1
+
+
+def test_the_state_is_read_again_after_the_interval(env, monkeypatch):
+    from swirlgate.web import pages_updates
+    client, csrf, stage, priv, running = env
+    clock = [1000.0]
+    monkeypatch.setattr(pages_updates.time, "monotonic", lambda: clock[0])
+    assert client.get("/updates/state").json() == {"state": "idle"}
+    priv.up["upgrade"] = RUNNING
+    clock[0] += pages_updates.STATE_TTL - 0.5
+    assert client.get("/updates/state").json() == {"state": "idle"}
+    clock[0] += 1
+    assert client.get("/updates/state").json() == {"state": "running"}
+
+
+def test_a_helper_that_does_not_answer_is_unknown_not_idle(env):
+    client, csrf, stage, priv, running = env
+    priv.up_fail = "the root helper did not answer"
+    assert client.get("/updates/state").json() == {"state": "unknown"}
+
+
+def test_the_state_answer_needs_a_session(env):
+    client, csrf, stage, priv, running = env
+    client.cookies.clear()
+    r = client.get("/updates/state", follow_redirects=False)
+    assert r.status_code in (303, 401) and "state" not in (r.text if r.status_code == 401 else "")
+
+
+def test_the_page_says_the_configuration_was_rewritten_and_where_the_old_file_is(env):
+    t = _page_for(env, dict(NEW, config_rewritten={"notes": ["a tab inside the text became a space"],
+                                                   "history": "20251101-100000.toml"}))
+    assert "The configuration was rewritten in its plain form: a tab inside the text became a space" in t
+    assert "<code>20251101-100000.toml</code>" in t
+    assert "rewritten in its plain form" not in _page_for(env, NEW)

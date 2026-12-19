@@ -10,7 +10,8 @@ Shape:
   # DNS          fixed hardening (no /etc/hosts, cache) and where the servers come from: no-resolv
                  when [dns] upstream or [[dns.doh]] names them, else resolv-file= the uplink's own
                  servers (UPLINK_RESOLV, kept by swirlgate/uplink_dns.py), then rebind-domain-ok per
-                 [dns] rebind_domains, log-queries with [dns] log_queries, server per upstream (or,
+                 [dns] rebind_domains and rebind-localhost-ok (on unless [dns] rebind_localhost_ok = false),
+                 log-queries with [dns] log_queries, server per upstream (or,
                  with [[dns.doh]], one server line for dnscrypt-proxy on 127.0.0.1:5053, plus the plain
                  upstream only with doh_fallback = "plain"), and the canary names that make other DoH
                  clients step aside
@@ -67,6 +68,8 @@ def _dns_block(cfg: Config, port: int = 53) -> list[str]:
     own = bool(cfg.dns.upstream or cfg.dns.doh)
     out = []
     for x in DNS_BLOCK:
+        if x == "rebind-localhost-ok" and not cfg.dns.rebind_localhost_ok:
+            continue
         if x == "port=53":
             x = f"port={port}"
         elif x == "no-resolv" and not own:

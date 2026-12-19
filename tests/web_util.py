@@ -13,7 +13,8 @@ else:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from swirlgate import setup_code  # noqa: E402
+from swirlgate import privsock, setup_code, verbs  # noqa: E402
+from swirlgate.addons import REGISTRY  # noqa: E402
 from swirlgate.web.app import create_app  # noqa: E402
 from swirlgate.web.staging import Staging  # noqa: E402
 from tests.ai_switch import AI, SQUID  # noqa: E402
@@ -25,12 +26,24 @@ PASSWORD = "correct horse battery"
 class FakePriv:
     def __init__(self):
         self.calls = []
+        self.unanswered: set[str] = set()       # verbs a test asks that the fake does not answer (it fails otherwise)
+        # Where the helper looks for the records a secret belongs to (the running and the staged configuration); the
+        # `env` fixture sets them. A fake without them (a test that builds its own) checks no record.
+        self.running_path = None
+        self.staged_path = None
+        self.actors: list[tuple[str, str]] = []  # (verb, who the call says asked), for the verbs that take an actor
+        self.refusals_ok = False                # a call the socket would refuse answers as the socket does, not fails
         self.state = {"state": "idle"}
         self.refuse = None
+        self.apply_answer = None         # (code, answer) for an apply that does not get as far as arming the timer
         self.installed: set[str] = set()
         self.proxy_refuse: str | None = None     # what brain-proxy-install answers when it fails
         # the AI add-on's state is tests.ai_switch.AI (the `ai_addon` fixture), shared with the core
         self.ai_in_use: str | None = None        # what addon-remove ai answers when it refuses
+        self.data_paths: list[str] = []          # what addon-data lists as existing
+        self.data_blocked: str | None = None     # what addon-data answers when the configuration still uses the add-on
+        self.data_left: list[dict] = []          # what addon-remove-data could not delete
+        self.data_audit_fail = False             # the helper's answer when its audit line could not be written
         self.alerts: list[dict] = []
         self.neigh: list[dict] = []               # what `neighbours` answers (the pairing reads it)
         self.zeek: dict = {"nodes": [], "logs": []}
@@ -128,6 +141,7 @@ class FakePriv:
         self.nt_fail: str | None = None
         self.nt_test: dict = {"queued": True, "channel": ""}
         self.nt_secrets: set[str] = set()
+        self.nt_staged: set[str] = set()    # channels only the staged configuration has (not yet applied)
         self.rb_stage: dict = {"number": 3, "snapshot_date": "2026-11-20 07:15:02",
                                "description": "apt", "old_root": "@rootfs.before-3-20251121-123111",
                                "staged_at": 1795253471}
@@ -152,12 +166,57 @@ class FakePriv:
         self.cert_renew: dict = {"ok": True, "action": "issued", "error": None}
 
     def __call__(self, verb, *args, input=None):
+        # What the real socket does with the request before the helper sees it (verb known and the console's, its
+        # kind of socket, the argument count, the shape of every argument): a call it would refuse fails the test.
+        raw = json.dumps({"argv": [verb, *args], "input": input if input is not None else ""}).encode()
+        try:
+            privsock.check_request(raw, read_only=verb in verbs.READ_ONLY_VERBS)
+        except privsock.Refused as e:
+            if self.refusals_ok:            # a test that sends hostile input on purpose: the socket's own answer
+                return 2, {"error": f"swirlgate-priv: refused: {e}"}
+            raise AssertionError(f"the root helper's socket would refuse this call: {verb} {args}: {e}") from None
+        return self._answer(verb, *args, input=input)
+
+    def _secret(self, verb, input):
+        """What the helper's `_secret` does with the one line a secret verb reads: (line, None), or (None, the refusal
+        it prints): no input at all is refused, and an empty line where the verb cannot clear."""
+        text = input or ""
+        line = text[:-1] if text.endswith("\n") else text
+        if text == "":
+            why = f"{verb} reads the secret from stdin and got no input"
+            if verbs.VERBS[verb].clears:
+                why += "; to remove the stored one send an empty line"
+        elif line == "" and not verbs.VERBS[verb].clears:
+            why = f"{verb} was given an empty value; it cannot be stored"
+        else:
+            return line, None
+        return None, (2, {"error": why + " (nothing was changed)"})
+
+    def _holder(self, has):
+        """The configuration a secret may be stored against, as the helper picks it: the running one if `has(cfg)`,
+        else the staged copy, else None. `True` when this fake does not know where the configurations are."""
+        if self.running_path is None:
+            return True
+        from swirlgate import pending_secrets
+        for path in (self.running_path, self.staged_path):
+            cfg = pending_secrets.load(path) if path is not None else None
+            if cfg is not None and has(cfg):
+                return cfg
+        return None
+
+    def _answer(self, verb, *args, input=None):
         self.calls.append(verb if not args else (verb, *args))
         if input is not None:
             self.inputs.append((verb, input))
         if verb == "pppoe-password":
-            if '"' in input:
-                return 2, {"error": "1-128 printable ASCII characters, without \" or \\"}
+            from swirlgate import pppoe_secret
+            line, refused = self._secret(verb, input)
+            if refused:
+                return refused
+            try:
+                pppoe_secret.check(line)
+            except pppoe_secret.SecretError as e:
+                return 2, {"error": str(e)}
             self.pppoe["password_set"] = True
             return 0, {"set": True, "restarted": False}
         if verb == "pppoe-status":
@@ -165,23 +224,23 @@ class FakePriv:
         if verb == "neighbours":
             return 0, {"error": None, "neighbours": self.neigh}
         if verb == "addons":
-            return 0, {"addons": [{"name": "suricata", "title": "Suricata", "summary": "IDS",
+            return 0, {"addons": [{"name": "suricata", "title": REGISTRY["suricata"].title, "summary": REGISTRY["suricata"].summary,
                                    "installed": "suricata" in self.installed,
                                    "versions": {"suricata": "1:7.0.10-1" if "suricata" in self.installed else None}},
-                                  {"name": "zeek", "title": "Zeek", "summary": "metadata",
+                                  {"name": "zeek", "title": REGISTRY["zeek"].title, "summary": REGISTRY["zeek"].summary,
                                    "installed": "zeek" in self.installed,
                                    "versions": {"zeek-lts-core": "9.0.1-0" if "zeek" in self.installed else None}},
-                                  {"name": "crowdsec", "title": "CrowdSec", "summary": "bans",
+                                  {"name": "crowdsec", "title": REGISTRY["crowdsec"].title, "summary": REGISTRY["crowdsec"].summary,
                                    "installed": "crowdsec" in self.installed,
                                    "versions": {"crowdsec": "1.8.2-0" if "crowdsec" in self.installed else None}},
-                                  {"name": "openvpn", "title": "OpenVPN", "summary": "vpn",
+                                  {"name": "openvpn", "title": REGISTRY["openvpn"].title, "summary": REGISTRY["openvpn"].summary,
                                    "installed": "openvpn" in self.installed,
                                    "versions": {"openvpn": "2.6.14-1" if "openvpn" in self.installed else None}},
-                                  {"name": "ipsec", "title": "IPsec site-to-site", "summary": "vpn",
+                                  {"name": "ipsec", "title": REGISTRY["ipsec"].title, "summary": REGISTRY["ipsec"].summary,
                                    "installed": "ipsec" in self.installed,
                                    "versions": {"charon-systemd": "2.0.2-1" if "ipsec" in self.installed else None}},
                                   # built in, no packages; its link is /brain
-                                  {"name": "ai", "title": "AI", "summary": "MCP access for AI clients and the brain",
+                                  {"name": "ai", "title": REGISTRY["ai"].title, "summary": REGISTRY["ai"].summary,
                                    "installed": AI.on, "versions": {}, "page": "/brain"}]}
         if verb == "brain-proxy-install":
             if self.proxy_refuse:
@@ -195,6 +254,25 @@ class FakePriv:
             if args[0] == "ai":
                 AI.on = True
             return 0, {"name": args[0], "installed": True}
+        if verb == "addon-data":
+            return 0, {"name": args[0], "paths": self.data_paths, "blocked": self.data_blocked}
+        if verb == "addon-remove-data":
+            from swirlgate import textclean
+            from swirlgate.addons import install
+            # the helper's order: who asked, whether the add-on has data of its own, whether a configuration still
+            # names it, and only then the deletion
+            self.actors.append((verb, textclean.clean((input or "").split("\n")[0], 64) or "root"))
+            try:
+                if install.get(args[0]).builtin:
+                    return 2, {"error": f"the {install.get(args[0]).title} add-on has no data of its own to delete"}
+            except install.AddonError as e:
+                return 2, {"error": str(e)}
+            if self.data_blocked:
+                return 2, {"error": self.data_blocked}
+            self.installed.discard(args[0])
+            return 0, {"name": args[0], "installed": False, "deleted": [p for p in self.data_paths],
+                       "left": self.data_left, "kept": []} | (
+                           {"audit": "the audit line could not be written"} if self.data_audit_fail else {})
         if verb == "addon-remove" and args[0] == "ai" and self.ai_in_use:
             return 2, {"error": self.ai_in_use}         # the helper's own check is tests/test_addons.py's
         if verb == "addon-remove":
@@ -202,6 +280,16 @@ class FakePriv:
             if args[0] == "ai":
                 AI.on = False
             return 0, {"name": args[0], "installed": False}
+        if verb == "services-status":
+            return 0, {"units": []}
+        if verb == "ssh-failures":
+            return 0, {"sources": [], "cursor": None}
+        if verb == "zeek-scans":
+            return 0, {"available": False}
+        if verb == "neighbour-probe":
+            return 0, {"probed": False, "neighbours": []}
+        if verb == "suricata-window":
+            return 0, {"rows": []}
         if verb == "suricata-alerts":
             return 0, {"alerts": self.alerts}
         if verb == "ntp-status":
@@ -221,9 +309,20 @@ class FakePriv:
         if verb == "ipsec-status":
             return 0, self.ip
         if verb == "ipsec-psk":
-            from swirlgate.ipsec_psk import KEY_RE
-            if not KEY_RE.fullmatch((input or "").strip()):
-                return 2, {"error": "20-256 printable characters, without a space"}
+            from swirlgate import ipsec_psk
+            key, refused = self._secret(verb, input)
+            if refused:
+                return refused
+            try:
+                ipsec_psk.check_name(args[0])
+            except ipsec_psk.PskError:
+                return 2, {"error": "a tunnel name as in [[ipsec]] (a-z, 0-9, '-', at most 10)"}
+            if self._holder(lambda c: any(t.name == args[0] for t in c.ipsec)) is None:
+                return 2, {"error": f"no tunnel named '{args[0]}' in the running or the staged config"}
+            try:
+                ipsec_psk.check_key(key)
+            except ipsec_psk.PskError as e:
+                return 2, {"error": str(e)}
             return self.ip_psk
         if verb in ("crowdsec-status", "crowdsec-capi-check"):     # check-now answers the same
             return (2, {"error": self.cs_fail}) if self.cs_fail else (0, self.cs)
@@ -267,6 +366,8 @@ class FakePriv:
             return (2, {"error": "the helper died"}) if self.ipv6_fail else (0, self.ipv6)
         if verb == "counters":
             return (2, {"error": "the helper died"}) if self.counters_fail else (0, self.counters)
+        if verb == "updates-running":
+            return (2, {"error": self.up_fail}) if self.up_fail else (0, {"state": "running" if (self.up.get("upgrade") or {}).get("running") else "idle"})
         if verb == "updates-status":
             return (2, {"error": self.up_fail}) if self.up_fail else (0, self.up)
         if verb == "updates-refresh":
@@ -296,45 +397,91 @@ class FakePriv:
                 return 2, self.nt_test
             return 0, {**self.nt_test, "channel": args[0]}
         if verb == "notify-secret":
-            # like the real verb: the name is checked against the running config, the token arrives
-            # on stdin and is never echoed back
-            if args[0] not in self.nt.get("channels", {}):
-                return 2, {"error": f"no notification channel '{args[0]}' in the applied configuration"}
+            # like the real verb: the name is checked against the running config and the staged one (the add form
+            # stores the secret with the channel), the token arrives on stdin and is never echoed back
+            running = self.nt.get("channels", {})
+            if args[0] not in running and args[0] not in self.nt_staged:
+                return 2, {"error": f"no notification channel '{args[0]}' in the applied or the staged configuration"}
             if input == "\n":            # an empty line removes the secret
                 self.nt_secrets.discard(args[0])
-                self.nt["channels"][args[0]]["secret"] = False
+                if args[0] in running:
+                    running[args[0]]["secret"] = False
                 return 0, {"set": False, "channel": args[0]}
             if not (input or "").strip():
                 return 2, {"error": "one line on stdin"}
             self.nt_secrets.add(args[0])
-            self.nt["channels"][args[0]]["secret"] = True
+            if args[0] in running:
+                running[args[0]]["secret"] = True
             return 0, {"set": True, "channel": args[0]}
         if verb == "cert-status":
             return (2, {"error": self.cert_fail}) if self.cert_fail else (0, self.cert)
         if verb == "acme-secret":
             if self.cert_secret_silent:
                 return 2, {}
-            from swirlgate.acme_secret import TOKEN_RE
-            if input == "\n":
+            from swirlgate import acme_secret, config
+            token, refused = self._secret(verb, input)
+            if refused:
+                return refused
+            if token == "":
+                if args[0] not in config.ACME_PROVIDERS:
+                    return 2, {"error": "provider: " + " | ".join(config.ACME_PROVIDERS)}
                 self.cert["secret_set"], self.cert["secret_provider"] = False, None
                 return 0, {"set": False, "removed": True}
-            if not TOKEN_RE.fullmatch((input or "").strip()):
-                return 2, {"error": "8-256 characters: letters, digits and . _ ~ + / = - (no spaces, no quotes)"}
+            try:
+                acme_secret.check(args[0], token)
+            except acme_secret.SecretError as e:
+                return 2, {"error": str(e)}
             self.cert["secret_set"], self.cert["secret_provider"] = True, args[0]
             return 0, {"set": True, "provider": args[0]}
         if verb == "cert-renew":
             return (0, self.cert_renew) if self.cert_renew.get("ok") else (2, self.cert_renew)
         if verb == "brain-model-key":
             # like the real verb: the key arrives on stdin and is never echoed back; an empty line removes it
+            from swirlgate import brain_model
+            line, refused = self._secret(verb, input)
+            if refused:
+                return refused
             if self.bm_refuse:
                 return 2, {"error": self.bm_refuse}
-            return 0, {"set": bool((input or "").strip())}
+            # only while the applied (or the staged) configuration has a [brain.model]: a key for no model is refused
+            if self._holder(lambda c: c.brain is not None and c.brain.model is not None) is None:
+                return 2, {"error": "no [brain.model] in the applied configuration"}
+            if line:
+                try:
+                    brain_model.check(line)
+                except brain_model.SecretError as e:
+                    return 2, {"error": str(e)}
+            return 0, {"set": bool(line)}
         if verb == "actions-status":
             return (2, {"error": self.act_fail}) if self.act_fail else (0, self.act)
         if verb == "action-add":
+            from swirlgate import actions, textclean
+            try:
+                req = json.loads(input)
+            except ValueError:
+                return 2, {"error": "the request is not one JSON object"}
+            if privsock._asks_force(input):
+                # the socket refuses it for the console's user before the helper runs
+                raise AssertionError("the root helper's socket refuses force from the console's user: action-add")
+            types = {"kind": str, "target": str, "minutes": int, "reason": str, "actor": str, "force": bool}
+            if not isinstance(req, dict) or set(req) - set(types) or not {"kind", "target"} <= set(req) \
+                    or any(not isinstance(v, types[k]) or (k == "minutes" and isinstance(v, bool))
+                           for k, v in req.items()):
+                return 2, {"error": "the request is {kind, target, minutes, reason, actor, force} "
+                                    "(kind and target required)"}
+            req.setdefault("minutes", actions.DEFAULT_MINUTES)
+            req["actor"] = textclean.clean(req.get("actor"), 64) or "root"
+            try:
+                req["target"] = actions.normalise(req["kind"], req["target"])
+                if not actions.MIN_MINUTES <= req["minutes"] <= actions.MAX_MINUTES:
+                    raise actions.ActionError("minutes: %d to %d" % (actions.MIN_MINUTES, actions.MAX_MINUTES))
+                if len(req.get("reason", "")) > actions.MAX_REASON or not req.get("reason", "").isprintable():
+                    raise actions.ActionError("the reason: at most %d characters, no line breaks or control "
+                                              "characters" % actions.MAX_REASON)
+            except actions.ActionError as e:
+                return 2, {"error": str(e)}
             if self.act_refuse:
                 return 2, {"error": self.act_refuse}
-            req = json.loads(input)
             n = 1 + max([a["id"] for a in self.act["live"] + self.act["recent"]], default=0)
             a = {"id": n, "kind": req["kind"], "target": req["target"], "created_at": 1795253471,
                  "expires_at": 1795253471 + req["minutes"] * 60, "seconds_left": req["minutes"] * 60,
@@ -354,6 +501,10 @@ class FakePriv:
             return 0, {"action": a}
         if verb == "doctor":
             return (2, {"error": "the helper died"}) if self.doctor_fail else (0, self.doctor)
+        if verb == "secrets-sweep":
+            if getattr(self, "sweep_fails", False):
+                return 2, {"error": "the sweep could not run"}
+            return 0, {"removed": ["secret.pending.removed notify phone"] if getattr(self, "sweep_removes", False) else []}
         if verb == "state":
             return 0, self.state
         if verb == "apply":
@@ -361,9 +512,13 @@ class FakePriv:
                 self.apply_gate.wait(10)
             if self.refuse:
                 return 2, {"error": self.refuse}
+            if self.apply_answer:
+                return self.apply_answer
             self.state = {"state": "pending", "deadline": 10**10, "started": 1}
             return 0, {"state": "pending", "deadline": 10**10, "failures": []}
         if verb == "confirm":
+            if getattr(self, "confirm_refused", None):          # the root helper refused: the state is as it was
+                return 2, {"error": self.confirm_refused}
             self.state = {"state": "idle", "confirmed": 5}
             if getattr(self, "confirm_failures", None):        # kept, but the initramfs rebuild failed
                 return 1, {"state": "idle", "failures": self.confirm_failures}
@@ -371,7 +526,10 @@ class FakePriv:
         if verb == "rollback":
             self.state = {"state": "idle", "rolled_back": 6}
             return 0, {"state": "idle"}
-        return 2, {"error": "?"}
+        if verb in self.unanswered:
+            return 2, {"error": "?"}
+        raise AssertionError(f"FakePriv has no answer for {verb!r}: a test that asks for it on purpose lists it in "
+                             "`priv.unanswered`; otherwise the fake needs the verb")
 
 
 def csrf_of(client) -> str:
@@ -394,6 +552,7 @@ def env(tmp_path, monkeypatch):
     r = client.post("/setup", data={"code": code, "username": "admin", "password": PASSWORD,
                                     "password2": PASSWORD}, follow_redirects=False)
     assert r.status_code == 303
+    priv.running_path, priv.staged_path = running, stage.staged_path
     return client, csrf_of(client), stage, priv, running
 
 
@@ -405,3 +564,11 @@ def viewer(env):
     client.post("/logout", data={"csrf": csrf})
     client.post("/login", data={"username": "eve", "password": PASSWORD})
     return client, csrf_of(client), stage
+
+
+def was(stage, section: str, name: str) -> str:
+    """The digest an edit form carries for a record of the staged config (what its hidden `was` field holds)."""
+    from swirlgate.web.pages import fingerprint
+    cfg, _ = stage.load()
+    rows = {"network": cfg.networks, "notify": cfg.notify}[section]
+    return fingerprint(next(r for r in rows if r.name == name))

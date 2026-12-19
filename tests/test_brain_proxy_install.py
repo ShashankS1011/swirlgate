@@ -217,7 +217,7 @@ def test_the_upgrade_says_nothing_without_a_proxy_to_run(tmp_path, squid):
 
 def test_postinst_prints_it_and_never_fails_on_it():
     postinst = (Path(__file__).resolve().parent.parent / "packaging/debian/postinst").read_text()
-    assert "timeout 30 python3 -m swirlgate.modules.brain_proxy --notices 2>/dev/null || true" in postinst
+    assert "timeout 30 python3 -I -m swirlgate.modules.brain_proxy --notices 2>/dev/null || true" in postinst
 
 
 def test_the_upgrade_names_a_registry_that_now_resolves_inside(tmp_path, monkeypatch):

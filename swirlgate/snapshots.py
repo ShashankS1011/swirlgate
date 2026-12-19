@@ -21,7 +21,10 @@ admin can act on; `status` never raises. snapper's JSON is parsed defensively (`
 missing key becomes blank and an unknown one is ignored."""
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
+import os
 import re
 import subprocess
 import time
@@ -29,7 +32,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-from swirlgate import updates
+from swirlgate import fsio, updates
 
 Run = Callable[[list[str]], subprocess.CompletedProcess]
 
@@ -208,7 +211,30 @@ TOP_MOUNT = "/run/swirlgate-btrfs-top"
 ROLLBACK_STATE = "var/lib/swirlgate/rollback.json"   # in /var/lib/swirlgate, which survives the rollback
 # An old root's name is ours, built from the snapshot number and a stamp; anything else is not a
 # name the caller may hand us.
-OLD_ROOT_RE = re.compile(r"^@rootfs\.before-\d{1,9}-\d{8}-\d{6}$")
+OLD_ROOT_RE = re.compile(r"^@rootfs\.before-\d{1,9}-\d{8}-\d{6}\Z")
+
+
+# A record written before the two renames of the fallback path and removed after them, in the same place as
+# ROLLBACK_STATE (it survives the rename): a box that lost power between them has no @rootfs, and this says
+# what to finish (`repair_plan`, `python3 -m swirlgate.snapshots repair`, the guide).
+INFLIGHT_STATE = "var/lib/swirlgate/rollback-inflight.json"
+RENAME_EXCHANGE = 2
+AT_FDCWD = -100
+
+
+def _exchange_subvolumes(a: str, b: str) -> None:
+    """Swap two names on one filesystem in one step (renameat2 with RENAME_EXCHANGE): at no moment is either
+    missing. OSError when the C library or the kernel cannot (older glibc, a filesystem that does not take it)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(libc, "renameat2", None)
+    if fn is None:
+        raise OSError(errno.ENOSYS, "renameat2 is not in the C library")
+    if fn(AT_FDCWD, os.fsencode(a), AT_FDCWD, os.fsencode(b), RENAME_EXCHANGE) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+
+
+EXCHANGE: Callable[[str, str], None] = _exchange_subvolumes      # the tests put their own here
 
 
 class RollbackError(Exception):
@@ -538,6 +564,98 @@ def rollback_state(run: Run, root: Path, lay: dict, sizes: dict[str, int | None]
     return section, errors
 
 
+def _swap_by_renames(run: Run, root: Path, top_root: str, copy: str, old_root: str) -> None:
+    """The way for a kernel or filesystem that cannot exchange two names: the root moves aside, then the copy
+    moves in, and between the two there is no @rootfs. The in-flight record is written first and removed after
+    the second move, so a box that loses power in between says what to finish (repair_plan)."""
+    mark = root / INFLIGHT_STATE
+    try:
+        fsio.atomic_write(mark, json.dumps({"old_root": old_root, "copy": f"{ROOT_SUBVOL}.new"}) + "\n")
+    except OSError as e:
+        _run(run, ["btrfs", "subvolume", "delete", copy])
+        raise RollbackError(f"the in-flight record {mark} could not be written ({e.strerror or e}): "
+                            "nothing was changed") from e
+    r = _run(run, ["mv", top_root, f"{TOP_MOUNT}/{old_root}"])
+    if r is None or r.returncode != 0:
+        _run(run, ["btrfs", "subvolume", "delete", copy])
+        mark.unlink(missing_ok=True)
+        raise RollbackError(f"moving the current root aside failed: "
+                            f"{_why(r) if r else 'mv did not run'}")
+    r = _run(run, ["mv", copy, top_root])
+    if r is None or r.returncode != 0:
+        back = _run(run, ["mv", f"{TOP_MOUNT}/{old_root}", top_root])
+        if back is not None and back.returncode == 0:
+            mark.unlink(missing_ok=True)
+            note = ""
+        else:
+            note = f" — the current root is still named {old_root}, move it back"
+        raise RollbackError(f"moving the copy into place failed: "
+                            f"{_why(r) if r else 'mv did not run'}{note}")
+    mark.unlink(missing_ok=True)
+
+
+def repair_plan(names: list[str], marker: dict | None) -> tuple[list[tuple[str, str]], str]:
+    """What finishes (or undoes) a rollback that was cut in the middle of its two renames, from the top-level
+    subvolume names the filesystem has and the in-flight record: ([(from, to), ...], one line saying why).
+    Only a box with no `@rootfs` and a record is acted on, and only when the names the record gives are
+    there; anything else is left to a person.
+
+      the copy is there, the old root is there   -> the copy becomes @rootfs: the rollback finishes
+      only the old root is there                  -> the old root becomes @rootfs: back where it was
+      @rootfs is there                            -> nothing to repair (the record is stale)"""
+    if not isinstance(marker, dict):
+        return [], "no in-flight record: nothing to repair"
+    old, copy = marker.get("old_root"), marker.get("copy")
+    if not (isinstance(old, str) and OLD_ROOT_RE.match(old) and copy == f"{ROOT_SUBVOL}.new"):
+        return [], "the in-flight record is not one this version wrote: nothing was touched"
+    if ROOT_SUBVOL in names:
+        return [], f"{ROOT_SUBVOL} is there: nothing to repair"
+    if copy in names and old in names:
+        return [(copy, ROOT_SUBVOL)], f"{ROOT_SUBVOL} is missing: the snapshot's copy takes its place"
+    if old in names:
+        return [(old, ROOT_SUBVOL)], f"{ROOT_SUBVOL} is missing and no copy was made: the old root goes back"
+    return [], f"{ROOT_SUBVOL} is missing and neither {copy} nor {old} is there: a person has to look"
+
+
+def repair(top: str, run: Run) -> list[str]:
+    """Carry out repair_plan on a top-level mount (read-write, from a rescue system or the box itself): the
+    in-flight record is read from `<top>/@var_lib_swirlgate`. Returns what was done, one line each."""
+    marker_path = Path(top) / "@var_lib_swirlgate" / Path(INFLIGHT_STATE).name
+    try:
+        marker = json.loads(marker_path.read_text())
+    except (OSError, ValueError):
+        marker = None
+    r = _run(run, ["btrfs", "subvolume", "list", top])
+    names = [n for n in parse_subvol_list(r.stdout) if "/" not in n] if r is not None and r.returncode == 0 else []
+    plan, why = repair_plan(names, marker)
+    done = [why]
+    for src, dst in plan:
+        r = _run(run, ["mv", f"{top}/{src}", f"{top}/{dst}"])
+        if r is None or r.returncode != 0:
+            done.append(f"mv {src} {dst} failed: {_why(r) if r else 'mv did not run'}")
+            return done
+        done.append(f"renamed {src} to {dst}")
+    if plan:
+        marker_path.unlink(missing_ok=True)
+    return done
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python3 -m swirlgate.snapshots repair TOP`: TOP is the btrfs top level (subvolid=5) mounted read-write."""
+    import sys
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 2 or argv[0] != "repair":
+        print("usage: python3 -m swirlgate.snapshots repair TOP   (TOP: the btrfs top level, mounted read-write)",
+              file=sys.stderr)
+        return 2
+
+    def run(a: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(a, capture_output=True, text=True, timeout=60)
+    for line in repair(argv[1], run):
+        print(line)
+    return 0
+
+
 def stage(run: Run, number, now: float | None = None, root: Path = Path("/")) -> dict:
     """Stage a rollback to snapshot `number`: rename, and wait for a reboot to finish it.
 
@@ -554,6 +672,7 @@ def stage(run: Run, number, now: float | None = None, root: Path = Path("/")) ->
         raise RollbackError(busy)
     now = time.time() if now is None else float(now)
 
+    warning = None
     _mount_top(run, lay["source"])
     try:
         if _staged_or_refuse(run) is True:
@@ -570,27 +689,29 @@ def stage(run: Run, number, now: float | None = None, root: Path = Path("/")) ->
         if r.returncode != 0:
             _run(run, ["btrfs", "subvolume", "delete", copy])        # a half-made copy, if any
             raise RollbackError(f"copying snapshot #{snap['number']} failed: {_why(r)}")
-        r = _run(run, ["mv", top_root, f"{TOP_MOUNT}/{old_root}"])
-        if r is None or r.returncode != 0:
-            _run(run, ["btrfs", "subvolume", "delete", copy])
-            raise RollbackError(f"moving the current root aside failed: "
-                                f"{_why(r) if r else 'mv did not run'}")
-        r = _run(run, ["mv", copy, top_root])
-        if r is None or r.returncode != 0:
-            back = _run(run, ["mv", f"{TOP_MOUNT}/{old_root}", top_root])
-            note = "" if back is not None and back.returncode == 0 else \
-                f" — the current root is still named {old_root}, move it back"
-            raise RollbackError(f"moving the copy into place failed: "
-                                f"{_why(r) if r else 'mv did not run'}{note}")
+        try:
+            EXCHANGE(top_root, copy)
+        except OSError:
+            _swap_by_renames(run, root, top_root, copy, old_root)
+        else:
+            # @rootfs is the copy now and the old root is at `copy`: a box that loses power here boots the
+            # snapshot. Only the old root's name is left to give; never a moment without an @rootfs.
+            r = _run(run, ["mv", copy, f"{TOP_MOUNT}/{old_root}"])
+            if r is None or r.returncode != 0:
+                # The rollback is staged whatever this rename does: the record is written all the same, and the name
+                # the old root still carries is a warning, not a failure.
+                warning = (f"naming the old root failed: {_why(r) if r else 'mv did not run'}; it is still named "
+                           f"{ROOT_SUBVOL}.new (rename it to {old_root})")
     finally:
         _umount_top(run)
 
     record = {"number": snap["number"], "snapshot_date": snap["date"],
               "description": snap["description"], "old_root": old_root, "staged_at": int(now)}
+    if warning:
+        record["warning"] = warning
     path = root / ROLLBACK_STATE
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(record) + "\n")
+        fsio.atomic_write(path, json.dumps(record) + "\n")
     except OSError as e:
         # The rename is done; the box will boot the snapshot. Without the record we cannot report it
         # or cancel it, so say so plainly rather than pretending the stage failed.
@@ -816,3 +937,8 @@ def table(st: dict) -> str:
     for e in st.get("errors") or []:
         lines.append(f"error     {e}")
     return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())

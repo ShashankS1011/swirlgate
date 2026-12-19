@@ -43,3 +43,11 @@ def test_dns_queries_with_logging_off_is_feature_off(conn):  # noqa: F811
     res = call(client, make_ctx(conn, cfg, client, None), w["tool"], {"minutes": 1})["result"]
     assert res["isError"] is True and res["content"][0]["text"] == w["message"] == mcp.DNS_QUERIES_OFF
     assert res["structuredContent"] == {"reason": "feature_off"}
+
+
+def test_the_on_trial_protected_refusal_says_the_pinned_words():
+    from swirlgate import brain_act
+    w = WORDS["protected_on_trial"]
+    assert brain_act.PROTECTED_ON_TRIAL_MESSAGE == w["message"]
+    assert brain_act.PROTECTED_ON_TRIAL_MESSAGE.endswith(w["mark"])
+    assert brain_act.PROTECTED_ON_TRIAL_MESSAGE.startswith(brain_act.PROTECTED_MESSAGE)

@@ -1,4 +1,5 @@
 """swirlgate doctor reads a fake root tree and a fake command runner; nothing here needs root."""
+import re
 import json
 import subprocess
 from pathlib import Path
@@ -37,7 +38,7 @@ SS_GOOD = ('tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
 
 def runner(sshd=SSHD_T_GOOD, ss=SS_GOOD, periodic='APT::Periodic::Unattended-Upgrade "1";',
            netflow_state="active", suricata_state="active", dpkg_status="ii  adduser 3.152\n", apt_state="inactive",
-           lock_rc=0):
+           lock_rc=0, doh_log=""):
     def run(argv):
         if argv[:2] == ["systemctl", "is-active"] and "apt-daily.service" in argv:      # updates.busy
             return subprocess.CompletedProcess(argv, 0, "\n".join([apt_state] * 3) + "\n", "")
@@ -52,6 +53,8 @@ def runner(sshd=SSHD_T_GOOD, ss=SS_GOOD, periodic='APT::Periodic::Unattended-Upg
             return subprocess.CompletedProcess(argv, 0, "ext4   /dev/sda2  rw,relatime\n", "")
         if argv[0] in ("snapper", "btrfs"):            # ... with neither tool installed
             return subprocess.CompletedProcess(argv, 127, "", "command not found")
+        if argv[0] == "journalctl":                    # the DoH proxy's log; empty unless a test gives one
+            return subprocess.CompletedProcess(argv, 0, doh_log, "")
         if argv[0] == "nft":                           # no ruleset loaded (brain_check renders one)
             return subprocess.CompletedProcess(argv, 1, "", "Error: No such file or directory")
         out = {"sshd": sshd, "ss": ss, "apt-config": periodic}[argv[0]]
@@ -74,7 +77,7 @@ def test_a_hardened_box_is_all_ok(tmp_path):
     hardened_tree(tmp_path)
     checks = doctor.run_all(tmp_path, runner(), is_root=True)
     assert {c.name: c.level for c in checks} == {
-        "sysctl": "ok", "ssh": "ok", "updates": "ok", "reboot": "ok", "packages": "ok", "secure-boot": "ok", "boot-entries": "skip",
+        "sysctl": "ok", "ssh": "ok", "updates": "ok", "reboot": "ok", "packages": "ok", "units": "ok", "boot-config": "ok", "secure-boot": "ok", "boot-entries": "skip",
         "apparmor": "ok", "sudo": "ok", "listen": "ok", "netflow": "ok", "suricata-ips": "skip",
         "geoip": "ok", "dns-servers": "skip", "dns-feeds": "ok", "notify": "skip", "brain-link": "skip", "brain-host": "skip", "user-names": "skip", "brain-model": "skip", "brain-limits": "skip", "brain-updates": "skip",
         # this fake box has no [suricata] section at all, so the sources check skips
@@ -82,7 +85,7 @@ def test_a_hardened_box_is_all_ok(tmp_path):
         "actions-sync": "skip",                                 # no rendered bridge table
         "ssh-failures": "skip",                                 # no brain configured
         "crowdsec-console": "skip", "openvpn": "skip",          # no config at all on this fake box
-        "ipsec": "skip",                                        # same reason
+        "ipsec": "skip", "zeek": "skip", "crowdsec": "skip",                      # same reason
         "console-cert": "skip", "console-name": "skip",         # same reason
         "ssh-keys": "ok",
         # this fake box never set a zone and says so — a warning, not a failure
@@ -127,6 +130,33 @@ def test_dropin_overridden_by_an_earlier_file(tmp_path):
     assert c.level == "fail" and "overridden" in c.detail and "permitrootlogin without-password" in c.detail
 
 
+def test_the_banner_that_names_the_package_version_is_a_failure(tmp_path):
+    hardened_tree(tmp_path)
+    sshd = SSHD_T_GOOD.replace("debianbanner no", "debianbanner yes")
+    c = by_name(doctor.run_all(tmp_path, runner(sshd=sshd), is_root=True))["ssh"]
+    assert c.level == "fail" and "debianbanner yes" in c.detail
+    assert by_name(doctor.run_all(tmp_path, runner(), is_root=True))["ssh"].level == "ok"
+
+
+def test_the_shipped_sshd_snippet_turns_the_banner_suffix_off():
+    """What the package installs says what the doctor wants: the two cannot drift apart."""
+    from pathlib import Path
+    snippet = (Path(doctor.__file__).parent.parent / "packaging/ssh/10-swirlgate.conf").read_text()
+    keys = {line.split()[0].lower(): line.split()[1].lower() for line in snippet.splitlines()
+            if line.strip() and not line.startswith("#")}
+    assert all(keys.get(k) == v for k, v in doctor.SSHD_WANT.items())
+    assert keys["debianbanner"] == "no"
+
+
+def test_the_shipped_sshd_snippet_keeps_one_address_below_the_limit_everyone_shares():
+    """sshd's own MaxStartups starts dropping at ten connections that have not signed in; one address gets fewer."""
+    from pathlib import Path
+    snippet = (Path(doctor.__file__).parent.parent / "packaging/ssh/10-swirlgate.conf").read_text()
+    keys = {line.split()[0].lower(): line.split()[1] for line in snippet.splitlines()
+            if line.strip() and not line.startswith("#")}
+    assert 0 < int(keys["persourcemaxstartups"]) < 10
+
+
 def test_without_root_the_root_checks_skip_instead_of_guessing(tmp_path):
     hardened_tree(tmp_path)
     checks = by_name(doctor.run_all(tmp_path, runner(), is_root=False))
@@ -148,6 +178,15 @@ def test_updates_missing_or_turned_off(tmp_path):
     (tmp_path / "usr/bin/unattended-upgrade").unlink()
     assert by_name(doctor.run_all(tmp_path, runner(), is_root=True))["updates"].detail == \
         "unattended-upgrades is not installed"
+
+
+def test_updates_warns_while_a_package_source_failed(tmp_path):
+    hardened_tree(tmp_path)
+    put(tmp_path, "var/lib/swirlgate/apt-lists-failed", "Err:1 http://apt.example.org stable InRelease\n")
+    c = by_name(doctor.run_all(tmp_path, runner(), is_root=True))["updates"]
+    assert c.level == "warn" and "incomplete" in c.detail and "apt.example.org" in c.detail
+    (tmp_path / "var/lib/swirlgate/apt-lists-failed").unlink()
+    assert by_name(doctor.run_all(tmp_path, runner(), is_root=True))["updates"].level == "ok"
 
 
 def test_pending_reboot_warns_with_the_packages(tmp_path):
@@ -203,8 +242,9 @@ def test_json_report(tmp_path):
     hardened_tree(tmp_path)
     text, code = doctor.report(doctor.run_all(tmp_path, runner(), is_root=True), as_json=True)
     rows = json.loads(text)
-    assert code == 0 and rows[0] == {"name": "sysctl", "level": "ok",
-                                     "detail": rows[0]["detail"], "fix": ""}
+    # `key` and `accepted` are what an accepted warning adds (swirlgate/accepted.py); the four before them are unchanged
+    assert code == 0 and rows[0] == {"name": "sysctl", "level": "ok", "detail": rows[0]["detail"], "fix": "",
+                                     "key": "", "accepted": None}
 
 
 def test_parse_ss_ipv6_and_no_process():
@@ -989,19 +1029,19 @@ def test_a_model_on_the_brain_or_your_network_stays_on_your_network(tmp_path):
 def test_a_hosted_model_is_a_warning_that_names_the_host(tmp_path):
     c = model_check(tmp_path, MINIMAL + BRAIN_DIRECT + model_text("https://api.example.net/v1", extra="allow_external = true\n"))
     assert c.level == "warn" and "api.example.net" in c.detail and "outside your network" in c.detail
-    assert "household" not in c.detail and "shared network" not in c.detail      # no grants, a direct link
+    assert "activity data" not in c.detail and "shared network" not in c.detail      # no grants, a direct link
     assert "Add-ons → Brain" in c.fix
 
 
-def test_a_hosted_model_with_household_groups_says_household_data_leaves(tmp_path):
+def test_a_hosted_model_with_activity_groups_says_activity_data_leaves(tmp_path):
     grants = '\n[brain.grants]\nmanagement = ["health"]\nmonitoring = ["health", "dns", "devices"]\ndefense = ["block"]\n'
     c = model_check(tmp_path, MINIMAL + BRAIN_DIRECT + grants +
                     model_text("https://api.example.net/v1", extra="allow_external = true\n"))
-    assert c.level == "warn" and "household data leaves with it (devices, dns granted)" in c.detail
+    assert c.level == "warn" and "activity data leaves with it (devices, dns granted)" in c.detail
     read_only = '\n[brain.grants]\nmanagement = ["health", "config", "alerts"]\n'
     c = model_check(tmp_path, MINIMAL + BRAIN_DIRECT + read_only +
                     model_text("https://api.example.net/v1", extra="allow_external = true\n"))
-    assert c.level == "warn" and "household" not in c.detail
+    assert c.level == "warn" and "activity data" not in c.detail
 
 
 def test_a_hosted_model_on_a_lan_link_adds_the_shared_network_warning(tmp_path):
@@ -1309,3 +1349,117 @@ def test_packages_with_a_broken_dpkg_query_is_a_skip(tmp_path):
         return base(argv)
     c = by_name(doctor.run_all(tmp_path, run, is_root=True))["packages"]
     assert c.level == "skip" and "boom" in c.detail
+
+
+CROWDSEC_LOCAL = 'tcp LISTEN 0 4096 127.0.0.1:6092 0.0.0.0:* users:(("crowdsec",pid=7,fd=9))\n'
+
+
+def test_crowdsecs_own_local_port_is_expected_on_loopback(tmp_path):
+    c = doctor.check_listen(_ss(CROWDSEC_LOCAL + 'tcp LISTEN 0 4096 [::1]:6092 [::]:* users:(("crowdsec",pid=7,fd=10))\n'),
+                            is_root=True, root=tmp_path)
+    assert c.level == "ok", c.detail
+
+
+def test_that_port_still_warns_on_a_network_address_or_for_another_program(tmp_path):
+    ss = ('tcp LISTEN 0 4096 192.0.2.1:6092 0.0.0.0:* users:(("crowdsec",pid=7,fd=9))\n'
+          'tcp LISTEN 0 4096 127.0.0.1:6092 0.0.0.0:* users:(("python3",pid=8,fd=9))\n')
+    c = doctor.check_listen(_ss(ss), is_root=True, root=tmp_path)
+    assert c.level == "warn" and c.detail == "unexpected: tcp 127.0.0.1:6092 python3, tcp 192.0.2.1:6092 crowdsec"
+
+
+def _state(tmp_path, record):
+    put(tmp_path, "var/lib/swirlgate/state.json", json.dumps({"state": "idle", "boot_fallback": record}))
+
+
+def test_boot_config_is_ok_without_a_record_or_a_state_file(tmp_path):
+    assert doctor.check_boot_config(tmp_path).level == "ok"
+    put(tmp_path, "var/lib/swirlgate/state.json", "{broken")
+    assert doctor.check_boot_config(tmp_path).level == "ok"
+    put(tmp_path, "var/lib/swirlgate/state.json", json.dumps({"state": "idle"}))
+    assert doctor.check_boot_config(tmp_path).level == "ok"
+
+
+def test_boot_config_warns_when_the_box_runs_an_earlier_config(tmp_path):
+    _state(tmp_path, {"used": "20251201-100000.toml", "why": "unknown key [system] flux", "at": 1})
+    c = doctor.check_boot_config(tmp_path)
+    assert c.level == "warn" and "20251201-100000.toml" in c.detail and "flux" in c.detail
+    assert "install" in c.fix
+
+
+def test_boot_config_fails_when_there_is_nothing_to_fall_back_to(tmp_path):
+    _state(tmp_path, {"used": None, "why": "cut short", "at": 1})
+    c = doctor.check_boot_config(tmp_path)
+    assert c.level == "fail" and "no network configuration" in c.detail and "factory-config" in c.fix
+
+
+def test_boot_config_says_the_files_could_not_be_read_when_the_certificate_was_the_cause(tmp_path):
+    _state(tmp_path, {"used": "20251201-100000.toml", "at": 1,
+                      "why": "config is invalid: console.cert: /srv/certs/console.pem: cannot be read"})
+    c = doctor.check_boot_config(tmp_path)
+    assert c.level == "warn" and "could not be read" in c.detail and "20251201-100000.toml" in c.detail
+    assert "mount" in c.fix and "install the swirlgate version" not in c.fix
+
+
+DNSMASQ_QUERY = 'udp UNCONN 0 0 0.0.0.0:41234 0.0.0.0:* users:(("dnsmasq",pid=5,fd=9))\n'
+
+
+def test_listen_ignores_dnsmasq_query_sockets_on_ephemeral_ports(tmp_path):
+    put(tmp_path, doctor.PORT_RANGE_FILE, "32768\t60999\n")
+    ss = DNSMASQ_QUERY + 'udp UNCONN 0 0 [::]:50111 [::]:* users:(("dnsmasq",pid=5,fd=10))\n'
+    c = doctor.check_listen(_ss(ss), is_root=True, root=tmp_path)
+    assert c.level == "ok", c.detail
+
+
+def test_listen_still_reports_dnsmasq_tcp_low_udp_and_other_programs(tmp_path):
+    put(tmp_path, doctor.PORT_RANGE_FILE, "32768\t60999\n")
+    ss = ('tcp LISTEN 0 5 0.0.0.0:41234 0.0.0.0:* users:(("dnsmasq",pid=5,fd=9))\n'
+          'udp UNCONN 0 0 0.0.0.0:9999 0.0.0.0:* users:(("dnsmasq",pid=5,fd=10))\n'
+          'udp UNCONN 0 0 0.0.0.0:41235 0.0.0.0:* users:(("python3",pid=6,fd=3))\n')
+    c = doctor.check_listen(_ss(ss), is_root=True, root=tmp_path)
+    assert c.level == "warn"
+    assert c.detail == "unexpected: tcp 0.0.0.0:41234 dnsmasq, udp 0.0.0.0:41235 python3, udp 0.0.0.0:9999 dnsmasq"
+
+
+def test_listen_dnsmasq_query_port_needs_the_kernels_ephemeral_range(tmp_path):
+    put(tmp_path, doctor.PORT_RANGE_FILE, "49152\t65535\n")
+    c = doctor.check_listen(_ss(DNSMASQ_QUERY), is_root=True, root=tmp_path)
+    assert c.level == "warn"                                           # 41234 is below this box's range
+    c = doctor.check_listen(_ss(DNSMASQ_QUERY), is_root=True, root=tmp_path / "none")    # unreadable: 1024
+    assert c.level == "ok"
+
+
+def test_listen_never_hides_the_ports_dnsmasq_serves(tmp_path):
+    put(tmp_path, doctor.PORT_RANGE_FILE, "1024\t60999\n")
+    ss = 'udp UNCONN 0 0 0.0.0.0:5301 0.0.0.0:* users:(("python3",pid=6,fd=3))\n' \
+         'udp UNCONN 0 0 0.0.0.0:547 [::]:* users:(("dnsmasq",pid=5,fd=3))\n'
+    c = doctor.check_listen(_ss(ss), is_root=True, root=tmp_path)
+    assert c.detail == "unexpected: udp 0.0.0.0:5301 python3, udp 0.0.0.0:547 dnsmasq"
+
+
+def _is_enabled(states):
+    return lambda argv: subprocess.CompletedProcess(argv, 0 if states.get(argv[-1], "enabled") == "enabled" else 1,
+                                                    states.get(argv[-1], "enabled") + "\n", "")
+
+
+def test_units_ok_when_every_timer_is_enabled():
+    assert doctor.check_units(_is_enabled({})).level == "ok"
+
+
+def test_units_warns_naming_a_masked_or_disabled_timer():
+    c = doctor.check_units(_is_enabled({"swirlgate-actions-look.timer": "masked",
+                                        "swirlgate-backup.timer": "disabled"}))
+    assert c.level == "warn"                                              # never a failure: a choice, not an attack
+    assert "swirlgate-actions-look.timer is masked" in c.detail and "swirlgate-backup.timer is disabled" in c.detail
+    assert "unmask swirlgate-actions-look.timer" in c.fix
+
+
+def test_units_skips_when_systemctl_cannot_run():
+    def boom(argv):
+        raise OSError("no systemctl")
+    assert doctor.check_units(boom).level == "skip"
+
+
+def test_units_timer_list_is_the_one_postinst_enables():
+    text = (Path(doctor.__file__).parent.parent / "packaging/debian/postinst").read_text()
+    line = next(ln for ln in text.splitlines() if "systemctl enable swirlgate-blocklist.timer" in ln)
+    assert set(re.findall(r"swirlgate-[a-z-]+\.timer", line)) == set(doctor.PACKAGE_TIMERS)

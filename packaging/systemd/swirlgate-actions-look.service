@@ -1,0 +1,13 @@
+# The short look at the ledger of timed actions: what each running action has left and which have ended, written
+# down so that a reboot brings back at most what this saw running (swirlgate/actions.py, look). It does nothing, and
+# writes nothing, while no action runs.
+[Unit]
+Description=swirlgate: look at the timed actions
+After=local-fs.target
+RequiresMountsFor=/var/lib/swirlgate
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -m swirlgate.actions look
+TimeoutStartSec=30
+Nice=10

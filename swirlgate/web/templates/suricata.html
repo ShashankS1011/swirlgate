@@ -19,8 +19,29 @@
 {% endif %}
 {% if enabled and suricata_mode == "ips" and not dropping %}
 <p class="warn">{% trans %}IPS is on, but no rule is marked Drop: nothing is blocked yet.{% endtrans %}</p>
+<p class="help">{% trans %}No rule drops anything yet. Mark a rule Drop in the table below, or list it under drop in [suricata]. Packets that Suricata's stream engine drops by itself are counted separately.{% endtrans %}</p>
 {% elif suricata_mode == "ids" and dropping %}
 <p class="help">{% trans %}The rules marked Drop only alert while the mode is IDS; they block once it is IPS.{% endtrans %}</p>
+{% endif %}
+
+{% if inline %}
+<h2>{% trans %}Packets in the path{% endtrans %}</h2>
+<p>{% trans passed=inline.accepted, dropped=inline.blocked, pct=inline.since_pct, rule=inline.rule_blocked %}Since Suricata started: {{ passed }} packets passed, {{ dropped }} dropped ({{ pct }}%); {{ rule }} alerts were blocked by a rule.{% endtrans %}
+  {% if inline.interval is not none %}{% trans secs=inline.interval_s, dropped=inline.interval.blocked, per_min=inline.interval_per_min, rule=inline.interval_rule_blocked %}In the last {{ secs }} seconds: {{ dropped }} dropped ({{ per_min }} a minute); {{ rule }} alerts were blocked by a rule.{% endtrans %}{% endif %}
+  {% if inline.restarted %}<span class="muted">{% trans %}Suricata restarted since the last reading: the counts start again.{% endtrans %}</span>{% endif %}</p>
+{% if inline.breakdown %}
+<div class="table-wrap"><table>
+  <thead><tr><th>{% trans %}Why packets were dropped{% endtrans %}</th><th>{% trans %}Since Suricata started{% endtrans %}</th>{% if inline.interval_breakdown %}<th>{% trans secs=inline.interval_s %}In the last {{ secs }} seconds{% endtrans %}</th>{% endif %}</tr></thead>
+  <tbody>
+  {% for key, label in [("rule", _("Dropped by a rule")), ("rule_flow", _("The rest of a flow a rule dropped")), ("midstream", _("Flows picked up midstream")), ("invalid", _("Invalid packets")), ("memory", _("Memory limits")), ("other", _("Other"))] %}
+  <tr><td>{{ label }}</td><td>{{ inline.breakdown[key] }}</td>{% if inline.interval_breakdown %}<td>{{ inline.interval_breakdown[key] }}</td>{% endif %}</tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% elif inline.interval is not none %}
+<p class="help">{% trans %}This Suricata does not say why it drops packets, so the share dropped without a rule is an estimate: it also counts the rest of a flow that a rule dropped.{% endtrans %}</p>
+{% endif %}
+<p class="help">{% trans %}Packets dropped for a reason that is not one of your rules are ones Suricata's stream engine decided on (a segment that breaks the TCP rules, a flow it could not follow, a memory limit). If an application breaks after switching to IPS and these numbers climb, switch that network back to IDS and read <a href="/docs/guides/suricata/#what-ips-mode-drops">What ips mode drops</a>.{% endtrans %}</p>
 {% endif %}
 
 {% if me.is_admin %}
@@ -47,8 +68,8 @@
     <label class="check"><input type="radio" name="mode" value="ips"{% if suricata_mode == "ips" %} checked{% elif ram_short %} disabled{% endif %}>
       {% trans %}IPS: in the path, can block{% endtrans %}</label>
     {% if ram_short and suricata_mode != "ips" %}<p class="warn">{% trans %}IPS needs at least 4 GB of memory, and this box has less: inline Suricata and its nightly rules update would not both fit.{% endtrans %}</p>{% endif %}
-    <p class="help">{% trans %}The forwarded traffic of the watched networks goes through Suricata, and the rules marked Drop below block it. If Suricata stops, traffic passes uninspected (fail-open). It costs more CPU than IDS.{% endtrans %}</p>
-    <p class="help">{% trans %}Start in IDS and leave it there for a week or two: look at the rules below, turn off the noisy ones and mark the few you want blocked with Drop. Switch to IPS once that list is short and you are sure of it.{% endtrans %}</p>
+    <p class="help">{% trans %}Traffic between the watched networks goes through Suricata; the rules marked Drop block it. If Suricata stops, traffic passes uninspected. It costs more CPU than IDS.{% endtrans %}</p>
+    <p class="help">{% trans %}Start in IDS: for a week or two look at the rules, turn off the noisy ones and mark those you want blocked with Drop. Switch to IPS once you are sure of the list.{% endtrans %}</p>
   </fieldset>
   <button>{% trans %}Save{% endtrans %}</button>
 </form>
@@ -59,10 +80,10 @@
 {% endif %}
 
 <h2>{% trans %}Where it looks{% endtrans %}</h2>
-<p class="help">{% trans %}A capture point is a network, not a cable: swirlgate listens on the device of each network you pick (a bridge device when the network spans several ports). In ids mode traffic between two of the box's own ports on one bridge is seen on the bridge device; in ips mode only routed traffic is inspected. Traffic between two devices behind the same external switch never reaches the box and is not seen. Watch the networks: a flow between two watched networks is seen on both. Pick the internal networks, not the upstream one: then each internet-bound flow is seen once, with the client's real address.{% endtrans %}</p>
+<p class="help">{% trans %}You pick what to watch by network; a network on several ports is watched as a whole. In ids mode traffic between two ports of one network is seen too; in ips mode only traffic between networks is inspected. Traffic between two devices on a switch outside the box never reaches the box and is not seen. With two networks watched, a connection between them is seen on both. Pick the internal networks, not the uplink: then each internet-bound connection is seen once, with the device's real address.{% endtrans %}</p>
 
 <h2>{% trans %}Alerts by rule, last 24 hours{% endtrans %}</h2>
-<p class="help">{% trans %}Most alerts on a home network come from a few rules that are not about attacks: Suricata's own protocol checks, and ET's INFO and HUNTING rules, which say what a device does (it uses Telegram, it checks its own address). Turn off the ones you have looked at and do not need; the change is staged like any other and the rules are rebuilt without them, with no restart. Turned-off rules can be turned back on below.{% endtrans %}</p>
+<p class="help">{% trans %}Most alerts come from a few rules that are not about attacks: protocol checks and the INFO and HUNTING rules, which only say what a device does. Turn off the ones you have looked at and do not need. Once applied on the <a href="/changes">Changes</a> page the rules are reloaded without restarting Suricata. Turned-off rules can be turned back on below.{% endtrans %}</p>
 {% macro rule_table(rows, turn_on) %}
 <div class="table-wrap"><table class="rules">
   <colgroup><col class="sid"><col><col class="kind"><col class="sev"><col class="count"><col class="last">{% if me.is_admin %}<col class="act">{% endif %}</colgroup>

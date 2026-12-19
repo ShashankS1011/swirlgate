@@ -5,7 +5,7 @@ privately, not in a public issue.
 
 - **How:** GitHub's private vulnerability reporting — the repository's *Security* tab →
   *Report a vulnerability*. If that is not possible, e-mail **security@swirlgate.org**.
-- **What helps:** the version (the console's footer, or `dpkg-query -W swirlgate` on the box), the config section
+- **What helps:** the version (`swirlgate --version`, `dpkg-query -W swirlgate`, or the console's footer once you are signed in), the config section
   involved, steps to reproduce, and what an attacker gains.
 - **What to expect:** an acknowledgement within a few days; a fix is released as a new version on the
   usual update path, and the advisory is published with it.

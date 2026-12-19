@@ -36,7 +36,7 @@ SCOPE_GROUPS = {"status": frozenset({"health"}),
 # a tool of any scope not listed here — a new one, or one that changes the box — is audited on every
 # call. Kept apart from SCOPES on purpose: adding a scope to SCOPES must not quietly thin its audit.
 READ_SCOPES = ("status", "config", "traffic")
-NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}\Z")
 PREFIX = "swirlgate_mcp_"
 TOUCH = 300                    # refresh `last_used_at` at most every 5 minutes (as users.SESSION_TOUCH):
                                # a client polling every few seconds must not write the disk each time

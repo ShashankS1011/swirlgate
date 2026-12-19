@@ -6,7 +6,14 @@
 `stop_reason`; "" when it said nothing). `Reply.cut` is True when that was the length limit (`length`,
 `max_tokens`): the answer, a tool call's arguments too, may be cut off.
 
-`cfg` is the `model` object of the firewall's `brain_config` result (api, url, model, context_tokens, key).
+`cfg` is the `model` object of the firewall's `brain_config` result (api, url, model, context_tokens, key, and
+`temperature` when it is not the default).
+
+Sampling: every request carries `temperature` (default 0.2, so a server's own default, often 1.0, is never what
+the agent runs with; the Anthropic API takes 0 to 1, so it is sent as at most 1 there). No seed is sent. A server
+that answers HTTP 400 and names the temperature (a model that takes no sampling settings) is asked again at once
+without it, and this object leaves it out from then on (`on_temperature_refused` tells the holder, so a
+replacement object for the same endpoint can start without it).
 Neutral formats (what the loop speaks; the adapters translate):
 
   message   {"role": "system"|"user", "text": str}
@@ -60,6 +67,7 @@ from dataclasses import dataclass, field
 
 CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 180
+DEFAULT_TEMPERATURE = 0.2                  # the firewall's [brain.model] temperature default
 PROBE_READ = 10             # the probe runs beside the heartbeat: it must not hold anything for long
 MAX_ANSWER = 8 * 1024 * 1024
 FINISH = "finish"
@@ -179,7 +187,8 @@ def _id(raw, n: int) -> str:
 
 class Model:
     def __init__(self, api: str, url: str, model: str, key: str | None = None, *, context_tokens: int = 32768,
-                 connect_timeout: float = CONNECT_TIMEOUT, read_timeout: float = READ_TIMEOUT) -> None:
+                 connect_timeout: float = CONNECT_TIMEOUT, read_timeout: float = READ_TIMEOUT,
+                 temperature: float | None = DEFAULT_TEMPERATURE) -> None:
         if api not in ("openai", "anthropic"):
             raise ModelError(f"unknown model api '{api}'")
         parts = urllib.parse.urlsplit(url or "")
@@ -191,14 +200,19 @@ class Model:
         self._key = key or None
         self._connect, self._read = connect_timeout, read_timeout
         self.unlisted = False                   # the last probe's list did not name `model`
+        self.temperature = temperature          # None: left out of the request (the server refused it)
+        self.on_temperature_refused = None      # called once when the server refused it
 
     @classmethod
     def from_config(cls, cfg: dict, **kw) -> "Model":
         if not isinstance(cfg, dict):
             raise ModelError("no model is configured")
         ctx = cfg.get("context_tokens")
+        temp = cfg.get("temperature")
+        usable = isinstance(temp, (int, float)) and not isinstance(temp, bool) and 0 <= temp <= 2
         return cls(str(cfg.get("api", "")), str(cfg.get("url", "")), str(cfg.get("model", "")), cfg.get("key"),
-                   context_tokens=ctx if isinstance(ctx, int) and not isinstance(ctx, bool) else 32768, **kw)
+                   context_tokens=ctx if isinstance(ctx, int) and not isinstance(ctx, bool) else 32768,
+                   temperature=float(temp) if usable else DEFAULT_TEMPERATURE, **kw)
 
     def __repr__(self) -> str:                  # the key must not leak through a log line or a traceback
         return f"Model({self.api}, {self.url!r}, {self.model!r})"
@@ -281,6 +295,17 @@ class Model:
         (the loop passes what is left of the task's budget)."""
         tools = list(tools) + ([finish_tool(json_schema)] if json_schema is not None else [])
         read = self._read if timeout is None else max(1.0, min(self._read, timeout))
+        try:
+            return self._chat(messages, tools, max_tokens, read)
+        except ModelError as e:
+            if e.status != 400 or self.temperature is None or "temperature" not in str(e).lower():
+                raise
+            self.temperature = None             # a model that takes no sampling settings: ask again without
+            if self.on_temperature_refused is not None:
+                self.on_temperature_refused()
+            return self._chat(messages, tools, max_tokens, read)
+
+    def _chat(self, messages, tools, max_tokens, read) -> Reply:
         if self.api == "anthropic":
             path = "/messages" if urllib.parse.urlsplit(self.url).path.endswith("/v1") else "/v1/messages"
             out = self._request("POST", self.url + path, self._headers(), self._anthropic_body(messages, tools, max_tokens),
@@ -306,6 +331,8 @@ class Model:
             else:
                 wire.append({"role": role, "content": m["text"]})
         body = {"model": self.model, "messages": wire, "max_tokens": max_tokens, "stream": False}
+        if self.temperature is not None:
+            body["temperature"] = self.temperature
         if tools:
             body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
                                                                  "parameters": t.get("schema") or {"type": "object"}}}
@@ -357,6 +384,8 @@ class Model:
             else:
                 wire.append({"role": "user", "content": m["text"]})
         body: dict = {"model": self.model, "max_tokens": max_tokens, "messages": wire}
+        if self.temperature is not None:
+            body["temperature"] = min(self.temperature, 1.0)          # this API's range is 0 to 1
         if system:
             body["system"] = "\n\n".join(system)
         if tools:

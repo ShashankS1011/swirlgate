@@ -3,7 +3,7 @@
 {% block title %}{% trans %}Networks · swirlgate{% endtrans %}{% endblock %}
 {% block main %}
 <h1>{% trans %}Networks{% endtrans %}</h1>
-<p class="muted">{% trans bridge="br-<network>" %}A network is one or more ports bridged together, with a zone and an address. Two ports in one network become a bridge named <code>{{ bridge }}</code>; a single port keeps its own name. Changes are staged; nothing happens until you apply them on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
+<p class="muted">{% trans bridge="br-<network>" %}A network is one or more ports bridged together, with a zone and an address. Two ports in one network become a bridge named <code>{{ bridge }}</code>; a single port keeps its own name. Ports are assigned to networks on the <a href="/ports">Ports</a> page. Changes are staged; nothing happens until you apply them on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
 {% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
 <div class="table-wrap"><table>
   <thead><tr><th>{% trans %}Network{% endtrans %}</th><th>{% trans %}Device{% endtrans %}</th><th>{% trans %}Ports{% endtrans %}</th><th>{% trans %}Zone{% endtrans %}</th><th>{% trans %}Proto{% endtrans %}</th><th>{% trans %}Address{% endtrans %}</th><th>{% trans %}Gateway{% endtrans %}</th><th>{% trans %}DHCP{% endtrans %}</th>{% if me.is_admin %}<th></th>{% endif %}</tr></thead>
@@ -30,21 +30,25 @@
   {% if me.is_admin %}
   <tr class="edit">
     <td colspan="9">
+      <details>
+      <summary>{% trans name=n.name %}Edit {{ name }}{% endtrans %}</summary>
       <form method="post" action="/networks/{{ n.name }}/edit" class="row">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <select name="zone" title="{% trans %}Zone{% endtrans %}">
+        <input type="hidden" name="was" value="{{ n | was }}">
+        <label>{% trans %}Zone{% endtrans %} <select name="zone">
           {% for z in zones %}<option value="{{ z.name }}"{% if z.name == n.zone %} selected{% endif %}>{{ z.name }}</option>{% endfor %}
-        </select>
-        <select name="proto" title="{% trans %}How it gets its address{% endtrans %}">
+        </select></label>
+        <label>{% trans %}Proto{% endtrans %} <select name="proto" title="{% trans %}How it gets its address{% endtrans %}">
           {% for p in protos %}<option value="{{ p }}"{% if p == n.proto %} selected{% endif %}>{{ p }}</option>{% endfor %}
-        </select>
-        <input name="address" value="{{ n.address or "" }}" placeholder="192.168.10.1/24" title="{% trans %}address with prefix (static only){% endtrans %}">
-        <input name="gateway" value="{{ n.gateway or "" }}" placeholder="192.168.10.254" title="{% trans %}default-route gateway (static only){% endtrans %}">
-        <input name="username" value="{{ n.username or "" }}" placeholder="PPPoE login" title="{% trans %}ISP login (pppoe only){% endtrans %}">
-        <input name="mtu" value="{{ n.mtu or "" }}" size="5" placeholder="1492" title="{% trans %}PPP MTU (pppoe only, default 1492){% endtrans %}">
+        </select></label>
+        <label>{% trans %}Address{% endtrans %} <input name="address" value="{{ n.address or "" }}" placeholder="192.168.10.1/24" title="{% trans %}address with prefix (static only){% endtrans %}"></label>
+        <label>{% trans %}Gateway{% endtrans %} <input name="gateway" value="{{ n.gateway or "" }}" placeholder="192.168.10.254" title="{% trans %}default-route gateway (static only){% endtrans %}"></label>
+        <label>{% trans %}PPPoE login (pppoe only){% endtrans %} <input name="username" value="{{ n.username or "" }}" placeholder="user@isp"></label>
+        <label>{% trans %}PPPoE MTU (pppoe only){% endtrans %} <input name="mtu" value="{{ n.mtu or "" }}" size="5" placeholder="1492"></label>
+        <label>{% trans %}PPPoE password (pppoe only, optional){% endtrans %} <input type="password" name="password" autocomplete="new-password" maxlength="128" placeholder="{% trans %}new password (optional){% endtrans %}" title="{% trans %}PPPoE password (pppoe only): leave empty to keep the stored one{% endtrans %}"></label>
         <button class="small">{% trans %}Save{% endtrans %}</button>
       </form>
-      <p class="help">{% trans name=n.name, ports=n.ports | join(", ") %}Ports of {{ name }}: {{ ports }} — change them on the <a href="/ports">Ports</a> page. An empty address or gateway means "not set"; only a static network has one.{% endtrans %}</p>
+      </details>
     </td>
   </tr>
   {% endif %}
@@ -79,6 +83,8 @@
   <label>{% trans %}Gateway{% endtrans %} <input name="gateway" placeholder="192.168.5.254"></label>
   <label>{% trans %}PPPoE login (pppoe only){% endtrans %} <input name="username" placeholder="user@isp"></label>
   <label>{% trans %}PPPoE MTU (pppoe only){% endtrans %} <input name="mtu" placeholder="1492" inputmode="numeric"></label>
+  <label>{% trans %}PPPoE password (pppoe only, optional){% endtrans %} <input type="password" name="password" autocomplete="new-password" maxlength="128"></label>
+  <p class="help">{% trans %}The password is stored on this box as soon as you send this form (root only), never in the config, its history, a backup listing or a page, and never shown back. The network itself waits for Apply. If the change is discarded or rolled back, the password is removed with it. Leave it empty to keep the stored one; a new one replaces it at once, and a discard or a rollback does not bring the old one back.{% endtrans %}</p>
   <button>{% trans %}Add{% endtrans %}</button>
 </form>
 </details>
@@ -93,7 +99,7 @@
 {% if me.is_admin %}
 <form method="post" action="/networks/pppoe-password" class="row">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <input type="password" name="password" autocomplete="off" placeholder="{% trans %}PPPoE password{% endtrans %}" required>
+  <input type="password" name="password" autocomplete="new-password" placeholder="{% trans %}PPPoE password{% endtrans %}" required>
   <button class="small">{% if pppoe.password_set %}{% trans %}Replace password{% endtrans %}{% else %}{% trans %}Store password{% endtrans %}{% endif %}</button>
 </form>
 <p class="help">{% trans %}The password is stored on this box right away (root only, /etc/swirlgate/pppoe.secret) and redials an applied PPPoE link; it is never in the config, its history or a backup, and this page never shows it back. The login and the MTU are ordinary settings above.{% endtrans %}</p>

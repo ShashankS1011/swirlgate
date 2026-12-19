@@ -32,6 +32,12 @@ why switching snapper's default subvolume would do nothing — and why renaming 
 box reboots it keeps running the system it was running, and until then the rollback can be
 cancelled.
 
+Where the kernel allows it the copy and `@rootfs` swap names in one step (`renameat2` with `RENAME_EXCHANGE`), so
+there is no moment without an `@rootfs`; only the old root's new name is given afterwards. Where it does not, the
+two renames run one after the other and a power cut between them leaves a box with no `@rootfs`, which cannot
+boot. A record, `/var/lib/swirlgate/rollback-inflight.json`, is written before the first rename and removed after the
+second, so the box can say what to finish: see *The box does not boot after a power cut during a rollback* below.
+
 ## The two `swirlgate rollback`
 
 `swirlgate rollback` with no argument is the **config** rollback: the running config goes back the
@@ -77,9 +83,26 @@ the ISO and restore from a backup ([Backup](backup.md)).
   size, use and free estimate; `btrfs filesystem usage /` says more. snapper's cleanup prunes the
   oldest pairs (with quotas off, its space limit cannot do anything — the number limit still
   does). Deleting an old root you no longer need is the biggest single win: the page's button or
-  `swirlgate priv snapshots-drop-old-root NAME`.
+  `swirlgate priv snapshots-drop-old-root NAME`. Files you delete do not give their space back while a snapshot
+  that still holds them exists; free space by removing the pairs ([OS updates](updates.md#troubleshooting) has the
+  steps for a disk that filled up during an upgrade).
 - **The rolled-back system does not boot.** The system you left is still there under
   `@rootfs.before-...`. From a rescue system (or any way in that gets you a shell with btrfs
   tools): mount the filesystem's top level (`mount -o subvolid=5 /dev/<fs> /mnt`), move
   `@rootfs` aside and move that name back to `@rootfs`, unmount, reboot. Nothing else on the
   box needs to change.
+- **The box does not boot after a power cut during a rollback.** The cut came between the two renames and there
+  is no `@rootfs`. From a rescue system: `mount -o subvolid=5 /dev/<fs> /mnt`, then `ls /mnt` and
+  `cat /mnt/@var_lib_swirlgate/rollback-inflight.json`. If `@rootfs.new` and the `@rootfs.before-...` root the record
+  names are both there, `mv /mnt/@rootfs.new /mnt/@rootfs` finishes the rollback; if only the old root is there,
+  `mv /mnt/@rootfs.before-... /mnt/@rootfs` puts the box back as it was; then `rm
+  /mnt/@var_lib_swirlgate/rollback-inflight.json`, unmount and reboot. Where the swirlgate package is present,
+  `python3 -m swirlgate.snapshots repair /mnt` makes the same decision and does it, and says so when it finds
+  nothing to do. The helper needs Python and the swirlgate package, so it is for a box that still boots, or a
+  rescue system that has both; on a rescue system with neither, the `ls`, `cat` and `mv` commands above are the way,
+  and they are all it does.
+- **`rollback` staged the snapshot but warns about a name.** The exchange of `@rootfs` is the rollback and it
+  succeeded; only the last rename, which gives the system you are leaving its `@rootfs.before-...` name, failed, and
+  that system is still called `@rootfs.new`. The reboot boots the snapshot as staged. Rename it
+  (`mv /mnt/@rootfs.new /mnt/@rootfs.before-...`, with the name the warning gives) from the top level when the box is
+  up again, or `swirlgate rollback --cancel` will not find it by name.

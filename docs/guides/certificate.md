@@ -53,16 +53,20 @@ provider = "cloudflare"            # the default; the only one so far
 email = "you@example.net"          # optional: where Let's Encrypt may write about problems
 ```
 
-Store the token on the same page (**Set token**), or on the box with the token on standard input:
+Type the token in the **DNS API token** field of the same form (stored as soon as you press **Save**, while the
+settings wait for **Apply**; while the console does not yet use Let's Encrypt, a discard or a rollback of the change
+removes it again), or store it later with **Set token**, or on the box with the token on standard input:
 
 ```
 sudo swirlgate-priv acme-secret cloudflare
 ```
 
-then paste the token and press Enter. An empty line removes it. The token lives in
+then paste the token and press Enter. An empty line removes it; no input at all is refused and changes nothing. The token lives in
 `/etc/swirlgate/acme.secret`, readable by root only. It is never in `swirlgate.toml`, the config
 history, the audit log, a log line or a page, and the console only ever learns whether it is set.
-The [backup](backup.md) carries it with the other secrets of `/etc/swirlgate`.
+The [backup](backup.md) carries it with the other secrets of `/etc/swirlgate`. An empty field keeps the stored token; a new
+one replaces it at once, and a discard or a rollback does not bring the old one back ([how this
+works](../explanation/how-it-works.md#a-secret-typed-with-its-record)).
 
 After the apply (and the token), the first certificate is requested by itself and takes up to a
 minute or two. **Renew now** on the page does the same on demand, and tries again after a failure.
@@ -93,6 +97,10 @@ answer as a rebinding attempt unless the domain is allowed: add it to `[dns] reb
 [Doctor](../reference/doctor.md#console-name) checks that the name resolves, from the box, to one of
 the box's own addresses, and says what to add when it does not.
 
+The console also answers only under names that are the box's own, and `name` is one of them
+([The `Host` header](../explanation/hardening.md#the-host-header)). A reverse proxy in front of the console that
+sends its own public name needs that name in `[console] allowed_hosts`.
+
 ## A certificate of your own
 
 ```toml
@@ -109,6 +117,11 @@ again every day: when you renew the certificate yourself (in the same place), th
 within a day, or at once with **Renew now**. A certificate that does not list `name` is not
 refused. [Doctor](../reference/doctor.md#console-cert) warns about it.
 
+The files are checked when the config is rendered, which at boot is before most disks are mounted. Keep them on the
+root disk, or make the disk they are on mount before `swirlgate-render.service`; otherwise the boot cannot render the
+config, runs the newest confirmed one from the history instead, and `swirlgate doctor` (`boot-config`) says that the
+files could not be read and how to put it right.
+
 ## Renewal
 
 `swirlgate-cert.timer` runs once a day (at a random time of the day, so every box does not ask at
@@ -121,11 +134,37 @@ If getting or renewing a certificate fails — the token expired, the DNS provid
 Encrypt refused — **the console keeps serving the certificate it had** (the last good one, or the
 self-signed one), and the page and doctor say why. The console is never left without TLS.
 
+## When the certificate files are gone
+
+The console reads `tls.crt` and `tls.key` from `/var/lib/swirlgate/console/` when it starts. Before every start,
+`swirlgate-web.service` checks that the two are a matching pair and does nothing if they are, whoever made them (the
+install, Let's Encrypt or a file of your own). If they are not (both deleted, one deleted or cut short, a key that
+does not belong to the certificate, a link or anything else that is not a plain file), it puts the self-signed pair made at
+install back when that copy is intact (the same key, so nothing has to be paired again), and otherwise makes a new self-signed certificate and key for the box's
+host name. It says so in the journal (`journalctl -u swirlgate-web`) and in `swirlgate doctor` for a week. A new key
+means browsers ask to trust the certificate again and **a paired brain has to pair again**: it pins the old key and
+refuses this one. With Let's Encrypt or a file of your own configured, the next `swirlgate-cert` run (daily, or
+**Renew now**) puts that certificate back in front of the console.
+
+The copy of the install-time pair is kept in `/var/lib/swirlgate/console-keys/`, a directory only root can write: the
+console's own directory belongs to its user, so nothing there is trusted to be restored from. A box upgraded from an
+earlier version has the copy in the console's directory; it is moved to the new place at the next start of the console
+when it is a plain file with one name, a matching pair, and a self-signed certificate for the box's own name. Any other
+copy is left where it is and not used, and the console gets a new pair if it needs one restored.
+
+The step that does this runs inside the console unit's sandbox, where every writable path is a mount of its own: it
+writes the new files in the console's directory itself and renames them there, and the unit lists the directory of
+the saved pair as writable for it. If that directory cannot be written, the pair is still made (the saved copy is only
+read). A console that cannot start is tried again every few seconds and is never given up on, and `swirlgate doctor`
+fails `console-cert` while the files are unusable, with the reason the repair gave.
+
 ## What doctor says
 
-[`console-cert`](../reference/doctor.md#console-cert) warns when the certificate ends in less than
+[`console-cert`](../reference/doctor.md#console-cert) fails while the console's certificate files are unusable (the
+console cannot start), and warns when the certificate ends in less than
 14 days or has expired, when the packages or the token are missing, when the last attempt failed,
-and when the certificate does not cover the name. [`console-name`](../reference/doctor.md#console-name)
+when the certificate does not cover the name, and, for a week, when the console had to make its
+certificate files again at its start. [`console-name`](../reference/doctor.md#console-name)
 warns when the name does not lead to the box.
 
 ## The brain's pairing

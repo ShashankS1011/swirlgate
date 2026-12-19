@@ -135,3 +135,45 @@ def test_cli_factory_config_without_keymap_writes_none(tmp_path, monkeypatch, ca
     out = capsys.readouterr().out
     assert "keymap" not in out and config.loads(out)[1] == []
 
+
+
+def ordered(tmp_path):
+    pci_nic(tmp_path, "enp3s0", "02:e2:69:00:00:03", "0000:03:00.0")
+    pci_nic(tmp_path, "enp2s0", "02:E2:69:00:00:02", "0000:02:00.0")
+    return factory.wired(tmp_path)
+
+
+@pytest.mark.parametrize("ref", ["enp2s0", "02:e2:69:00:00:02", "02:E2:69:00:00:02", "nic0", "0"])
+def test_mgmt_takes_a_current_name_a_mac_or_a_place(tmp_path, ref):
+    nics = ordered(tmp_path)
+    assert factory.pick(nics, ref).name == "enp2s0"
+    config.loads(factory.factory_config(nics, ref))
+
+
+def test_nic1_is_the_second_in_bus_order(tmp_path):
+    assert factory.pick(ordered(tmp_path), "nic1").name == "enp3s0"
+
+
+def test_a_name_that_is_also_another_nics_place_is_refused_not_guessed(tmp_path):
+    pci_nic(tmp_path, "nic0", "02:e2:69:00:00:03", "0000:03:00.0")        # already named by an earlier config
+    pci_nic(tmp_path, "enp2s0", "02:e2:69:00:00:02", "0000:02:00.0")
+    nics = factory.wired(tmp_path)
+    with pytest.raises(factory.FactoryError, match="nic0 is ambiguous") as e:
+        factory.pick(nics, "nic0")
+    assert "02:e2:69:00:00:03" in str(e.value) and "02:e2:69:00:00:02" in str(e.value)
+    assert factory.pick(nics, "02:e2:69:00:00:03").name == "nic0"           # the MAC settles it
+
+
+def test_the_same_name_in_its_own_place_is_not_ambiguous(tmp_path):
+    pci_nic(tmp_path, "nic0", "02:e2:69:00:00:02", "0000:02:00.0")
+    assert factory.pick(factory.wired(tmp_path), "nic0").mac == "02:e2:69:00:00:02"
+
+
+def test_an_unknown_nic_error_lists_the_wired_nics_with_macs_and_says_what_to_pass(tmp_path):
+    nics = ordered(tmp_path)
+    with pytest.raises(factory.FactoryError) as e:
+        factory.factory_config(nics, "nic7")
+    msg = str(e.value)
+    assert "nic7 is not a wired NIC" in msg
+    assert "nic0  enp2s0  02:e2:69:00:00:02" in msg and "nic1  enp3s0  02:e2:69:00:00:03" in msg
+    assert "current name" in msg and "MAC address" in msg and "--mgmt enp2s0" in msg

@@ -6,8 +6,8 @@
 {% if not installed %}
 <p>{% trans %}OpenVPN is an add-on, and it is not on this box yet. <a href="/addons">Install the OpenVPN add-on first</a>; its settings appear here once it is installed.{% endtrans %}</p>
 {% else %}
-<p class="muted">{% trans %}A VPN server for remote devices that cannot run <a href="/wireguard">WireGuard</a>, or that sit on networks that only let TCP 443 out. Changes are staged until you apply them on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
-<p class="help">{% trans %}The box has its own certificate authority. Its keys are made on this box by the apply and are never in the config, the history or a config backup. A client added here gets its certificate on the next apply. A client removed here is shut out as soon as the change is applied, and its certificate is revoked when the change is confirmed: a change that is rolled back gives the client its access back, with the same profile.{% endtrans %}</p>
+<p class="muted">{% trans %}A VPN server for remote devices that cannot run <a href="/wireguard">WireGuard</a> or are on networks that only let TCP 443 out. Active once applied on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
+<p class="help">{% trans %}The box is its own certificate authority; its keys are never in the config, the history or a backup. A new client gets its certificate at the next apply. A removed client loses access when the change is applied and its certificate is revoked when the change is confirmed; a rollback restores its access.{% endtrans %}</p>
 {% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
 
 {% if section %}
@@ -52,7 +52,7 @@
   <input name="name" placeholder="laptop" required pattern="[a-z0-9][a-z0-9-]{0,30}" title="{% trans %}lowercase letters, digits and '-', up to 31{% endtrans %}">
   <button class="small">{% trans %}Add client{% endtrans %}</button>
 </form>
-<p class="help">{% trans %}A profile is one <code>.ovpn</code> file with everything inside, <strong>the client's private key too</strong>: treat it like a password, hand it over privately and delete it once it is imported. Every download is in the audit log.{% endtrans %}</p>
+<p class="help">{% trans %}A profile is a single <code>.ovpn</code> file that <strong>includes the client's private key</strong>: treat it like a password, hand it over privately and delete it once imported. Every download is in the audit log.{% endtrans %}</p>
 {% endif %}
 {% endif %}
 
@@ -74,7 +74,7 @@
     <label class="check"><input type="checkbox" name="full_tunnel"{% if section and section.full_tunnel %} checked{% endif %}> {% trans %}Send all client traffic through this box{% endtrans %}</label>
     <button>{% trans %}Save{% endtrans %}</button>
   </form>
-  <p class="help">{% trans %}Give the VPN its own zone, so its clients get exactly the access you allow on the <a href="/firewall">Firewall</a> page. The port is opened on the uplink. Use TCP 443 for networks that only let web traffic out. With "all client traffic", the zone also needs a forwarding to the uplink's zone. Without an address to dial, profiles use the uplink's current address.{% endtrans %}</p>
+  <p class="help">{% trans %}Give the VPN its own zone; what its clients may reach is set on the <a href="/firewall">Firewall</a> page. The port is opened on the uplink. Use TCP 443 for networks that only let web traffic out. With "all client traffic" the zone also needs a forwarding to the uplink's zone. With no address to dial, profiles use the uplink's current address.{% endtrans %}</p>
   {% else %}
   <p class="muted">{% trans %}Add a zone on the <a href="/firewall">Firewall</a> page first: the server belongs to one.{% endtrans %}</p>
   {% endif %}

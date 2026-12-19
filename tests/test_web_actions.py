@@ -248,6 +248,8 @@ def _running_row(tmp_path, n=1, expired=False):
         conn.execute("INSERT INTO actions (kind, target, created_at, expires_at, actor, reason) "
                      "VALUES ('block_ip', ?, ?, ?, 'admin', '')",
                      (f"203.0.113.{i + 1}", int(time.time()) - 100, int(time.time()) + (-10 if expired else 600)))
+    from tests.conftest import name_rows
+    name_rows(conn)
     conn.close()
 
 

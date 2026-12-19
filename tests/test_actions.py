@@ -181,7 +181,8 @@ def test_an_overlapping_prefix_is_refused_because_an_interval_set_would_refuse_i
 
 def test_an_ended_action_does_not_count_as_a_duplicate(conn, cfg):
     block(conn, cfg, "203.0.113.7", 1)
-    again = actions.add(conn, cfg, "block_ip", "203.0.113.7", 1, actor="root", reason="", run=Nft(), now=NOW + 61)
+    again = actions.add(conn, cfg, "block_ip", "203.0.113.7", 1, actor="root", reason="", run=Nft(), now=NOW + 61,
+                         mono=time.monotonic() + 61)          # the box's own clock has run on too
     assert again.id == 2
 
 
@@ -235,7 +236,7 @@ def test_release_paths_that_are_errors(conn, cfg):
     with pytest.raises(actions.ActionError, match="no action 99"):
         actions.release(conn, 99, actor="root", run=Nft(), now=NOW)
     with pytest.raises(actions.ActionError, match="already ended by itself"):
-        actions.release(conn, a.id, actor="root", run=Nft(), now=NOW + 60)
+        actions.release(conn, a.id, actor="root", run=Nft(), now=NOW + 60, mono=uptime(conn, 60))
     b = block(conn, cfg, "203.0.113.8")
     actions.release(conn, b.id, actor="root", run=Nft(), now=NOW)
     with pytest.raises(actions.ActionError, match="already released"):
@@ -258,10 +259,16 @@ def test_live_and_recent(conn, cfg):
     a, b, c = (block(conn, cfg, t, m) for t, m in (("203.0.113.1", 1), ("203.0.113.2", 30), ("203.0.113.3", 30)))
     actions.release(conn, c.id, actor="root", run=Nft(), now=NOW + 5)
     assert [x.id for x in actions.live(conn, NOW + 30)] == [a.id, b.id]
-    assert [x.id for x in actions.live(conn, NOW + 61)] == [b.id]
-    assert [x.id for x in actions.recent(conn, 50, NOW + 61)] == [c.id, a.id]          # newest first
-    assert [x.id for x in actions.recent(conn, 1, NOW + 61)] == [c.id]
-    assert actions.live(conn, NOW + 30)[0].seconds_left(NOW + 30) == 30
+    later = uptime(conn, 61)
+    assert [x.id for x in actions.live(conn, NOW + 61, later)] == [b.id]
+    assert [x.id for x in actions.recent(conn, 50, NOW + 61, later)] == [c.id, a.id]          # newest first
+    assert [x.id for x in actions.recent(conn, 1, NOW + 61, later)] == [c.id]
+    assert actions.live(conn, NOW + 30, uptime(conn, 30))[0].seconds_left(NOW + 30) == 30
+
+
+def uptime(conn, seconds):
+    """The monotonic clock `seconds` after the ledger's last look: what the time left is counted on."""
+    return actions._tick(conn)["mono"] + seconds
 
 
 def test_load_puts_back_the_remaining_time_in_one_transaction_and_skips_the_nearly_expired(conn, cfg):
@@ -272,7 +279,7 @@ def test_load_puts_back_the_remaining_time_in_one_transaction_and_skips_the_near
     gone = block(conn, cfg, "203.0.113.4", 30)
     actions.release(conn, gone.id, actor="root", run=Nft(), now=NOW)
     run = Nft()
-    assert actions.load(conn, run, now=NOW + 57) == 3
+    assert actions.load(conn, run, now=NOW + 57, mono=uptime(conn, 57)) == 3
     assert len(run.scripts) == 1 and run.calls == [["nft", "-f", "-"]]
     assert run.scripts[0].splitlines() == [
         "flush set inet swirlgate act_block_v4", "flush set inet swirlgate act_block_v6",
@@ -431,7 +438,7 @@ def test_bridged_load_restores_the_time_left_on_both(conn, cfg):
     block(conn, cfg, "203.0.113.1", 30)
     isolate(conn, cfg, "02:00:00:aa:bb:cc", 10, bridged=True)
     run = Nft()
-    assert actions.load(conn, run, now=NOW + 57, bridged=True) == 2
+    assert actions.load(conn, run, now=NOW + 57, bridged=True, mono=uptime(conn, 57)) == 2
     assert len(run.scripts) == 1 and run.calls == [["nft", "-f", "-"]]
     assert run.scripts[0].splitlines() == [
         "flush set inet swirlgate act_block_v4", "flush set inet swirlgate act_block_v6",
@@ -484,7 +491,7 @@ def test_release_and_load_cover_the_netdev_table(conn, cfg):
                            "delete element netdev swirlgate act_isolate { 02:00:00:aa:bb:cc }\n"]
     isolate(conn, cfg, "02:00:00:aa:bb:dd", 10, netdev=True, bridged=True)
     run = Nft()
-    assert actions.load(conn, run, now=NOW + 60, bridged=True, netdev=True) == 1
+    assert actions.load(conn, run, now=NOW + 60, bridged=True, netdev=True, mono=uptime(conn, 60)) == 1
     lines = run.scripts[0].splitlines()
     assert lines[:5] == ["flush set inet swirlgate act_block_v4", "flush set inet swirlgate act_block_v6",
                          "flush set inet swirlgate act_isolate", "flush set bridge swirlgate act_isolate",

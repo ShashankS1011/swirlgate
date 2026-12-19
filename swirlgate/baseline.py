@@ -1,0 +1,25 @@
+"""The running configuration a staged copy was made from, as a comparable fingerprint.
+
+The console keeps the running config as it was when a change was staged (the copy's base). Applying the copy
+over a running config that has changed since would put the other change back, so the console and the root helper
+both ask the same question of two texts: do they say the same thing? Layout, comments and defaults left out do not
+count, which is what `canonical` is for."""
+from __future__ import annotations
+
+import hashlib
+
+from swirlgate import config
+
+
+def canonical(text: str) -> str:
+    """`text` as swirlgate writes a config (`config.dumps`), so two files that say the same thing compare equal. A
+    file that does not parse is compared as it is."""
+    try:
+        cfg, _ = config.loads(text)
+        return config.dumps(cfg)
+    except Exception:
+        return text
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(canonical(text).encode()).hexdigest()

@@ -14,6 +14,17 @@ once; when more are, the lowest scores are merged into one "noise" incident, so 
 triage and not two hundred. "Closed" is not a flag: an incident is open while its last signal is at most 15
 minutes old; a closed one is kept (for `quiet_since` and the reports) and dropped 7 days after its last signal.
 
+Repeats. An incident closes 15 minutes after its last signal, so a device that does the same harmless thing every
+half hour would open a new incident each time and ask the model again with the same evidence, and the answers would
+differ. So when a host has no open incident, its fresh signals are checked against the host's latest closed
+incident (`Book.repeat_of`): when that one ended in a `false_alarm` or `unclear` verdict, did nothing and asked for
+nothing (no action, no "not done", no defense, no fallback rule, no urgent), is at most REPEAT_S past its last signal
+and has fewer than REPEAT_MAX repeats, and the signals bring nothing its verdict did not see (`new_evidence`), they
+open no incident: the repeat is counted on the closed one (`repeats`, `repeat_at`) and its verdict stands. A `real`
+verdict never takes repeats, and neither does one the agent could not compare (a book written before the shape was
+kept has none). Anything new opens an incident of its own: a code the verdict did not see, a SID or an address it did
+not name, a protected host, or a count at least REPEAT_GROWTH times the largest it saw and REPEAT_MORE above it.
+
 The store (`incidents.json`) holds ids, hosts, codes, scores, times and a verdict's shape (verdict, severity, mode,
 the parsed actions as kind/target/minutes, a "no model" flag). It never holds a signal's facts, the model's summary
 or its reasons: those are payload text and live in the report. Only incidents with a score of 3 or more are
@@ -28,7 +39,10 @@ stored. Per incident it keeps:
   notification went out), so a restart keeps the retry count and does not notify again;
 - `defense_score`: the score when it was last looked at in defense (by the model, or by a rule that did defense's
   work), so entering defense again, or a restart in defense, does not triage it again while its evidence has not
-  grown.
+  grown;
+- `judged`: the shape of the evidence the model saw at its verdict (per code: the SIDs and addresses named, and the
+  largest count), and `repeats`, `repeat_first`, `repeat_at`: how many times that same evidence came again after the
+  incident closed (see "Repeats" below).
 The book's `defense` record (the mode the last round left, when defense began and was last renewed, when that was
 written) makes a restart in defense not an "entering defense" (pipeline.py). The file is written atomically: temp
 file, 0640, chowned to the agent's user when root writes it, rename. A missing or corrupt file is an empty book."""
@@ -55,6 +69,12 @@ RETRY_SPAN_S = 3600             # and none once the first failure is this long a
 KEEP_S = 7 * 86400              # how long the store keeps an incident after its last signal
 MAX_OPEN = 20
 NOISE_HOST = "noise"
+REPEAT_S = 6 * 3600             # a closed incident takes repeats of its evidence this long after its last signal
+REPEAT_MAX = 8                  # ... and at most this many; the next one is judged again
+REPEAT_GROWTH = 4               # a count this many times the largest the verdict saw ...
+REPEAT_MORE = 10                # ... and at least this much above it is new evidence
+REPEAT_CODES = ("ids.severe", "ids.many", "ids.spread", "zeek.scan")    # the codes whose repeats can be told from new
+SHAPE_KEYS = 40                 # names kept per code in a shape
 SIGNALS_MAX = 12                # the packet's signals per incident (latest per code; noise: latest overall)
 
 ID_RE = re.compile(r"^[A-Za-z0-9-]{1,32}$")
@@ -116,6 +136,10 @@ class Incident:
     rule_pending: dict | None = None
     # ... and a verdict blocked the same way: {"cause", "at", "seen"}: a new look on newer evidence once lifted
     verdict_pending: dict | None = None
+    # What a firewall link's drop cut short in a look (see `owed_of`): a model verdict's actions or message, or a rule's.
+    # Carried out from this record when the link is back, a verdict never judged by the model a second time; cleared
+    # when the look ends.
+    verdict_owed: dict | None = None
     # What the rules saw at the incident's last look ({"protected": [targets], "fallback": bool}): a
     # protected target or the fallback's codes that join later make it due again (pipeline `_retry_rules`)
     rule_seen: dict | None = None
@@ -149,6 +173,16 @@ class Incident:
     # after their first read (a value can only come back while it is in a read window), VALUES_CAP at most
     values: dict = field(default_factory=dict)
     minute_read: dict = field(default_factory=dict)
+    # The shape of what the model saw when it gave its verdict: code -> {"keys": [...], "max": n} (`shape_of`); the
+    # incident's repeats are judged against it. Empty: no verdict yet, or a book of an older agent
+    judged: dict = field(default_factory=dict)
+    # Another device's isolation began between this incident's evidence (evidence.split_record): {mac, action, since, now,
+    # old, new}; set at a verdict, read by the reports and the triage (evidence.split_line)
+    split: dict | None = None
+    repeats: int = 0                                # the same evidence again after it closed (Book.repeat_of)
+    repeat_first: float | None = None
+    repeat_at: float | None = None
+    repeat_seen: float | None = None                # the newest evidence time (firewall clock) of the repeats joined
     # Windowless evidence (failed logins, refusals): when the agent read it, on its own clock (which
     # never steps), compared with a decision's arrival (`ARRIVED`)
     code_read: dict = field(default_factory=dict)
@@ -196,6 +230,21 @@ class Incident:
 
     def is_open(self, now: float) -> bool:
         return now - self.last_at <= WINDOW_S
+
+    def repeatable(self, now: float, continuing: bool = False) -> bool:
+        """May the same evidence coming again join this closed incident instead of opening a new one? Only after a
+        verdict of `false_alarm` or `unclear` that the agent can compare with (`judged`), that did nothing and asked for
+        nothing, inside REPEAT_S of the last signal and fewer than REPEAT_MAX repeats (the bound counts occurrences,
+        not polls: `continuing`, the batch is the occurrence already counted going on, is not stopped by it). Not
+        while its verdict is still owed (a link's drop cut it short): the owner has not been told yet, and the
+        evidence is judged on its own."""
+        v = self.verdict if isinstance(self.verdict, dict) else {}
+        return (v.get("verdict") in ("false_alarm", "unclear") and v.get("no_model") is not True and bool(self.judged)
+                and self.triaged_score is not None and not self.is_open(now) and now - self.last_at <= REPEAT_S
+                and (self.repeats < REPEAT_MAX or continuing) and self.verdict_owed is None
+                and not (self.acted or self.not_done or self.defense or self.fallback
+                         or self.protected_rule or self.urgent_told or self.told
+                         or self.tester_until is not None or self.protected_until is not None))
 
     def needs_triage(self, now: float | None = None) -> bool:
         if self.score < TRIAGE_SCORE:
@@ -514,6 +563,136 @@ def _keep_targets(inc: Incident, sig: Signal) -> Signal:
     return replace(sig, facts={**sig.facts, "targets": merged[:TARGETS_KEPT]})
 
 
+_MAGNITUDE = {"ids.severe": "count", "ids.many": "distinct_sids", "ids.spread": "inside_targets", "zeek.scan": "failed"}
+
+
+def shape_of(sig: Signal) -> tuple[set[str], int]:
+    """What a signal names and how large it is, for judging a repeat: the SIDs, the (inside) targets and the protected
+    targets of its facts as strings, and its count (the fact `_MAGNITUDE` names for its code; 0 when it has none). Only
+    what the rules wrote into the facts is read, never a device's text."""
+    facts = sig.facts if isinstance(sig.facts, dict) else {}
+    keys: set[str] = set()
+    for fact, prefix in (("sids", "sid"), ("targets", "to"), ("protected_targets", "protected")):
+        for v in facts.get(fact) or []:
+            if isinstance(v, (str, int)) and not isinstance(v, bool):
+                keys.add(f"{prefix}:{v}"[:80])
+    n = facts.get(_MAGNITUDE.get(sig.code, ""))
+    return keys, n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+
+
+_DISTINCT = {"ids.many": ("distinct_sids",), "ids.spread": ("inside_targets",),
+             "zeek.scan": ("responders", "max_responder_ports")}
+_NOISY = ("ids.severe", "zeek.scan")      # the codes whose `_MAGNITUDE` is a count of events, not of distinct things
+
+
+def distinct_of(sig: Signal) -> dict[str, int]:
+    """The counts of DISTINCT things a signal's facts carry (rules, inside targets, responders, ports of one
+    responder), by fact name; only what `_DISTINCT` names for its code."""
+    facts = sig.facts if isinstance(sig.facts, dict) else {}
+    return {f: facts[f] for f in _DISTINCT.get(sig.code, ()) if isinstance(facts.get(f), int)
+            and not isinstance(facts.get(f), bool) and facts[f] > 0}
+
+
+def judged_of(signals) -> dict:
+    """The shape of the signals a verdict was given on, per code (`Incident.judged`); only the codes whose repeats can
+    be told from new evidence."""
+    out: dict = {}
+    for sig in signals:
+        if sig.code not in REPEAT_CODES:
+            continue
+        keys, n = shape_of(sig)
+        dist = distinct_of(sig)
+        old = out.get(sig.code)
+        if old is not None:
+            keys, n = keys | set(old["keys"]), max(n, old["max"])
+            dist = {f: max(dist.get(f, 0), old["dist"].get(f, 0)) for f in {*dist, *old["dist"]}}
+        out[sig.code] = {"keys": sorted(keys)[:SHAPE_KEYS], "max": n, "dist": dist}
+    return out
+
+
+def new_evidence(prior: "Incident", batch) -> bool:
+    """Does this host's batch of fresh signals bring anything the verdict of `prior` did not see? A code it did not
+    judge (or one whose repeats cannot be told apart: not in REPEAT_CODES), a SID, target or protected target it did not
+    name, a count of distinct things (rules, inside targets, responders, ports) above the largest it saw, or a count of
+    events (alerts, failed connections) REPEAT_GROWTH times the largest it saw and REPEAT_MORE above it. The first is
+    exact because what is spread over more rules or hosts is a different attack; the second is not, because the facts
+    name only the first few targets and a count of events moves with the window."""
+    for sig in batch:
+        seen = prior.judged.get(sig.code)
+        if sig.code not in REPEAT_CODES or seen is None:
+            return True
+        keys, n = shape_of(sig)
+        if keys - set(seen["keys"]):
+            return True
+        dist = seen.get("dist")
+        for fact, count in distinct_of(sig).items():
+            if dist is None:
+                # A shape written before distinct counts were kept: `max` was that count for the codes with one
+                # count (the scan's was another, which cannot be compared).
+                was = seen["max"] if sig.code != "zeek.scan" else count
+            else:
+                was = dist.get(fact, 0)
+            if count > was:
+                return True
+        if sig.code in _NOISY and n >= REPEAT_GROWTH * max(seen["max"], 1) and n - seen["max"] >= REPEAT_MORE:
+            return True
+    return False
+
+
+OWED_SENT_MAX = 12            # messages of a cut look the owed record remembers
+
+
+def owed_of(row) -> dict | None:
+    """A look's owed record as the book may keep it, or None for anything malformed. {"answer": the model's verdict
+    (its summary, reasons and proposed actions, cut as the answer schema cuts them), or None for a look that had no
+    verdict (a rule's), "at": the agent time it was given, "n": how many of the incident's actions were recorded
+    before it was acted on, "cut": True once a dropped link cut the look short, "latch": for a look with no
+    verdict, what the rules' once-per-incident marks were before the look, "sent": the [severity, title] of each
+    message the firewall took in the cut look, "ruled": True when a rule's own message already said what was done
+    for the verdict's look, "cause": why a look without a verdict had none, "device": the MAC the incident's address
+    was tied to when the verdict was given}."""
+    if not isinstance(row, dict) or not isinstance(row.get("answer"), (dict, type(None))):
+        return None
+    a = row["answer"]
+    at, n = row.get("at"), row.get("n")
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or isinstance(n, bool) or not isinstance(n, int) \
+            or n < 0:
+        return None
+    sent = [[x[0], x[1][:200]] for x in row.get("sent") or [] if isinstance(x, (list, tuple)) and len(x) == 2
+            and isinstance(x[0], str) and isinstance(x[1], str)][-OWED_SENT_MAX:] \
+        if isinstance(row.get("sent"), (list, tuple)) else []
+    out = {"at": float(at), "n": n, **({"cut": True} if row.get("cut") is True else {}),
+           **({"sent": sent} if sent else {}), **({"ruled": True} if row.get("ruled") is True else {}),
+           **({"device": row["device"][:64]} if isinstance(row.get("device"), str) and row["device"] else {})}
+    if a is None:
+        latch = row.get("latch")
+        if not isinstance(latch, dict):
+            return None
+        keep = {k: latch[k] for k in ("fallback", "protected_rule", "told") if isinstance(latch.get(k), bool)}
+        for k in ("failed_at", "first_failed_at"):
+            if k in latch and (latch[k] is None or _num(latch[k])):
+                keep[k] = None if latch[k] is None else float(latch[k])
+        for k in ("triaged_score", "failures"):
+            if k in latch and (latch[k] is None or (isinstance(latch[k], int) and not isinstance(latch[k], bool))):
+                keep[k] = latch[k]
+        cause = row.get("cause")
+        return {"answer": None, "latch": keep, **out, **({"cause": cause[:200]} if isinstance(cause, str) and cause
+                                                          else {})}
+    if a.get("verdict") not in VERDICTS or a.get("severity") not in SEVERITIES or a.get("mode") not in MODES \
+            or not isinstance(a.get("summary"), str) or not a["summary"]:
+        return None
+    reasons = [r[:200] for r in a.get("reasons") if isinstance(r, str) and r][:5] \
+        if isinstance(a.get("reasons"), list) else []
+    actions = []
+    for x in a.get("actions") if isinstance(a.get("actions"), list) else []:
+        if isinstance(x, dict) and x.get("kind") in ACTION_KINDS and isinstance(x.get("target"), str) \
+                and isinstance(x.get("minutes"), int) and not isinstance(x.get("minutes"), bool) and x["minutes"] >= 1:
+            actions.append({"kind": x["kind"], "target": x["target"][:64], "minutes": x["minutes"],
+                            "reason": str(x.get("reason") or "")[:200] or "-"})
+    return {"answer": {"verdict": a["verdict"], "severity": a["severity"], "mode": a["mode"],
+                       "summary": a["summary"][:400], "reasons": reasons, "actions": actions[:3]}, **out}
+
+
 def clean_verdict(verdict: dict | None) -> dict:
     """The part of a model verdict the store may keep. None (no model answer) -> {"no_model": True}.
     The summary and the reasons are dropped, and so is anything unknown or malformed."""
@@ -541,12 +720,17 @@ def clean_verdict(verdict: dict | None) -> dict:
 
 
 def _day(now: float) -> str:
-    return time.strftime("%Y%m%d", time.gmtime(now))
+    """The date in an incident's id: the calendar day on the brain box's own clock, which is the day the owner reads
+    in every time the brain writes (the digest, the reports). An id opened at 02:29 on the 5th reads `…0205-…`, not
+    the UTC day before. Ids already stored keep the date they were given; a counter is per date label, so the two
+    kinds never collide."""
+    return time.strftime("%Y%m%d", time.localtime(now))
 
 
 class Book:
     def __init__(self) -> None:
         self.incidents: dict[str, Incident] = {}
+        self.repeated: list[str] = []                # closed incidents the last `add` counted a repeat on
         self._seq: dict[str, int] = {}               # date -> highest counter handed out (survives restarts)
         self.defense: dict = {}                      # {mode, entered_at, renewed_at, at} of the last round
         # When a person last set the mode by hand below defense (the firewall's clock)
@@ -582,7 +766,8 @@ class Book:
     def _new_id(self, now: float) -> str:
         day = _day(now)
         n = max(self._seq.get(day, 0), *(self._counter(i, day) for i in self.incidents), 0) + 1
-        self._seq = {day: n}                         # older days can never be handed out again
+        # (the newest labels are kept: a zone change can move the date back, and a counter must never go down for a label)
+        self._seq = dict(sorted({**self._seq, day: n}.items())[-3:])
         return f"{day}-{n:03d}"
 
     def seed(self, seq) -> None:
@@ -601,6 +786,34 @@ class Book:
         head, _, tail = incident_id.partition("-")
         return int(tail) if head == day and tail.isdigit() else 0
 
+    @staticmethod
+    def evidence_time(batch: list[Signal], fw_now: float) -> float:
+        """When the batch's evidence happened, on the firewall's clock: the newest time the signals themselves carry
+        (a time ahead of the firewall's clock by more than a few minutes is not believed), else the poll's."""
+        ats = [s.at for s in batch if isinstance(s.at, (int, float)) and not isinstance(s.at, bool)
+               and 0 < s.at <= fw_now + 300]
+        return max(ats) if ats else fw_now
+
+    @staticmethod
+    def continues(prior: "Incident", batch: list[Signal], fw_now: float) -> bool:
+        """Is this batch the occurrence already counted on `prior` going on? An occurrence is the evidence of one stretch
+        of activity: it goes on while the evidence's own time is at most WINDOW_S (the quiet that ends an incident)
+        past the newest evidence of the last repeat counted."""
+        seen = prior.repeat_seen
+        return prior.repeats > 0 and seen is not None and abs(Book.evidence_time(batch, fw_now) - seen) <= WINDOW_S
+
+    def repeat_of(self, host: str, batch: list[Signal], now: float, fw_now: float | None = None) -> Incident | None:
+        """The closed incident whose verdict stands for this host's batch of fresh signals (see "Repeats" above), or
+        None: the host's latest incident is the only one asked, so a later `real` or unjudged one ends the chain."""
+        if host in ("box", NOISE_HOST) or not batch:
+            return None
+        mine = [i for i in self.incidents.values() if i.host == host]
+        prior = max(mine, key=lambda i: i.last_at) if mine else None
+        if prior is None or not prior.repeatable(now, self.continues(prior, batch, now if fw_now is None else fw_now)) \
+                or new_evidence(prior, batch):
+            return None
+        return prior
+
     def add(self, signals: list[Signal], now: float, fw_now: float | None = None) -> list[Incident]:
         """Fold the signals in; return every open incident that needs triage now (a score of 3 or more that was
         never triaged, grew by 3 since, or whose last triage gave no verdict RETRY_FAILED_S ago). It is returned
@@ -609,7 +822,28 @@ class Book:
         firewall's own as it gave them, the agent's poll times converted; default: the two clocks agree)."""
         fw_now = now if fw_now is None else fw_now
         shift = fw_now - now
+        self.repeated = []
+        joined: set[str] = set()                    # hosts whose batch is a repeat of a closed incident
+        for host in sorted({s.host for s in signals if getattr(s, "fresh", True) and self._open_for(s.host, now) is None}):
+            batch = [s for s in signals if s.host == host and getattr(s, "fresh", True)]
+            prior = self.repeat_of(host, batch, now, fw_now)
+            if prior is not None:
+                when = self.evidence_time(batch, fw_now)
+                if self.continues(prior, batch, fw_now):
+                    # The same occurrence, still going on (a poll every few seconds sees one scan many times): not
+                    # another repeat, only the time it was last seen.
+                    prior.repeat_seen = max(prior.repeat_seen, when)
+                else:
+                    prior.repeats += 1
+                    prior.repeat_first = now if prior.repeat_first is None else prior.repeat_first
+                    prior.repeat_seen = when
+                    prior.note(now, f"The same evidence again ({prior.repeats}); the verdict stands.")
+                    self.repeated.append(prior.id)
+                prior.repeat_at = now
+                joined.add(host)
         for sig in signals:
+            if sig.host in joined:
+                continue
             inc = self._open_for(sig.host, now)
             fresh = getattr(sig, "fresh", True)
             if inc is None:
@@ -684,7 +918,7 @@ class Book:
 
     def quiet_since(self, now: float, counts=None) -> float | None:
         """Time of the last signal of any incident with a score of 3 or more; None if there never was one. `counts`: which incidents keep the clock (the pipeline's permit); else all but a tester's."""
-        times = [min(i.last_at, now) for i in self.incidents.values() if i.score >= TRIAGE_SCORE
+        times = [min(max(i.last_at, i.repeat_at or 0.0), now) for i in self.incidents.values() if i.score >= TRIAGE_SCORE
                  and (counts(i) if counts is not None else not i.tester)]
         return max(times) if times else None
 
@@ -772,9 +1006,12 @@ class Book:
                                "code_read": dict(i.code_read),
                                "protected_until": i.protected_until, "until_lifted": i.until_lifted,
                                "rule_pending": i.rule_pending, "verdict_pending": i.verdict_pending,
+                               "verdict_owed": i.verdict_owed,
                                "rule_seen": i.rule_seen,
                                "was_spared": i.was_spared, "fw_spared": i.fw_spared,
-                               "timed": i.timed}
+                               "timed": i.timed, "judged": i.judged, "split": i.split, "repeats": i.repeats,
+                               "repeat_first": i.repeat_first, "repeat_at": i.repeat_at,
+                               "repeat_seen": i.repeat_seen}
                               for i in sorted(keep, key=lambda i: i.opened_at)]}
 
     def save(self, path: Path | None = None) -> None:
@@ -937,6 +1174,7 @@ def _from_row(row) -> Incident | None:
         vp = row.get("verdict_pending")
         inc.verdict_pending = (dict(vp) if isinstance(vp, dict) and isinstance(vp.get("cause"), str)
                                and all(_num(vp.get(k)) for k in ("at", "seen")) else None)
+        inc.verdict_owed = owed_of(row.get("verdict_owed"))
         for flag in ("defense", "fallback", "reported", "told", "protected_rule", "framed_told", "urgent_told",
                      "held_told", "tester", "timed", "protected_src", "until_lifted", "was_spared"):
             setattr(inc, flag, row.get(flag) is True)
@@ -950,6 +1188,28 @@ def _from_row(row) -> Incident | None:
         cat = row.get("code_at")
         inc.code_at = {k: float(v) for k, v in (cat.items() if isinstance(cat, dict) else ())
                        if isinstance(k, str) and _CODE_RE.match(k) and _num(v)}
+        jd = row.get("judged")
+        inc.judged = {c: {"keys": [k for k in v["keys"] if isinstance(k, str) and 0 < len(k) <= 80][:SHAPE_KEYS],
+                          "max": v["max"],
+                          **({"dist": {f: n for f, n in v["dist"].items() if isinstance(f, str) and len(f) <= 40
+                                       and isinstance(n, int) and not isinstance(n, bool) and n >= 0}}
+                             if isinstance(v.get("dist"), dict) else {})}
+                      for c, v in (jd.items() if isinstance(jd, dict) else ())
+                      if c in REPEAT_CODES and isinstance(v, dict) and isinstance(v.get("keys"), list)
+                      and isinstance(v.get("max"), int) and not isinstance(v.get("max"), bool) and v["max"] >= 0}
+        sp = row.get("split")
+        inc.split = ({"mac": sp["mac"], "action": sp["action"], "since": float(sp["since"]),
+                      "now": sp["now"] if isinstance(sp.get("now"), str) else None,
+                      "old": [c for c in sp["old"] if isinstance(c, str) and _CODE_RE.match(c)][:8],
+                      "new": [c for c in sp["new"] if isinstance(c, str) and _CODE_RE.match(c)][:8]}
+                     if isinstance(sp, dict) and isinstance(sp.get("mac"), str) and len(sp["mac"]) <= 64
+                     and _count(sp.get("action")) and _num(sp.get("since")) and isinstance(sp.get("old"), list)
+                     and isinstance(sp.get("new"), list) else None)
+        n_rep = row.get("repeats")
+        inc.repeats = n_rep if isinstance(n_rep, int) and not isinstance(n_rep, bool) and n_rep >= 0 else 0
+        for key in ("repeat_first", "repeat_at", "repeat_seen"):
+            v = row.get(key)
+            setattr(inc, key, float(v) if _num(v) else None)
         failures, failed_at = row.get("failures"), row.get("failed_at")
         inc.failures = failures if isinstance(failures, int) and not isinstance(failures, bool) and failures >= 0 else 0
         inc.failed_at = float(failed_at) if _num(failed_at) else None

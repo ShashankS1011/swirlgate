@@ -9,9 +9,11 @@ One `tar.gz` with owners and modes kept:
 
 | Path | What |
 |---|---|
-| `etc/swirlgate/` | `swirlgate.toml` and the secrets: WireGuard private keys, the PPPoE password, the Suricata source codes (`sources/suricata/`), the notification tokens (`notify/`), the brain's model key (`brain-model.secret`) |
+| `etc/swirlgate/` | `swirlgate.toml` and the secrets: WireGuard private keys, the PPPoE password, the Suricata source codes (`sources/suricata/`), the notification tokens (`notify/`), the brain's model key (`brain-model.secret`); also `port-drivers.json` (the driver each port's network card showed, kept so the early boot names ports before `/var/lib` is mounted), `initramfs-links` (the stamp of the port-naming files in the initramfs) and `appliance` (the marker of a box the installer made) |
 | `var/lib/swirlgate/history/` | every confirmed config (System → History) |
-| `var/lib/swirlgate/console/swirlgate.db` | console accounts, MCP tokens, the audit log (copied with SQLite's backup API) |
+| `var/lib/swirlgate/confirmed.toml` | the last confirmed config, the copy a rollback goes back to |
+| `var/lib/swirlgate/console/swirlgate.db` | console accounts, MCP tokens, the audit log, the brain's pairing (copied with SQLite's backup API) |
+| `var/lib/swirlgate/console/tls.crt`, `tls.key`, `var/lib/swirlgate/console-keys/selfsigned.crt`, `selfsigned.key` | the console's certificate and its private key (and the first, self-signed pair, when another has replaced it) |
 | `swirlgate-backup.json` | when and on which host it was made |
 
 Not in it: anything under `/run` (rendered from `swirlgate.toml` again), blocklist caches (downloaded
@@ -33,8 +35,8 @@ again), DHCP leases. **The archive holds secrets** — it is written `0600`; pro
 <div class="admonition warning" markdown>
 <p class="admonition-title"><strong>The file holds every secret on the box</strong></p>
 
-The WireGuard private keys, the PPPoE password, the console's accounts, the notification tokens and the
-brain's model key are all in it. Anyone who has the file has them. Keep it where only you can read it, never in
+The WireGuard private keys, the PPPoE password, the console's accounts and its TLS private key, the
+notification tokens and the brain's model key are all in it. Anyone who has the file has them. Keep it where only you can read it, never in
 a mail or a shared folder, and delete it when you no longer need it. If it gets out, treat the keys as lost:
 set new ones.
 
@@ -65,30 +67,43 @@ On a fresh install of the same or a newer swirlgate:
 
 ```
 sudo tar --numeric-owner -xpzf swirlgate-<host>-<time>.tar.gz -C /
+sudo swirlgate backup --after-restore swirlgate-<host>-<time>.tar.gz
 sudo systemctl restart swirlgate-priv.socket swirlgate-priv-ro.socket swirlgate-web.service
 sudo swirlgate validate /etc/swirlgate/swirlgate.toml
 ```
 
-A configuration that uses add-ons does not validate until they are installed on the new box. `validate` names only
-the first one missing (for example "brain: needs the AI add-on: install it on the Add-ons page first"), so check
-the configuration for the others. Install them on the console's Add-ons page, or with
-`sudo swirlgate priv addon-install NAME` (`ai`, `suricata`, `zeek`, `crowdsec`, `ipsec`, `openvpn`); the brain's
+`--after-restore` matters for an archive made by a version that kept no confirmed copy: the box's own copy (of the config it
+ran before the restore) is removed, so that a rollback returns to the restored file, not to what the box ran before. An
+archive that has its own copy needs nothing, and the command says so.
+
+A configuration that uses add-ons does not validate until they are installed on the new box. `validate` lists every
+one that is missing, in one run, each with the command that installs it (for example
+`brain: needs the AI add-on, which is not installed: …` and `suricata: needs the Suricata add-on …`). Install them on
+the console's Add-ons page, or with `sudo swirlgate priv addon-install NAME` (`ai`, `suricata`, `zeek`, `crowdsec`,
+`ipsec`, `openvpn`); the brain's
 update proxy with `sudo swirlgate brain proxy-install`. When `validate` is quiet:
 
 ```
 sudo swirlgate apply /etc/swirlgate/swirlgate.toml && sudo swirlgate confirm
 ```
 
-The console's accounts come from the backup and replace the account made on the new box. The backup does not
-hold the console's TLS key, so the new box has a new certificate: browsers and a pinned fingerprint see a new
-one. A paired brain refuses it (its agent logs "the console's key is not the one this box paired with") and must
-be paired again: `sudo swirlagent unpair` on the brain, **Unpair** on Add-ons → Brain, then pair as in the
-[brain guide](brain.md).
+The console's accounts come from the backup and replace the account made on the new box. So do the console's
+certificate and key: the restored box serves the same key, so a paired brain (which pins that key) and a browser that
+trusted the certificate carry on, and the brain's pairing is in the restored database. Restart the console, as in the
+commands above, before you look: it reads the pair when it starts. A backup made by an older version has no
+certificate in it: the new box then has a new key, a paired brain refuses it (its agent logs "the console's key is not
+the one this box paired with") and must be paired again: `sudo swirlagent unpair` on the brain,
+`sudo swirlgate brain unpair` (or **Unpair** on Add-ons → Brain) on the firewall, then pair as in the [brain guide](brain-install.md#pair). Restoring onto a box with another address or name keeps
+the certificate's old names; the key, and so the pairing, is unaffected.
 
-Port names are pinned by MAC: on different hardware, fix the `[[port]]` MACs (`ip -br link` lists the machine's NICs; `swirlgate ports` says `missing` for a port whose NIC is not there)
-before applying.
+Port names are pinned by MAC: on different hardware, fix the `[[port]]` MACs (`ip -br link` and `swirlgate ports` list the machine's NICs; `swirlgate ports` says `missing` for a port whose NIC is not there)
+before applying. The restore itself copies files and does not map MACs, and a boot renders the restored config
+whatever NICs the machine has. `swirlgate apply` does look: when no port of the config is a wired NIC of this machine
+it refuses and lists both sides, so a backup of another box is not applied by accident (`--allow-unmatched-ports`
+overrides it); when only some are missing it warns for each and applies.
 
 Two different rollbacks share one word: `sudo swirlgate rollback` (no argument) puts the running
-**config** back the way it was before the last apply that is not confirmed yet — it undoes a bad apply in seconds, no
-reboot (a confirmed one stays: apply the earlier config from History). `sudo swirlgate rollback <n>` rolls the whole **operating system** back to a btrfs
+**config** back to the last confirmed one — it undoes a bad apply that is not confirmed yet in seconds, no
+reboot (a confirmed one stays: apply the earlier config from History). The backup carries that confirmed copy
+(`/var/lib/swirlgate/confirmed.toml`) beside the file in `/etc`. `sudo swirlgate rollback <n>` rolls the whole **operating system** back to a btrfs
 snapshot, and a reboot finishes it; that is [Snapshots](snapshots.md), not a backup restore.

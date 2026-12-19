@@ -32,5 +32,5 @@ def test_the_committed_page_is_up_to_date_and_in_the_nav():
 
 def test_the_page_links_to_the_guides_hardening_section():
     page = gen_docs.agent_doctor_page()
-    assert "../guides/brain.md#hardening-the-brain" in page
-    assert "## Hardening the brain" in (ROOT / "docs" / "guides" / "brain.md").read_text()
+    assert "../guides/brain-troubleshooting.md#hardening-the-brain" in page
+    assert "## Hardening the brain" in (ROOT / "docs" / "guides" / "brain-troubleshooting.md").read_text()

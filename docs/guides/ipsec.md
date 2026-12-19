@@ -60,6 +60,11 @@ anywhere else. A key shorter than 20 characters is refused — with a PSK the th
 dictionary attack. An existing key is kept unless you pass `--replace`: changing one mid-tunnel locks
 the peer out.
 
+On the console, the form that adds a tunnel takes the key (typed, or **Make a key for me and show it once**) and stores
+it as soon as you send the form, while the tunnel waits for **Apply**; the tunnel's edit form has a **New pre-shared
+key** field, and an empty field keeps the stored key. A key stored for a tunnel that is discarded or rolled back
+before it was ever applied is removed with it ([how this works](../explanation/how-it-works.md#a-secret-typed-with-its-record)).
+
 At apply swirlgate writes `/etc/swanctl/conf.d/swirlgate-secrets.conf` (root 0600) from those files.
 It is never part of the console's preview or diff, never in the config history, never in a config
 backup. `/etc/swanctl/conf.d/swirlgate.conf` — the connections — carries no secret at all.
@@ -72,13 +77,18 @@ Add-ons → IPsec (shown once the add-on is installed):
   whether its key is set, and live state — up / connecting / down, since when, rx/tx — read as root
   from `swanctl --list-sas`. A tunnel that is only staged shows no live state: it starts on the
   next apply.
-- **Set key / Generate** (admins only): the key form sends the key to the root helper on stdin —
+- **Set key / Generate** (admins only; the add form and the edit form carry the key too): the key form sends the key to the root helper on stdin —
   never an argument, never an audit row (the audit records `ipsec.psk` with the tunnel name), never
   back to the browser. "Generate" makes a random key in the console and shows it **once**, on that
   answer only: the other end needs it, and nothing reads a stored key back out. After either one
-  the page says what it means: the key is stored, but the running tunnel reloads only on **apply**.
+  the page says what it means: the key is stored, but the running tunnel reloads only on **apply**. A tunnel that is only staged
+  shows its key as *stored* once one was set.
 - **Add a tunnel / Remove**: staged like every other page; a refused form says what the config's
   own validation says. Removing a tunnel does not delete its key file.
+- **Editing a tunnel**: the tunnel's name opens the add form, filled in, for its zone, peer, subnets,
+  proposals, who dials and the two ids; **Save** changes the tunnel where it is, staged like any other change.
+  The name stays (the interface `xfrm-<name>` and the key file are called after it); the key is not shown, an empty
+  **New pre-shared key** field keeps the stored one and a typed one replaces it at once. A save from a form that is out of date is refused.
 - **The other end**: for each tunnel, the values the peer needs — its `remote` is this box, the two
   subnet lists swapped, the proposals spelled out as the IKE and ESP strings. Never the key.
 

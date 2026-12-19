@@ -23,17 +23,21 @@ import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
+from swirlgate.web.rowid import RowId
 from fastapi import Depends, FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from jinja2.environment import create_cache
+from starlette.concurrency import run_in_threadpool
 
 from swirlgate import (__version__, actions, addon_summary, audit, brain, config, db, setup_code, snapshots, status, storage, sysinfo,
                    users)
 from swirlgate.web.bodyguard import BodyGuard
-from swirlgate.web.staging import Staging
+from swirlgate.web.hostcheck import HostCheck
+from swirlgate.web.staging import MOVED_UNDER_STAGED, NO_PORT_MATCHES, NOTHING_TO_ROLL_BACK, REBASE_REFUSED, SWEEP_FAILED, SWEEP_REMOVED, Staging, apply_audit_detail, apply_failed
 
 HERE = Path(__file__).parent
 TEMPLATES = Jinja2Templates(directory=HERE / "templates")
@@ -102,7 +106,20 @@ def fmt_ts(t: int | None) -> str:
     return f"{date} {clock} {offset}"
 
 
+from swirlgate.web.pages import fingerprint  # noqa: E402
+
+TEMPLATES.env.filters["was"] = fingerprint      # the digest an edit form carries (see pages.check_unchanged)
 TEMPLATES.env.filters["ts"] = fmt_ts
+
+
+def tr_reason(text: str) -> str:
+    """One reason apt is busy, in the user's language: "<unit> is running" keeps the unit's name out of the catalog."""
+    say = TEMPLATES.env.globals["gettext"]
+    unit = re.fullmatch(r"(\S+) is running", text)
+    return say("%(unit)s is running") % {"unit": unit.group(1)} if unit else say(text)
+
+
+TEMPLATES.env.filters["reason"] = tr_reason
 
 
 def fmt_hhmm(t: float | None) -> str:
@@ -114,7 +131,7 @@ def fmt_hhmm(t: float | None) -> str:
 
 
 TEMPLATES.env.filters["hhmm"] = fmt_hhmm
-TEMPLATES.env.filters["bytes"] = lambda n: next(f"{n / 1024 ** i:.1f} {u}" for i, u in
+TEMPLATES.env.filters["bytes"] = lambda n: next((f"{n:.0f} {u}" if i == 0 else f"{n / 1024 ** i:.1f} {u}") for i, u in
                                                  reversed(list(enumerate(["B", "KiB", "MiB", "GiB", "TiB"])))
                                                  if n >= 1024 ** i or i == 0)
 
@@ -242,13 +259,17 @@ SECURITY_HEADERS = {
 }
 
 
-# The documentation site (Zensical, built by `make docs`, shipped in the .deb). Served at /docs without a
-# sign-in: it is the same text as the public site, and it is most needed when nothing else works. The
-# theme puts a few small scripts inline and draws its search dialog with an inline stylesheet;
+# The documentation site (Zensical, built by `make docs`, shipped in the .deb). Served at /docs to a signed-in
+# console user of any role (a viewer too) and to nobody else: the release notes name the exact version, and
+# a console that anyone on the LAN can read the manual of is one that tells a stranger what to look up.
+# `[console] docs_public = true` takes the sign-in away again. An MCP or brain token is not a console
+# session and opens nothing here. Before the first account exists nobody can sign in, so the setup and
+# sign-in pages link to the public copy of the same pages (PUBLIC_DOCS). The theme puts a few small scripts inline and draws its search dialog with an inline stylesheet;
 # tools/docs_csp.py lists their hashes at build time, so the docs get `script-src` and `style-src` with
 # exactly those and nothing else becomes allowed. The console pages keep their own policy, which allows
 # no inline script or style at all.
 DOCS_DIR = Path(os.environ.get("SWIRLGATE_DOCS_DIR", "/usr/share/swirlgate/docs"))
+PUBLIC_DOCS = "https://swirlgate.org"       # the site's /docs/... paths are the console's own
 DOCS_HASHES = "csp-hashes.txt"
 DOCS_STYLE_HASHES = "csp-style-hashes.txt"
 
@@ -259,6 +280,23 @@ def _hashes(path: Path) -> str:
     except OSError:
         found = []
     return " ".join(["'self'"] + [f"'{h}'" for h in found])
+
+
+def is_docs_path(path: str) -> bool:
+    return path == "/docs" or path.startswith("/docs/")
+
+
+def safe_next(value: str | None) -> str:
+    """Where the sign-in may send a user afterwards: a path of the documentation on this console, or "".
+    Only the docs gate hands a `next` out, so nothing else is accepted: an absolute URL, a `//host` or
+    `/\\host` form (a browser reads both as another site), a backslash, a control character or a path
+    outside /docs would make the sign-in an open redirect."""
+    if not value or len(value) > 1024 or not is_docs_path(value.split("?", 1)[0]):
+        return ""
+    if "\\" in value or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        return ""
+    parts = urlsplit(value)
+    return "" if parts.scheme or parts.netloc or not parts.path.startswith("/docs") else value
 
 
 def docs_csp(docs_dir: Path) -> str:
@@ -274,6 +312,27 @@ class Redirect(Exception):
 
 class Forbidden(Exception):
     pass
+
+
+_preloaded = False
+
+
+def preload_templates() -> None:
+    """Compile every template once and stop looking at the disk. The package replaces these files while the console
+    that was started from the old version is still answering: a page that reads the new file with the old code lacks
+    the variables the new one needs (a traceback page on the Updates page, the one people watch during an upgrade).
+    Compiled at start (and the catalogues read), a process keeps rendering the pages it started with until it is restarted."""
+    global _preloaded
+    if _preloaded:
+        return
+    env = TEMPLATES.env
+    env.cache = create_cache(-1)
+    env.auto_reload = False
+    for name in env.list_templates():
+        env.get_template(name)
+    for language in users.LANGUAGES:      # the words too: a catalogue read late would be the new version's
+        catalog(language)
+    _preloaded = True
 
 
 def create_app(state_dir: Path | None = None, staging: Staging | None = None,
@@ -316,33 +375,36 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
     app.state.sampler = own_sampler
     app.state.state_dir = state
     app.state.brain_throttle = brain.Throttle()      # /brain/pair's rate, brain.refused's rhythm
-    failures: dict[str, list[float]] = {}
+    failures: dict[str, list[tuple[float, str]]] = {}      # key -> (slot, account name) of the tries in the window
     failures_lock = threading.Lock()
 
-    def reserve(key: str) -> float | None:
+    def reserve(key: str, name: str) -> float | None:
         """One password check's slot under `key`, or None when FAIL_LIMIT are already in the window. The
         slot is taken BEFORE the (slow, GIL-releasing) hash check, under a lock: checking the list first and
         appending after would let a burst of parallel requests all pass the limit. Handlers run in a
-        thread pool, so this is the one place the list is read and written."""
+        thread pool, so this is the one place the list is read and written. The slot carries the account
+        name the try was for."""
         now = time.monotonic()
         with failures_lock:
-            recent = [t for t in failures.get(key, []) if now - t < FAIL_WINDOW]
+            recent = [e for e in failures.get(key, []) if now - e[0] < FAIL_WINDOW]
             failures[key] = recent
             if len(recent) >= FAIL_LIMIT:
                 return None
-            recent.append(now)
+            recent.append((now, name))
             return now
 
-    def settle(key: str, slot: float, outcome: str) -> None:
-        """"wrong": the slot stays. "ok": the whole count for `key` is cleared. "free": the slot goes back
-        (a request that never reached the password check)."""
+    def settle(key: str, slot: float, outcome: str, name: str) -> None:
+        """"wrong": the slot stays. "ok": the tries recorded for this account name under `key` are cleared and
+        nobody else's: a success of one account must not wipe the guesses made at another one from the same
+        address. "free": the slot goes back (a request that never reached the password check)."""
         with failures_lock:
+            lst = failures.get(key, [])
             if outcome == "ok":
-                failures.pop(key, None)
-            elif outcome == "free":
-                lst = failures.get(key, [])
-                if slot in lst:
-                    lst.remove(slot)
+                lst[:] = [e for e in lst if e[1] != name]
+                if not lst:
+                    failures.pop(key, None)
+            elif outcome == "free" and (slot, name) in lst:
+                lst.remove((slot, name))
 
     conn = db.connect(state)
     try:
@@ -382,6 +444,24 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
         if not hmac.compare_digest(session.csrf.encode(), token.encode()):
             raise Forbidden()
 
+    docs_open_cache: dict = {"key": None, "value": False}
+
+    def docs_open() -> bool:
+        """`[console] docs_public` of the running config. The file is parsed again only when it changed:
+        every file of a docs page asks."""
+        try:
+            st = stage.running.stat()
+        except OSError:
+            return False
+        key = (st.st_mtime_ns, st.st_size)
+        if docs_open_cache["key"] != key:
+            try:
+                cfg, _ = config.loads(stage.running_text())
+                docs_open_cache.update(key=key, value=bool(cfg.console and cfg.console.docs_public is True))
+            except Exception:
+                return False
+        return docs_open_cache["value"]
+
     def render(request: Request, template: str, status_code: int = 200, language: str = "en",
                **context) -> HTMLResponse:
         # The templates keep their gettext callables on the environment, so installing the catalog and
@@ -389,7 +469,12 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
         with RENDER_LOCK:
             translate_as(language)
             return TEMPLATES.TemplateResponse(request, template,
-                                              {"version": __version__, **context},
+                                              {"version": __version__,
+                                               # the page's own Documentation link: signed in (or docs open)
+                                               # the console's copy, else the public site's
+                                               "docs_home": "/docs/" if context.get("me") or docs_open()
+                                                            else PUBLIC_DOCS + "/docs/",
+                                               **context},
                                               status_code=status_code)
 
     def priv_state() -> dict:
@@ -418,6 +503,22 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
             # A helper error keeps the last answer rather than hiding every installed add-on.
         return addons_cache["names"]
 
+    def apply_running() -> bool:
+        from swirlgate import apply
+        return apply.apply_running(apply.Paths(sys_root))
+
+    def rollback_running() -> bool:
+        from swirlgate import apply
+        return apply.rollback_running(apply.Paths(sys_root))
+
+    def trial_blocked(st: dict) -> str | None:
+        """The sentence that says a change on trial cannot be confirmed, or that nothing will roll it back by itself;
+        the Pending page and the banner above every page both show it."""
+        if st.get("state") != "pending":
+            return None
+        from swirlgate import apply
+        return apply.not_confirmable(apply.Paths(sys_root), st) or (apply.NO_ROLLBACK_TIMER if st.get("no_timer") else None)
+
     def page(request: Request, template: str, session: users.Session, status_code: int = 200,
              **context) -> HTMLResponse:
         cfg, _ = stage.load()
@@ -433,7 +534,9 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
                       csrf=session.csrf,
                       device_name=cfg.system.hostname or socket.gethostname(), unapplied=stage.has_changes(),
                       group=group_of(request.url.path), docs_url=docs_of(request.url.path),
-                      pending_state=priv_state(),
+                      pending_state=(pending := priv_state()), pending_blocked=trial_blocked(pending),
+                      pending_applying=pending.get("state") == "pending" and apply_running(),
+                      pending_rolling_back=pending.get("state") == "pending" and rollback_running(),
                       installed_addons=installed_addons(),
                       renames=renames, rollback=rollback, **context)
 
@@ -455,20 +558,21 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
         reads. Returns "ok", "wrong" or "throttled"."""
         ip = request.client.host if request.client else "?"
         key = f"{ip}:{kind}"
-        slot = reserve(key)
+        name = session.user.username
+        slot = reserve(key, name)
         if slot is None:
             log_login("throttled", ip, session.user.username)
             return "throttled"
         try:
             right = users.password_is(conn, session.user, password)
         except BaseException:
-            settle(key, slot, "free")          # a failing check (a locked database) is not a wrong password
+            settle(key, slot, "free", name)    # a failing check (a locked database) is not a wrong password
             raise
         if not right:
-            settle(key, slot, "wrong")
+            settle(key, slot, "wrong", name)
             log_login("failed", ip, session.user.username)
             return "wrong"
-        settle(key, slot, "ok")
+        settle(key, slot, "ok", name)
         return "ok"
 
     app.state.helpers = {"current": current, "admin": admin, "check_origin": check_origin,
@@ -494,6 +598,55 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
             if path in AI_ENDPOINTS:
                 return JSONResponse({"detail": "Not Found"}, status_code=404)
             return back("/addons")
+        return await call_next(request)
+
+    def docs_redirect(request: Request) -> str | None:
+        """Where a request for /docs goes instead of being served, or None to serve it."""
+        if docs_open():
+            return None
+        # One read-only connection, no migration and no WAL pragma: every file of a docs page asks, and the
+        # docs are what a person reaches for when the console's database is the broken part. touch=False keeps
+        # the check free of writes (an expired session is refused, as everywhere; its row is left for the next
+        # console request to delete), so reading the docs does not count as use. Whatever sqlite or the
+        # filesystem says, the answer is the redirect an unsigned request gets, never a 500.
+        try:
+            conn = sqlite3.connect(f"file:{state / 'swirlgate.db'}?mode=ro", uri=True, timeout=2,
+                                   isolation_level=None, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                if users.count(conn) == 0:
+                    return "/setup"
+                if users.session_for(conn, request.cookies.get(SESSION_COOKIE), touch=False) is not None:
+                    return None
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            pass
+        asked = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        return "/login?" + urlencode({"next": asked}) if safe_next(asked) else "/login"
+
+    # In front of the /docs mount, behind the security headers (defined next, so they wrap this answer too).
+    @app.middleware("http")
+    async def _docs_gate(request: Request, call_next) -> Response:
+        if is_docs_path(request.url.path):
+            target = await run_in_threadpool(docs_redirect, request)
+            if target is not None:
+                return back(target)
+        return await call_next(request)
+
+    # A request under a name that is not the box's own is refused before anything else looks at it
+    # (hostcheck.py says which names those are). Defined after the gates above and before _headers: the
+    # security headers still wrap the refusal, and neither the docs gate nor a route runs for it.
+    host_check = HostCheck(stage)
+
+    @app.middleware("http")
+    async def _host_gate(request: Request, call_next) -> Response:
+        header = request.headers.get("host")
+        if not host_check.allowed(header):
+            host_check.refused(header)
+            return Response("421 Misdirected Request\nThis name is not one the console answers to. Add the name "
+                            "the client asked for to [console] allowed_hosts in swirlgate.toml and apply the change.\n",
+                            status_code=421, media_type="text/plain")
         return await call_next(request)
 
     @app.middleware("http")
@@ -542,35 +695,40 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
         return signed_in(request, conn, users.User(user_id, username.strip(), "admin"), "/welcome")
 
     @app.get("/login", response_class=HTMLResponse)
-    def login_form(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+    def login_form(request: Request, next: str = "", conn: sqlite3.Connection = Depends(get_conn)):
         if users.count(conn) == 0:
             return back("/setup")
-        return render(request, "login.html", error=None, username="")
+        return render(request, "login.html", error=None, username="", next=safe_next(next))
 
     @app.post("/login", dependencies=[Depends(check_origin)])
     def login_submit(request: Request, username: str = Form(""), password: str = Form(""),
-                     conn: sqlite3.Connection = Depends(get_conn)):
+                     next: str = Form(""), conn: sqlite3.Connection = Depends(get_conn)):
         ip = request.client.host if request.client else "?"
         key = ip + ":login"
-        slot = reserve(key)
+        name = username.strip()
+        slot = reserve(key, name)
         if slot is None:
             log_login("throttled", ip, username)
-            return render(request, "login.html", 429, username=username,
+            # A refused try is evidence for the brain too, at the rate the console itself allows tries (the
+            # name goes in as the journal line has it: only the characters a user name may have)
+            if app.state.brain_throttle.allow(f"{ip}:login.limited", FAIL_LIMIT, time.time(), FAIL_WINDOW):
+                audit.record(conn, audit.NOT_SIGNED_IN, "login.limited", audit.login_detail(ip, username))
+            return render(request, "login.html", 429, username=username, next=safe_next(next),
                           error="Too many failed attempts. Wait a minute and try again.")
         try:
             user = users.authenticate(conn, username.strip(), password)
         except BaseException:
-            settle(key, slot, "free")
+            settle(key, slot, "free", name)
             raise
         if user is None:
-            settle(key, slot, "wrong")
-            audit.record(conn, username.strip()[:64] or "?", "login.fail", ip)
+            settle(key, slot, "wrong", name)
+            audit.record(conn, audit.NOT_SIGNED_IN, "login.fail", audit.login_detail(ip, username))
             log_login("failed", ip, username)
-            return render(request, "login.html", 401, username=username,
+            return render(request, "login.html", 401, username=username, next=safe_next(next),
                           error="Wrong username or password.")
-        settle(key, slot, "ok")
+        settle(key, slot, "ok", name)
         audit.record(conn, user.username, "login.ok", ip)
-        return signed_in(request, conn, user)
+        return signed_in(request, conn, user, safe_next(next) or "/")
 
     @app.post("/logout", dependencies=[Depends(check_origin)])
     def logout(request: Request, csrf: str = Form(""), session: users.Session = Depends(current),
@@ -650,37 +808,68 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
                     # ?refresh=0, the Stop link, which holds until the next visit.
                     refresh=None if refresh == "0" else 10)
 
+    def changes_page(request: Request, session: users.Session, status_code: int = 200,
+                     error: str | None = None, pending: bool | None = None, notice: str | None = None):
+        moved = stage.moved()
+        return page(request, "changes.html", session, status_code, diff=stage.diff(), errors=stage.load()[1],
+                    pending=priv_state().get("state") == "pending" if pending is None else pending, error=error,
+                    notice=notice if notice == SWEEP_REMOVED else None,
+                    moved=moved, moved_diff=stage.moved_diff() if moved else [])
+
     @app.get("/changes", response_class=HTMLResponse)
-    def changes(request: Request, session: users.Session = Depends(current), error: str | None = None):
-        _, errors = stage.load()
-        return page(request, "changes.html", session, diff=stage.diff(), errors=errors,
-                    pending=priv_state().get("state") == "pending", error=error)
+    def changes(request: Request, session: users.Session = Depends(current), error: str | None = None,
+                notice: str | None = None):
+        return changes_page(request, session, error=error, notice=notice)
+
+    @app.post("/changes/rebase", dependencies=[Depends(check_origin)])
+    def changes_rebase(request: Request, csrf: str = Form(""), session: users.Session = Depends(admin),
+                       conn: sqlite3.Connection = Depends(get_conn)):
+        check_csrf(session, csrf)
+        if not stage.moved():
+            return back("/changes")
+        done = stage.rebase()
+        audit.record(conn, session.user.username, "changes.rebase", "" if done else "refused: both changed the same lines")
+        if not done:
+            return changes_page(request, session, 400, error=REBASE_REFUSED)
+        return back("/changes")
+
+    def sweep_secrets() -> tuple[str | None, bool]:
+        """(None, whether a stored secret was removed) when the helper settled the secrets of records that no
+        configuration has any more; else (why not, False)."""
+        code, out = stage.priv("secrets-sweep")
+        if code == 0 and "error" not in out:
+            return None, bool(out.get("removed"))
+        return ("secrets-sweep failed: " + str(out.get("error", f"exit {code}")))[:500], False
 
     @app.post("/changes/discard", dependencies=[Depends(check_origin)])
-    def changes_discard(csrf: str = Form(""), session: users.Session = Depends(admin),
+    def changes_discard(request: Request, csrf: str = Form(""), session: users.Session = Depends(admin),
                         conn: sqlite3.Connection = Depends(get_conn)):
         check_csrf(session, csrf)
         stage.discard()
-        audit.record(conn, session.user.username, "changes.discard")
-        return back("/changes")
+        swept, removed = sweep_secrets()          # the secrets stored with records that only the discarded copy had
+        audit.record(conn, session.user.username, "changes.discard", "" if swept is None else swept)
+        if swept is not None:
+            return changes_page(request, session, 500, error=SWEEP_FAILED)
+        return back("/changes?notice=" + quote(SWEEP_REMOVED)) if removed else back("/changes")
 
     # An apply that starts Suricata or Zeek takes tens of seconds. The helper runs in a thread; the POST
     # waits APPLY_WAIT for it and otherwise sends the browser to
     # /changes/applying, which refreshes itself and shows the step apply writes (apply-progress.json,
     # world-readable like state.json). One apply at a time: the helper refuses a second one anyway.
     class ApplyJob:
-        def __init__(self, username: str):
+        def __init__(self, username: str, action: str, wizard: bool):
             self.code: int | None = None
             self.out: dict = {}
+            self.action, self.wizard = action, wizard
             self.thread = threading.Thread(target=self.work, args=(username,), daemon=True)
 
         def work(self, username: str) -> None:
-            code, out = stage.priv("apply")
+            code, out = stage.apply()
             conn = db.connect(state)
             try:
-                audit.record(conn, username, "changes.apply",
-                             ("refused: " if code == 2 else "timeout: " if code == 124 else "")
-                             + (out.get("error", "") if code in (2, 124) else "pending")[:500])
+                audit.record(conn, username, self.action, apply_audit_detail(code, out))
+                if self.wizard and code in (0, 1) and not apply_failed(code, out):
+                    db.set_setting(conn, db.WELCOME_DONE, "1")     # a successful apply is the wizard's finish
             finally:
                 conn.close()
             self.out, self.code = out, code
@@ -688,30 +877,55 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
     jobs: dict[str, ApplyJob] = {}          # "apply": the one running or not yet shown
     jobs_lock = threading.Lock()
 
-    def apply_result(request: Request, session: users.Session, job: ApplyJob):
+    def apply_result(request: Request, session: users.Session, job: ApplyJob, refuse=None):
+        """`refuse(status, message)`: the page that shows a refusal (the Changes page, or the wizard's review step)."""
         with jobs_lock:
             if jobs.get("apply") is job:
                 del jobs["apply"]
-        if job.code == 2:
-            return page(request, "changes.html", session, 400, diff=stage.diff(), errors=stage.load()[1],
-                        pending=False, error=job.out.get("error", "refused"))
+        if job.code == 2 and job.out.get("moved"):
+            return (refuse or changes_refusal)(request, session, 409, MOVED_UNDER_STAGED)
+        if job.code == 2 and job.out.get("unmatched"):
+            if refuse is not None:
+                return refuse(request, session, 400, NO_PORT_MATCHES)
+            return changes_refusal(request, session, 400, NO_PORT_MATCHES, unmatched=job.out["unmatched"])
+        if job.code == 2 or apply_failed(job.code or 0, job.out):
+            return (refuse or changes_refusal)(request, session, 400 if job.code == 2 else 502,
+                                               job.out.get("error", "refused"))
         return back("/changes/pending")
 
-    @app.post("/changes/apply", dependencies=[Depends(check_origin)])
-    def changes_apply(request: Request, csrf: str = Form(""), session: users.Session = Depends(admin)):
-        check_csrf(session, csrf)
+    def changes_refusal(request: Request, session: users.Session, status: int, message: str,
+                        unmatched: dict | None = None):
+        if status == 409:
+            return changes_page(request, session, 409, error=message, pending=False)
+        return page(request, "changes.html", session, status, diff=stage.diff(), errors=stage.load()[1],
+                    pending=False, error=message, unmatched=unmatched)
+
+    def start_apply(request: Request, session: users.Session, action: str, wizard: bool = False, refuse=None,
+                    nothing=None):
+        """The one way an apply starts, for the Changes page and for the wizard: a single job at a time, the
+        helper checks under its own lock that the running configuration is the one the staged copy was made from,
+        and a slow apply is followed on /changes/applying."""
         with jobs_lock:
             job = jobs.get("apply")
             if job is not None and job.thread.is_alive():
                 return back("/changes/applying")
             if not stage.has_changes():
-                return back("/changes")
-            job = jobs["apply"] = ApplyJob(session.user.username)
+                return back(nothing or "/changes")
+            if stage.moved():
+                return (refuse or changes_refusal)(request, session, 409, MOVED_UNDER_STAGED)
+            job = jobs["apply"] = ApplyJob(session.user.username, action, wizard)
             job.thread.start()
         job.thread.join(APPLY_WAIT)
         if job.thread.is_alive():
             return back("/changes/applying")
-        return apply_result(request, session, job)
+        return apply_result(request, session, job, refuse)
+
+    app.state.helpers["start_apply"] = start_apply
+
+    @app.post("/changes/apply", dependencies=[Depends(check_origin)])
+    def changes_apply(request: Request, csrf: str = Form(""), session: users.Session = Depends(admin)):
+        check_csrf(session, csrf)
+        return start_apply(request, session, "changes.apply")
 
     @app.get("/changes/applying", response_class=HTMLResponse)
     def changes_applying(request: Request, session: users.Session = Depends(current)):
@@ -729,29 +943,49 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
                     detail=prog.get("detail", ""))
 
     @app.get("/changes/pending", response_class=HTMLResponse)
-    def changes_pending(request: Request, session: users.Session = Depends(current)):
+    def changes_pending(request: Request, session: users.Session = Depends(current), busy: str | None = None):
         st = priv_state()
-        return page(request, "pending.html", session, st=st, now=int(time.time()))
+        return page(request, "pending.html", session, st=st, now=int(time.time()), blocked=trial_blocked(st),
+                    busy=bool(busy), applying=apply_running(), rolling_back=rollback_running())
 
     @app.post("/changes/confirm", dependencies=[Depends(check_origin)])
     def changes_confirm(request: Request, csrf: str = Form(""), session: users.Session = Depends(admin),
                         conn: sqlite3.Connection = Depends(get_conn)):
         check_csrf(session, csrf)
+        from swirlgate import apply
+        if priv_state().get("state") == "pending" and rollback_running():
+            return back("/changes/pending?busy=1")     # nothing to keep: the page says it is being rolled back
         code, out = stage.priv("confirm")
         kept = out.get("state") == "idle"   # exit 1 = kept, but the initramfs rebuild failed
         detail = "kept" if code == 0 else ("kept; " + "; ".join(out.get("failures", [])) if kept
                                             else out.get("error", ""))
         audit.record(conn, session.user.username, "changes.confirm", detail[:500])
+        if code != 0 and out.get("error") == apply.CONFIRM_BUSY:
+            return back("/changes/pending?busy=1")     # the change is still on trial; the page says why
+        if code != 0 and not kept and out.get("error"):
+            return back("/changes?error=" + quote(out["error"][:300]))
         if kept:
             stage.discard()               # running now equals what was staged
+            swept, _ = sweep_secrets()    # and the secrets of records only the discarded copy had go with it
+            if swept is not None:
+                audit.record(conn, session.user.username, "changes.discard", swept)
+                return back("/changes?error=" + quote(SWEEP_FAILED))
         return back("/changes/pending")
 
     @app.post("/changes/rollback", dependencies=[Depends(check_origin)])
     def changes_rollback(csrf: str = Form(""), session: users.Session = Depends(admin),
                          conn: sqlite3.Connection = Depends(get_conn)):
         check_csrf(session, csrf)
+        if priv_state().get("state") != "pending":
+            # A stale tab or a second click after the confirm: the verb would put the confirmed text over a file somebody
+            # edited over SSH. Only a change on trial is rolled back from here.
+            return back("/changes?error=" + quote(NOTHING_TO_ROLL_BACK))
+        if rollback_running():
+            return back("/changes/pending")      # one is at work: a second verb would only wait for the first
         code, out = stage.priv("rollback")
         audit.record(conn, session.user.username, "changes.rollback", out.get("error", "")[:500])
+        if code != 0 and out.get("error"):
+            return back("/changes?error=" + quote(out["error"][:300]))
         return back("/changes/pending")
 
     # Own account: theme, language, password (any signed-in role); the forms live on /users.
@@ -770,7 +1004,8 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
         check_csrf(session, csrf)
         ip = request.client.host if request.client else "?"
         key = ip + ":account"
-        slot = reserve(key)
+        name = session.user.username
+        slot = reserve(key, name)
         if slot is None:
             return users_page_resp(request, session, conn, 429,
                                    pw_error="Too many failed attempts. Wait a minute and try again.")
@@ -781,12 +1016,12 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
                                       request.cookies.get(SESSION_COOKIE))
         except users.UserError as e:
             # only a wrong current password keeps its slot; any other refusal gives it back
-            settle(key, slot, "wrong" if isinstance(e, users.BadCurrentPassword) else "free")
+            settle(key, slot, "wrong" if isinstance(e, users.BadCurrentPassword) else "free", name)
             return users_page_resp(request, session, conn, 400, pw_error=str(e))
         except BaseException:
-            settle(key, slot, "free")
+            settle(key, slot, "free", name)
             raise
-        settle(key, slot, "ok")
+        settle(key, slot, "ok", name)
         return users_page_resp(request, session, conn, pw_done=True)
 
     @app.post("/account/theme", dependencies=[Depends(check_origin)])
@@ -851,21 +1086,21 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
             conn, username.strip(), password, role, actor=session.user.username))
 
     @app.post("/users/{user_id}/role", dependencies=[Depends(check_origin)])
-    def users_role(request: Request, user_id: int, csrf: str = Form(""), role: str = Form(""),
+    def users_role(request: Request, user_id: RowId, csrf: str = Form(""), role: str = Form(""),
                    session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         check_csrf(session, csrf)
         return users_action(request, session, conn, lambda: users.set_role(
             conn, user_id, role, actor=session.user.username))
 
     @app.post("/users/{user_id}/delete", dependencies=[Depends(check_origin)])
-    def users_delete(request: Request, user_id: int, csrf: str = Form(""),
+    def users_delete(request: Request, user_id: RowId, csrf: str = Form(""),
                      session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         check_csrf(session, csrf)
         return users_action(request, session, conn, lambda: users.delete(
             conn, user_id, actor=session.user.username))
 
     @app.post("/users/{user_id}/password", dependencies=[Depends(check_origin)])
-    def users_password(request: Request, user_id: int, csrf: str = Form(""), password: str = Form(""),
+    def users_password(request: Request, user_id: RowId, csrf: str = Form(""), password: str = Form(""),
                        session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         check_csrf(session, csrf)
         return users_action(request, session, conn, lambda: users.set_password(
@@ -878,8 +1113,9 @@ def create_app(state_dir: Path | None = None, staging: Staging | None = None,
 
     @app.get("/healthz")
     def healthz():
-        return {"ok": True, "version": __version__}
+        return {"ok": True}
 
     from swirlgate.web import pages
     pages.register(app)
+    preload_templates()
     return app

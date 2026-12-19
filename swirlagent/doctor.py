@@ -433,8 +433,8 @@ def check_routes(pairing: dict | None) -> Check:
                f"on {dev}; a route added with `ip route` is lost when the link goes down, as at the firewall's reboot)")
     if not gateways:
         # A runtime-only default route went with the firewall's reboot (the link's carrier bounced)
-        problems.insert(0, f"no default route at all: only the link's own /30 is reachable, so the model's endpoint "
-                           f"and anything routed through the firewall are not")
+        problems.insert(0, "no default route at all: only the link's own /30 is reachable, so the model's endpoint "
+                           "and anything routed through the firewall are not")
         fixes.insert(0, f"route through the firewall: default via {fw} dev {dev}, and {persist}")
         return Check("routes", "warn", "; ".join(problems), " and ".join(fixes))
     if gateways != [fw]:
@@ -449,8 +449,8 @@ def check_routes(pairing: dict | None) -> Check:
         if win.get("gateway") and win.get("gateway") != fw:
             problems.insert(0, f"traffic to the outside leaves round the firewall: the default route that wins is "
                                f"via {win.get('gateway')} dev {win.get('dev')}")
-            fixes.insert(0, f"remove that default route (persistently, in this box's network configuration: a reboot "
-                            f"or a power cut brings a runtime-only change back)")
+            fixes.insert(0, "remove that default route (persistently, in this box's network configuration: a reboot "
+                            "or a power cut brings a runtime-only change back)")
             return Check("routes", "fail", "; ".join(problems), " and ".join(fixes))
     if problems:
         return Check("routes", "warn", "this box has another way out: " + "; ".join(problems), " and ".join(fixes))

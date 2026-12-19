@@ -5,6 +5,8 @@
 
 `sudo swirlgate doctor` (and System → Security in the console) runs these checks and prints one line each: **OK**, **WARN** (works, but look at it), **FAIL** (something is wrong) or **SKIP** (does not apply to this box, or needs root to look). Each line that is not OK carries the fix for that case. Run without `sudo`, the checks that need root say so and skip.
 
+A warning you have read and decided to live with can be **accepted** (`sudo swirlgate doctor accept CHECK --reason TEXT`, or **Accept** on System → Security): it is listed as **ACCEPT** with who accepted it and when, and is a warning again when what the check finds changes. A failing check cannot be accepted. `sudo swirlgate doctor withdraw CHECK` takes it back. The exit code is 1 when a check fails and 0 otherwise, an accepted warning included; `--json` keeps the level `warn` and adds `key` and `accepted`. [Accepted warnings](../explanation/hardening.md#in-place-accepted-warnings).
+
 ## `sysctl`
 
 The kernel and network settings swirlgate ships (`/usr/lib/sysctl.d/90-swirlgate.conf`) are in effect: no ICMP redirects or source routing, reverse-path filtering, SYN cookies, and kernel hardening (pointer and dmesg restrictions, BPF, ptrace).
@@ -15,15 +17,15 @@ The kernel and network settings swirlgate ships (`/usr/lib/sysctl.d/90-swirlgate
 
 ## `ssh`
 
-The SSH server's effective settings (`sshd -T`): keys only, no root login, no forwarding.
+The SSH server's effective settings (`sshd -T`): keys only, no root login, no forwarding, no package version in the banner.
 
-**Why it matters:** Password logins on a router are a standing invitation; forwarding turns the box into a tunnel endpoint for whoever logs in.
+**Why it matters:** Password logins on a router are a standing invitation; forwarding turns the box into a tunnel endpoint for whoever logs in; the banner (`DebianBanner`) tells anyone who connects which package version of the server runs.
 
 **Usual fix:** Remove the drop-in that overrides swirlgate's SSH hardening. Needs root to read: `sudo swirlgate doctor`.
 
 ## `updates`
 
-Debian security updates install by themselves every day (unattended-upgrades), without an automatic reboot.
+Debian security updates install by themselves every day (unattended-upgrades), without an automatic reboot. A warning says the package lists are incomplete: the last refresh from System, Updates had a package source that failed, so the pending count may be too low.
 
 **Why it matters:** A router that waits for someone to run apt falls behind on the fixes that matter most.
 
@@ -44,6 +46,22 @@ Whether dpkg has finished every package: none is half-configured, half-installed
 **Why it matters:** A package whose install step failed (a postinst that could not reach its service, say) makes every later update run fail, the nightly one too, while the Updates page has nothing pending to show. This check is a warning, never a failure.
 
 **Usual fix:** `sudo dpkg --configure -a` once the cause is gone; a package that is half-installed may need `sudo apt install --reinstall <package>`.
+
+## `units`
+
+Swirlgate's own timers (the blocklist, backup, notification, watch, brain watch, add-on key and summary, log trim, timed-action look and block feed jobs) are neither masked nor disabled.
+
+**Why it matters:** A timer an admin masked is respected: the package upgrade goes on past it and does not turn it back on. What the timer carries (expiring a timed action, the hourly watch, the backup) then does not run, and nothing else says so.
+
+**Usual fix:** `sudo systemctl unmask <timer> <its .service>` and `sudo systemctl enable --now <timer>`, or leave it as it is when that was the intent.
+
+## `boot-config`
+
+Whether the config in `/etc/swirlgate/swirlgate.toml` loads with the installed version, and whether this boot ran it. A config this version refuses (a value it no longer takes, an older package over a config with a key it does not know, a file cut short) is a failure that names the key, its line in the file and the value: the next boot could not bring the network up from it. When the file cannot be rendered at boot, the boot renders nothing; once the disks are mounted, swirlgate activates the newest confirmed config in the history that it can render and whose checks accept it (a refused one gives way to the next older, at most five), for this boot only, and says so in the journal, in a notification and on a banner in the console (a warning names the history file that runs). When no config in the history renders either, it brings up one management network alone, taken from the config documents (the network in a zone that lets the console in: a fixed address and no gateway, or a DHCP client), so the console and SSH answer and nothing is routed; that is still a failure, and it is a failure with no network at all when no document names such a network. When the checks refuse even that, the box stays on the locked ruleset (everything but the loopback dropped): a failure that says the box is locked and names each refusal. A config that loads but holds a value in a form an earlier release took (a line break around a key, `9.0` for `9`) is a warning: it is read as its plain form and rewritten by the upgrade, `swirlgate config repair` or the next confirm. A config that differs from the last confirmed one while nothing is on trial (the file was edited in place and not applied) is a warning too: a reboot runs the edited file, and the services run whichever of the two was activated last. Needs root, since the confirmed copy is root-only; without root the check says nothing about it. A box that runs something other than its confirmed config (a reboot dropped a change on trial and the confirmed config could not be activated, or what the boot had to settle could not be read) is a failure that says why: `/etc` already holds the confirmed text, so the next boot runs it. A change that was on trial when the box restarted and could not be settled, or whose rollback could not put the file in `/etc` back, stays pending: it cannot be confirmed (the check says so and names `sudo swirlgate rollback`). A change on trial from before the restart that the boot's own unit (`swirlgate-boot-state`) did not settle (it failed, for instance by a timeout, or never finished) is a failure too: the box runs the text that was on trial and no timer will roll it back; the check names `sudo systemctl restart swirlgate-boot-state` and `sudo swirlgate rollback`. A change on trial that no timer will roll back any more (the retries ran out, or a confirm cut short could not be finished) is a failure that names the same command. When the unit that starts the add-ons after such a boot (`swirlgate-boot-fallback-rest`) has failed or never ran, the check names it and `journalctl -u` for its reason. A private copy of the confirmed config that exists and cannot be read, or that this version does not accept, is a failure too (without root a copy that only its permissions hide is not reported): the next boot with nothing on trial sets it aside and replaces it with the file in `/etc`. When the fallback was needed because the certificate or key of `[console] tls = "file"` could not be read at boot (a disk that is not mounted yet), the warning says so and names the way out, not the version.
+
+**Why it matters:** Without the fallback such a box comes up with no network at all. With it the box is reachable, but it runs a config that is not the one in /etc, and a change made on the console starts from the earlier one.
+
+**Usual fix:** Correct the value the check names (`sudoedit /etc/swirlgate/swirlgate.toml`, at its line), then run `sudo swirlgate config repair`: it writes the plain form of what can be rewritten, keeps the file as it was in the history, ends a fallback and names what is left; nothing is guessed. For an edited file nobody applied: `sudo swirlgate apply /etc/swirlgate/swirlgate.toml` and confirm, or `sudo swirlgate rollback`, which asks, puts the confirmed text back and keeps the edit in `/var/lib/swirlgate/set-aside`. For a box that does not run its confirmed config: `sudo swirlgate-priv reactivate` activates what `/etc` holds now; when a change is still on trial (from before the restart, or because the rollback could not put `/etc` back), `sudo swirlgate rollback` settles it (it cannot be confirmed, apply it again afterwards); the rollback is tried again by itself a minute apart, five times at most, and when the check says nothing will roll the change back, that command is the way out; so is `sudo systemctl restart swirlgate-boot-state` when the check says that unit did not settle the trial. Or install the swirlgate version that wrote the config (`sudo apt install swirlgate=<version>` from the repository, or the .deb): the install ends the fallback when the config then reads, renders and passes its checks; when it does not, the install prints the reason and the doctor repeats the last one. With no config left, from the box's own console: `swirlgate factory-config --mgmt <port> > /etc/swirlgate/swirlgate.toml`, then reboot.
 
 ## `secure-boot`
 
@@ -79,7 +97,7 @@ No passwordless sudo rule is left on the box.
 
 ## `listen`
 
-Only swirlgate's own services (SSH, the console, DNS, DHCP, NTP, VPNs) listen on network sockets. With the Zeek add-on installed, `zeek`'s own control and broker sockets are expected on loopback (any port: zeekctl picks them), never on another address.
+Only swirlgate's own services (SSH, the console, DNS, DHCP, NTP, VPNs) listen on network sockets. With the Zeek add-on installed, `zeek`'s own control and broker sockets are expected on loopback (any port: zeekctl picks them), never on another address. CrowdSec's own local port 6092 (newer releases) is expected on loopback too. The UDP sockets dnsmasq opens on a random high port for each query it has forwarded and still waits on are not listeners and are not reported (only dnsmasq, only UDP, only at or above the kernel's ephemeral range, never a port it serves); a dnsmasq TCP socket or a low UDP port still is.
 
 **Why it matters:** An unexpected listener is a service someone installed and forgot — on a router, an open door. The firewall still decides who reaches it.
 
@@ -119,11 +137,11 @@ With a paired brain: its own host is not cut off by a MAC entry. The brain's MAC
 
 ## `suricata-ips`
 
-With Suricata in IPS mode, forwarded traffic really goes through it (the NFQUEUE rule is loaded and Suricata answers).
+With Suricata in IPS mode, forwarded traffic really goes through it (the NFQUEUE rule is loaded and Suricata answers). The line also gives the packets Suricata passed and dropped inline since it started, and warns when more than 1% of the packets of the last minute (at least 1000 of them) were dropped without a rule (not counting alerts a rule blocked).
 
-**Why it matters:** An IPS that is not in the path inspects nothing — or, if it hangs, stops the traffic it should judge.
+**Why it matters:** An IPS that is not in the path inspects nothing — or, if it hangs, stops the traffic it should judge. A link that loses one packet in a hundred is one a voice call or a VPN tunnel notices, and packets the stream engine drops by itself do not show up as alerts anywhere else.
 
-**Usual fix:** Apply again, and look at `journalctl -u swirlgate-suricata`.
+**Usual fix:** Apply again, and look at `journalctl -u swirlgate-suricata`. For the inline drops: put the network back to ids to see whether IPS is the cause, and read [What ips mode drops](../guides/suricata.md#what-ips-mode-drops).
 
 ## `actions-sync`
 
@@ -213,6 +231,14 @@ Whether the CrowdSec Console may write bans into this box (an owner's choice, of
 
 **Usual fix:** Set it on the CrowdSec page.
 
+## `crowdsec`
+
+With `[crowdsec]` on, the add-on is installed completely, the firewall bouncer's unit runs, the bouncer is registered with the local API and its file holds the key.
+
+**Why it matters:** A bouncer without a key is refused by the local API and restarts in a loop while the engine looks well: nothing is dropped at the firewall and nothing else says so.
+
+**Usual fix:** Apply `[crowdsec]` again; if that does not help, run `sudo cscli bouncers add swirlgate-firewall-bouncer -o raw`, put the key in `api_key:` of `/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml` and restart `crowdsec-firewall-bouncer.service`.
+
 ## `openvpn`
 
 With `[openvpn]` configured, the server runs and its certificates are not about to expire.
@@ -220,6 +246,14 @@ With `[openvpn]` configured, the server runs and its certificates are not about 
 **Why it matters:** A stopped server or an expired certificate locks every client out, with nothing else saying why.
 
 **Usual fix:** Look at `journalctl -u swirlgate-openvpn`; renew certificates on the OpenVPN page.
+
+## `zeek`
+
+With `[zeek]` on, the add-on is installed completely, the unit runs, and every Zeek node is running.
+
+**Why it matters:** Zeek that has stopped writes no logs, and the brain's scan and DNS signals then go quiet instead of reporting a fault. Systemd also stops restarting a unit that was started too often, and nothing else says so.
+
+**Usual fix:** Look at `journalctl -u swirlgate-zeek`; after a start-limit stop run `sudo systemctl reset-failed swirlgate-zeek.service` and start it.
 
 ## `ipsec`
 
@@ -231,11 +265,11 @@ Each IPsec tunnel has its pre-shared key and strongSwan runs; how many tunnels a
 
 ## `dns-servers`
 
-The box's DNS forwarder has somewhere to ask: `[dns] upstream`, DoH servers, or the servers the uplink learnt (DHCP or PPPoE).
+The box's DNS forwarder has somewhere to ask: `[dns] upstream`, DoH servers, or the servers the uplink learnt (DHCP or PPPoE). With DoH, the proxy's own log must not say that it reaches none of its servers; some reachable is green and counted.
 
-**Why it matters:** With none, every name outside the box's own fails for every device — and nothing else says why.
+**Why it matters:** With none, every name outside the box's own fails for every device — and nothing else says why. A DoH proxy that is running but reaches no server (a network upstream that blocks DoH) does the same under `doh_fallback = "none"`.
 
-**Usual fix:** Set `[dns] upstream` or DoH on the DNS page, or bring the uplink up.
+**Usual fix:** Set `[dns] upstream` or DoH on the DNS page, or bring the uplink up. For DoH that reaches nothing, try another server or set `doh_fallback = "plain"` with `[dns] upstream`.
 
 ## `notify`
 
@@ -247,11 +281,11 @@ With a notification channel configured: every enabled Telegram channel has its b
 
 ## `brain-model`
 
-With `[brain.model]` configured: a model on the brain or on your network is fine (what the brain is shown stays on your network); a model outside it is a warning that names the host, and says household data leaves with it when a mode grants `devices`, `dns` or `traffic`; an `anthropic` endpoint with no API key fails.
+With `[brain.model]` configured: a model on the brain or on your network is fine (what the brain is shown stays on your network); a model outside it is a warning that names the host, and says activity data leaves with it when a mode grants `devices`, `dns` or `traffic`; an `anthropic` endpoint with no API key fails.
 
 **Why it matters:** A hosted model receives whatever the brain is shown: your device names, the names your devices look up, your traffic totals. That is a choice, and the check keeps it visible. A model with no key cannot answer, so the brain would run without it.
 
-**Usual fix:** Run the model on the brain or on your network, or take the household groups out of the modes. For a missing key, use Add-ons > Brain > Set key (or `swirlgate-priv brain-model-key`).
+**Usual fix:** Run the model on the brain or on your network, or take the activity groups out of the modes. For a missing key, use Add-ons > Brain > Set key (or `swirlgate-priv brain-model-key`).
 
 ## `brain-limits`
 
@@ -271,7 +305,7 @@ With `[brain] link = "direct"` and `updates = true`: the update proxy the brain'
 
 ## `console-cert`
 
-With `[console] tls = "acme"` or `"file"`: the certificate the console serves is valid for its name and does not end within 14 days; for ACME, certbot and the DNS plugin are installed, the DNS API token is stored, and the last attempt to get or renew a certificate worked.
+That the console's certificate files are a matching pair (a failure otherwise: the console cannot start, and the check says why the repair at its start did not work). Whether the console's certificate files were made again at its start (they were unusable: said for a week, with what to do about a paired brain). With `[console] tls = "acme"` or `"file"`: the certificate the console serves is valid for its name and does not end within 14 days; for ACME, certbot and the DNS plugin are installed, the DNS API token is stored, and the last attempt to get or renew a certificate worked.
 
 **Why it matters:** An expired certificate makes every browser refuse the console, and a renewal that quietly keeps failing ends there in about two months. The console keeps serving its previous certificate meanwhile, so nothing else shows it.
 

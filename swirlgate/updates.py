@@ -10,6 +10,7 @@ Read-only part (`status`):
   pending      `apt-get -s -q upgrade --with-new-pkgs`, a simulation, so it needs no lock
   held         `apt-mark showhold`
   lists_age    how old the newest file in /var/lib/apt/lists is (seconds)
+  lists_clock_behind  seconds by which that file is dated after the box's clock, when it is (else None)
   last_auto    the newest run in Debian's own unattended-upgrades log
   reboot       /run/reboot-required and the packages that asked for it
   busy         apt/dpkg in use right now: the units and dpkg's frontend lock
@@ -231,17 +232,26 @@ UNFINISHED_CMD = ["env", "LC_ALL=C", "dpkg-query", "-W", "-f=${db:Status-Abbrev}
 FINISH_CMD = "sudo dpkg --configure -a"
 
 
+def describe_unfinished(stuck: list[dict]) -> str:
+    """The packages `read_unfinished` found, as one phrase: "crowdsec 1.8.2 (half-configured), zeek (unpacked)"."""
+    return ", ".join(f"{p['name']}{' ' + p['version'] if p['version'] else ''} ({p['state']})" for p in stuck)
+
+
 def parse_unfinished(text: str) -> list[dict]:
     """`dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\\n'` → [{name, version, state}] for the packages
     dpkg has not finished (UNFINISHED), in the order dpkg-query printed them. A line is the three-character
     abbreviation ("iF "), a space, the name and the version (empty for a package that never got one)."""
     out = []
+    seen: set[tuple[str, str, str]] = set()
     for line in text.splitlines():
         abbrev, _sp, rest = line[:3], line[3:4], line[4:]
         state = UNFINISHED.get(abbrev[1:2]) if len(abbrev) == 3 else None
         parts = rest.split()
         if state and parts:
-            out.append({"name": _line(parts[0]), "version": _line(parts[1]) if len(parts) > 1 else "", "state": state})
+            one = {"name": _line(parts[0]), "version": _line(parts[1]) if len(parts) > 1 else "", "state": state}
+            if (key := (one["name"], one["version"], state)) not in seen:        # a package of two architectures is listed twice
+                seen.add(key)
+                out.append(one)
     return out
 
 
@@ -259,11 +269,40 @@ def read_unfinished(run: Run) -> list[dict]:
 # after "Check now" the newest list could be hours old ("0.1 days old"). The moments a refresh happened:
 REFRESH_STAMP = "var/lib/swirlgate/apt-lists-refreshed"     # written by `refresh` (Check now) when it was usable
 PERIODIC_STAMP = "var/lib/apt/periodic/update-stamp"        # Debian's daily apt run (apt.systemd.daily) after its update
+# What the last `refresh` saw fail, one line, while a source of the lists did not answer. Removed by the next
+# refresh that had no failed source; ignored once Debian's own daily run has refreshed the lists after it.
+FAILED_MARK = "var/lib/swirlgate/apt-lists-failed"
 
 
-def lists_age(root: Path, now: float | None = None) -> float | None:
-    """Seconds since the package lists were last refreshed: the newest of the files under /var/lib/apt/lists and
-    the two refresh stamps (None if there is no list at all)."""
+def lists_failed(root: Path) -> str:
+    """The failed source of the last refresh ("" when it had none, or when a later refresh by the daily run came
+    after it): while this is set, the lists are incomplete and a pending count may be too low."""
+    mark = root / FAILED_MARK
+    try:
+        text = mark.read_text().strip()
+        stamp = (root / PERIODIC_STAMP).stat().st_mtime if (root / PERIODIC_STAMP).exists() else 0.0
+        if stamp > mark.stat().st_mtime:
+            return ""
+    except OSError:
+        return ""
+    return _line(text)
+
+
+def _mark_failed(root: Path, failed: str) -> None:
+    """Record the failed source (`failed` empty: remove the record). Never a failed refresh."""
+    mark = root / FAILED_MARK
+    try:
+        if failed:
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text(failed + "\n")
+        else:
+            mark.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _lists_newest(root: Path) -> float | None:
+    """The time of the newest file under /var/lib/apt/lists or of the two refresh stamps (None without a list)."""
     newest = None
     for path in (root / LISTS_DIR.lstrip("/")).rglob("*"):
         try:
@@ -278,7 +317,31 @@ def lists_age(root: Path, now: float | None = None) -> float | None:
             newest = max(newest, (root / stamp).stat().st_mtime)
         except OSError:
             continue
+    return newest
+
+
+def lists_age(root: Path, now: float | None = None) -> float | None:
+    """Seconds since the package lists were last refreshed: the newest of the files under /var/lib/apt/lists and
+    the two refresh stamps (None if there is no list at all). Never negative; `lists_clock_behind` says when the
+    newest of them is dated after the clock, where this number is 0 and means nothing."""
+    newest = _lists_newest(root)
+    if newest is None:
+        return None
     return max(0.0, (now if now is not None else time.time()) - newest)
+
+
+# A list's time is the server's own (see above), so a few minutes of difference between two clocks is ordinary.
+CLOCK_BEHIND_AFTER = 300.0
+
+
+def lists_clock_behind(root: Path, now: float | None = None) -> float | None:
+    """How many seconds the newest list is dated after this box's clock, when it is by more than a few minutes:
+    the clock is behind (a box that came up with a wrong time), and the lists' age cannot be told from it."""
+    newest = _lists_newest(root)
+    if newest is None:
+        return None
+    ahead = newest - (now if now is not None else time.time())
+    return ahead if ahead > CLOCK_BEHIND_AFTER else None
 
 
 def _stamp_refresh(root: Path) -> None:
@@ -347,14 +410,24 @@ def _epoch(value) -> float | None:
 
 
 def _names(value) -> list[str]:
-    return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+    """The strings of a list, each once, in the order they came (dpkg may name a package twice)."""
+    return list(dict.fromkeys(x for x in value if isinstance(x, str))) if isinstance(value, list) else []
+
+
+def _rewritten(value) -> dict | None:
+    """What the config check rewrote during the run: {"notes": [...], "history": name}, or None."""
+    if not isinstance(value, dict):
+        return None
+    notes = _names(value.get("notes"))
+    return {"notes": notes, "history": value["history"] if isinstance(value.get("history"), str) else ""} if notes else None
 
 
 def read_record(doc: dict | None) -> dict | None:
     """What `packaging/lib/upgrade` left in last.json, the same for every version that wrote it.
 
     The first six fields (started, finished, outcome, packages, reboot_required, apt_exit) are in every
-    record; the rest (result, upgraded, held, kept_back, refresh_ok, refresh_error, error) came later. A record
+    record; the rest (result, upgraded, held, kept_back, refresh_ok, refresh_error, error, failed_packages, not_fetched,
+    restarted, left_unconfigured, configure_tried) came later. A record
     without them is read as far as it goes: `legacy` is true, `upgraded` holds the package names with no versions,
     and a run that set up nothing is `result: "finished"`, not "nothing to do": an older script also said ok for a
     run whose package lists failed to refresh, so the record cannot tell. Every field a newer script might add or
@@ -379,6 +452,8 @@ def read_record(doc: dict | None) -> dict | None:
             result = "other"
         rec["upgraded"] = [{"name": n, "from": None, "to": None} for n in packages]
         rec["held"], rec["kept_back"] = [], []
+        rec["failed_packages"], rec["not_fetched"], rec["restarted"], rec["left_unconfigured"] = [], [], [], []
+        rec["config_rewritten"] = None
         rec["refresh_ok"], rec["refresh_error"], rec["error"] = None, "", ""
         rec["versions_known"] = False
         rec["result"] = result
@@ -390,12 +465,62 @@ def read_record(doc: dict | None) -> dict | None:
                            for u in (up if isinstance(up, list) else [])
                            if isinstance(u, dict) and isinstance(u.get("name"), str)]
         rec["held"], rec["kept_back"] = _names(rec.get("held")), _names(rec.get("kept_back"))
+        rec["failed_packages"], rec["not_fetched"] = _names(rec.get("failed_packages")), _names(rec.get("not_fetched"))
+        rec["restarted"] = _names(rec.get("restarted"))
+        rec["left_unconfigured"] = _names(rec.get("left_unconfigured"))
+        rec["config_rewritten"] = _rewritten(rec.get("config_rewritten"))
         rec["refresh_ok"] = rec["refresh_ok"] if isinstance(rec.get("refresh_ok"), bool) else None
         rec["versions_known"] = rec.get("versions_known") is not False
         for key in ("refresh_error", "error"):
             rec[key] = _line(rec[key]) if isinstance(rec.get(key), str) else ""
+    rec["run"] = rec["run"] if isinstance(rec.get("run"), str) and RUN_ID.match(rec["run"]) else None
     rec["outcome"] = outcome
     rec["legacy"] = legacy
+    return rec
+
+
+REWRITTEN = "config-rewritten.json"          # under STATE_DIR: what the package's config check left (swirlgate/configcheck.py)
+REWRITTEN_MAX = 65536
+
+
+RUN_ID = re.compile(r"^[0-9]{1,12}-[0-9]{1,10}\Z")       # what the upgrade script calls its run: its start time and its pid
+
+
+def _rewrite_note(path: Path, began: float | None, ended: float | None, run: str | None = None) -> dict | None:
+    """The config check's own note, read when the run record does not carry it. The run record is written by the
+    upgrade script that was installed before the run, and a script from before the key existed leaves it out while the
+    note is on disk. It belongs to the run when both name the same run (the id the script gives its run and its
+    environment, which the package's config check copies into the note: no clock is involved); a note or a record that
+    names none (written by an older version) belongs to it when the note was written between the run's start and its
+    end, which a clock that was stepped meanwhile can defeat. Any other note is an earlier run's and is not shown, so
+    the line goes when the next run starts (its script removes the file, and a script that does not leaves a note
+    outside the new run's window). Read bounded, rebuilt the way the script does."""
+    try:
+        with path.open("rb") as f:
+            doc = json.loads(f.read(REWRITTEN_MAX))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    named = doc.get("run") if isinstance(doc.get("run"), str) and RUN_ID.match(doc["run"]) else None
+    if named is not None and run is not None:
+        if named != run:
+            return None
+    else:
+        at = doc.get("at")
+        if began is None or isinstance(at, bool) or not isinstance(at, int) or at < began or (ended is not None and at > ended):
+            return None
+    notes = [n[:300] for n in doc.get("notes", []) if isinstance(n, str)][:20] if isinstance(doc.get("notes"), list) else []
+    history = doc.get("history")
+    return _rewritten({"notes": notes, "history": history[:80] if isinstance(history, str) else ""})
+
+
+def read_last(root: Path) -> dict | None:
+    """last.json as a record, with the config note from its file when the record has none."""
+    state = root / STATE_DIR.lstrip("/")
+    rec = read_record(_read_json(state / LAST))
+    if rec is not None and rec["config_rewritten"] is None:
+        rec["config_rewritten"] = _rewrite_note(state / REWRITTEN, rec["started"], rec["finished"], rec["run"])
     return rec
 
 
@@ -423,6 +548,16 @@ def fmt_time(epoch) -> str:
     return f"{date} {clock} {offset[:-2] if offset.endswith('00') else offset}"
 
 
+def describe_interrupted(when) -> str:
+    """The sentence for an upgrade run that left only its in-progress record: `when` is the start time (epoch), or
+    True when the record is empty or unreadable and has none. The Updates page says the same in the same words
+    (its template carries the translations), except that the CLI prints the pending list before this line and the page after it."""
+    start = ("An upgrade ended without writing a record, and its start time is not known" if when is True
+             else f"An upgrade started at {fmt_time(when)} ended without writing a record")
+    return (f"{start} — it was interrupted (killed, or the box went down during it). "
+            "Check `journalctl -u swirlgate-upgrade` and the pending list above.")
+
+
 def describe_run(rec: dict) -> list[str]:
     """A manual run in words, one line each, for `swirlgate updates` and `swirlgate upgrade`."""
     when = fmt_time(rec.get("finished") or rec.get("started"))
@@ -440,6 +575,9 @@ def describe_run(rec: dict) -> list[str]:
         lines.append(f"nothing was upgraded at {when}: the package lists could not be refreshed")
     elif result == "failed":
         lines.append(f"failed at {when}: {rec.get('outcome') or 'unknown'}")
+        if up:
+            lines.append("  the run stopped with an error, but these packages were upgraded:")
+            lines += [f"  {u['name']}: {u['from'] or '-'} -> {u['to']}" if u["to"] else f"  {u['name']}" for u in up]
     elif result == "finished":
         lines.append(f"finished at {when}; no package was set up (an older record: it does not say whether the "
                      "package lists were refreshed or something was held back)")
@@ -451,15 +589,31 @@ def describe_run(rec: dict) -> list[str]:
         lines.append(f"  kept back (apt would have to remove something to touch them): {', '.join(rec['kept_back'])}")
     if rec.get("refresh_ok") is False:
         lines.append(f"  the package lists could not be refreshed: {rec.get('refresh_error') or 'apt-get update failed'}")
+    if rec.get("failed_packages"):
+        lines.append(f"  dpkg could not finish: {', '.join(rec['failed_packages'])}; "
+                     f"finish it with: {FINISH_CMD}")
+    if rec.get("not_fetched"):
+        lines.append(f"  not downloaded (the rest was upgraded; the next run tries again): "
+                     f"{', '.join(rec['not_fetched'])}")
+    if rec.get("restarted"):
+        lines.append(f"  add-on services started again or restarted: {', '.join(rec['restarted'])}")
+    if rec.get("config_rewritten"):
+        lines.append("  " + describe_rewrite(rec["config_rewritten"]))
     if rec.get("error"):
         lines.append(f"  {rec['error']}")
     return lines
 
 
+def describe_rewrite(rewritten: dict) -> str:
+    """The sentence for a config file the upgrade wrote in its plain form (the page says the same, translated)."""
+    kept = f"; the file as it was is in the history as {rewritten['history']}" if rewritten.get("history") else ""
+    return f"the configuration was rewritten in its plain form: {'; '.join(rewritten['notes'])}{kept}"
+
+
 def status(run: Run, root: Path = Path("/")) -> dict:
     """Every part on its own; a part that failed is one line in `errors` and the rest still answers."""
     out: dict = {"pending": [], "kept_back": [], "new": [], "held": [], "lists_age": None,
-                 "last_auto": None, "unfinished": [], "reboot": {"required": False, "packages": []},
+                 "lists_clock_behind": None, "lists_failed": "", "last_auto": None, "unfinished": [], "reboot": {"required": False, "packages": []},
                  "busy": {"busy": False, "reasons": [], "active_units": []},
                  "upgrade": {"running": False, "started": None, "interrupted": None},
                  "last_manual": None, "pending_skipped": False, "errors": []}
@@ -497,9 +651,11 @@ def status(run: Run, root: Path = Path("/")) -> dict:
         part("unfinished", lambda: read_unfinished(run))
     part("held", lambda: parse_held(run(["apt-mark", "showhold"]).stdout))
     part("lists_age", lambda: lists_age(root))
+    part("lists_clock_behind", lambda: lists_clock_behind(root))
+    part("lists_failed", lambda: lists_failed(root))
     part("last_auto", lambda: _auto_part(root))
     part("reboot", lambda: read_reboot(root))
-    part("last_manual", lambda: read_record(_read_json(root / STATE_DIR.lstrip("/") / LAST)))
+    part("last_manual", lambda: read_last(root))
     out["security_count"] = sum(1 for p in out["pending"] if p.get("security"))
     return out
 
@@ -508,17 +664,38 @@ def _auto_part(root: Path) -> dict | None:
     return read_auto(root)
 
 
+def _exists(path: Path) -> bool:
+    """Is there a file here, readable or not? (`Path.exists` says no for some errors that mean there is one.)"""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def upgrade_part(busy: dict, root: Path) -> dict:
     """Our own run: is the unit up, and if it left `current.json` behind without finishing, when did
     it start? `interrupted` is what the console shows then (a run killed by an OOM or a reboot)."""
     running = UNIT_SERVICE in busy.get("active_units", [])
-    cur = _read_json(root / STATE_DIR.lstrip("/") / CURRENT)
-    started = _epoch((cur or {}).get("started"))
-    # A record that exists but holds no usable time is still an interrupted run: the page says so without a time.
+    path = root / STATE_DIR.lstrip("/") / CURRENT
+    started = _epoch((_read_json(path) or {}).get("started"))
+    # A record that exists but holds no usable time is still an interrupted run: the page says so without a
+    # time. That includes an empty or unreadable file, which is what a power cut can leave when the data
+    # never reached the disk.
     return {"running": running, "started": started,
-            "interrupted": None if running or cur is None else (started or True)}
+            "interrupted": None if running or not _exists(path) else (started or True)}
 
 
+def running(run: Run) -> dict:
+    """Is swirlgate's own upgrade unit up? One `systemctl is-active` and nothing else: the page that follows a
+    run asks every few seconds, and the whole status (apt's simulation, the hold list, dpkg's lock) is far more
+    than that question needs. `state` is "running", "idle", or "unknown" when systemd did not say."""
+    word = run(["systemctl", "is-active", UNIT_SERVICE]).stdout.strip()
+    if not word:
+        return {"state": "unknown"}
+    return {"state": "running" if word in RUNNING else "idle"}
 
 
 def capped(timeout: int) -> Run:
@@ -539,12 +716,25 @@ def update_outcome(r: subprocess.CompletedProcess) -> tuple[bool, str]:
     failed = "; ".join(line.strip() for line in text.splitlines() if line.startswith(("E:", "W:", "Err:")))
     answered = any(line.startswith(("Hit:", "Get:")) for line in text.splitlines())
     if r.returncode == 0:
-        # apt 3.0.4 exits 0 with every source unreachable (connection failures are only `W:` lines);
+        # apt 3.0.4 exits 0 with every source unreachable (it prints connection failures as `W:` lines), but it
+        # prints an `Err:` line with every `W:` about a failed source, which is what is looked for here;
         # a run in which no source answered and one failed fetched nothing.
         if not answered and any(line.startswith("Err:") for line in text.splitlines()):
             return False, failed
         return True, failed
     return answered, failed or f"apt-get update exited {r.returncode}"
+
+
+AHEAD_TEXT = "the box's clock is behind its package lists, so their age cannot be told"
+CLOCK_HINT = "the box's clock is probably behind; check it with `timedatectl` and `chronyc tracking`, then check again"
+
+
+def clock_notes(text: str) -> list[str]:
+    """The lines in which apt says it ignored a signed index that is dated after this box's clock ("Not live
+    until …", "… is not valid yet …"). apt exits 0 for the first and prints no `E:`, so `update_outcome` alone sees a
+    refresh that worked."""
+    return [line.strip() for line in text.splitlines()
+            if "Not live until" in line or "is not valid yet" in line]
 
 
 def refresh(run: Run, root: Path = Path("/")) -> dict:
@@ -558,12 +748,22 @@ def refresh(run: Run, root: Path = Path("/")) -> dict:
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"apt-get update did not finish within {REFRESH_TIMEOUT} s"}
     usable, failed = update_outcome(r)
+    clock = clock_notes("\n".join(x for x in (r.stdout, r.stderr) if x))
     if not usable:
         why = failed if r.returncode == 0 else (r.stderr or r.stdout or f"apt-get update exited {r.returncode}")
-        return {"ok": False, "error": _line("no package source answered: " + why if r.returncode == 0 else why)}
+        return {"ok": False, "error": _line(("no package source answered: " + why if r.returncode == 0 else why)
+                                            + (f" ({CLOCK_HINT})" if clock else ""))}
+    if clock:
+        # A signed index dated after this box's clock is ignored, with no error and exit 0: nothing was
+        # refreshed from that source, and a "fresh" stamp would say the opposite.
+        return {"ok": True, "warning": _line(f"the package lists may not be refreshed: {'; '.join(clock[:2])} "
+                                             f"({CLOCK_HINT})")}
     _stamp_refresh(root)
     if r.returncode != 0 or any(x.strip().startswith("Err:") for x in failed.split("; ")):
+        first = next((x for x in failed.split("; ") if x.strip().startswith("Err:")), failed.split("; ")[0])
+        _mark_failed(root, first)
         return {"ok": True, "warning": _line("the package lists were refreshed, but a source failed: " + failed)}
+    _mark_failed(root, "")
     return {"ok": True}
 
 
@@ -588,7 +788,7 @@ def start_upgrade(run: Run, root: Path = Path("/")) -> dict:
 
 
 def wait(run: Run, root: Path = Path("/"), until: float | None = None,
-         sleep: Callable[[float], None] = time.sleep, step: float = 2.0) -> dict:
+         sleep: Callable[[float], None] = time.sleep, step: float = 2.0, since: float | None = None) -> dict:
     """`swirlgate upgrade`'s wait: poll `systemctl is-active` until the unit is down, then answer
     with the record the script left (and the tail of its log).
 
@@ -596,10 +796,19 @@ def wait(run: Run, root: Path = Path("/"), until: float | None = None,
     `is-active` is one cheap command; and the outcome lives in last.json anyway, so following the
     journal would only copy text we already keep in last.log. `until` is a monotonic deadline (the
     unit's own TimeoutStartSec is 3600, so waiting an hour and a minute at most is enough).
+
+    `since` is the time (epoch) just before the run was started. The record found when the unit is down is
+    this run's only if it began then or later: an older one is the previous run's, and printing its outcome for
+    a run that was killed would report success for something that never finished. A run that left its
+    in-progress record behind was killed too. Both answer `interrupted`, with the sentence the Updates page
+    uses.
     """
     deadline = (time.monotonic() + 3660) if until is None else until
+    seen = None                                       # when the run says it started, once it has said so
+    current = root / STATE_DIR.lstrip("/") / CURRENT
     while True:
         r = run(["systemctl", "is-active", UNIT_SERVICE])
+        seen = _epoch((_read_json(current) or {}).get("started")) or seen
         if r.stdout.strip() not in RUNNING:
             break
         if time.monotonic() >= deadline:
@@ -611,10 +820,14 @@ def wait(run: Run, root: Path = Path("/"), until: float | None = None,
         log = (root / STATE_DIR.lstrip("/") / LAST_LOG).read_text(errors="replace")[-4000:]
     except OSError:
         pass
+    began = _epoch((last or {}).get("started"))
+    if _exists(current) or (last is not None and since is not None and (began is None or began < since - 2)):
+        when = seen or (_epoch((_read_json(current) or {}).get("started")) if _exists(current) else None) or True
+        return {"finished": False, "interrupted": True, "error": describe_interrupted(when), "log": log}
     if last is None:
         return {"finished": False, "error": f"{UNIT_SERVICE} ended and left no record (its log follows)",
                 "log": log}
-    return {"finished": True, "result": read_record(last), "log": log}
+    return {"finished": True, "result": read_last(root), "log": log}
 
 
 def reboot(run: Run, root: Path = Path("/")) -> dict:

@@ -62,10 +62,20 @@ Design choices:
   `fresh`: `zeek.scan` when the origin's newest connection time (`last_at`) moved on or its counts grew since the
   last poll, `ids.many`/`ids.spread` when the newest poll has alerts from the host. The incidents use only fresh
   ones for their last-signal time (incidents.py).
+* A rule of an informational or policy class is not `ids.severe` on its severity 1 alone (`informational`): the class
+  description and the rule's name come with the `alerts` answer (`by_sid[].category`, `signature`), are only matched
+  against fixed words and never kept. An unknown class counts as it always did.
 * Device-chosen text never enters `facts` (no signature, category, hostname, DNS name, user name, audit detail):
   only addresses that parse as addresses, SIDs, counts, and names of firewall checks/networks that match NAME_RE.
-* `login.failures`: the console writes `login.fail` audit rows (actor = the typed user name, untrusted; detail =
-  the client address), and `events` returns them. The firewall also writes the failed SSH logins on the box from
+* `login.failures` also fires at fewer failures when enough tries are for a name that is no account on the box: the
+  firewall marks a `login.fail` row, and a `login.limited` row (a try the console's own limit refused), `unknown_user`
+  when the typed name is no account, and `login_probes` marked rows together fire the signal. A refused try is never
+  a failed login of its own: `count` is the real failures only, so a person hammering their own account counts
+  towards nothing here, whatever the limit refuses. `rate_limited` in the facts says how many refused tries the
+  window held. A firewall that sends neither marks nor rows leaves the signal as it was.
+* `login.failures`: the console writes `login.fail` audit rows (actor = the fixed `(not signed in)`; detail =
+  `<address> name: <typed>`, the typed name being untrusted text cut to 64 characters with control characters
+  removed), and `events` returns them. The firewall also writes the failed SSH logins on the box from
   inside addresses (actor `sshd`, detail `<address>` or `<address> ×<n>`, counted as n), so an inside device
   brute-forcing the box's SSH counts with the same thresholds.
 * A tool that is absent from `Poll.results`, listed in `Poll.refused`, or that answered something that is not a
@@ -136,6 +146,9 @@ def engine_sid(sid: int) -> bool:
 BAN_LOCAL_WEIGHT = 2
 LOCAL_ORIGINS = frozenset({"crowdsec", "cscli"})   # CrowdSec's own detection / a local manual decision
 LOGIN_WINDOW, LOGIN_FAILURES, LOGIN_WEIGHT = 300, 10, 3
+# Failed logins that are one of two kinds a person rarely makes (a name that is no account here, a try the console's own
+# limit refused) fire the signal at fewer: someone who mistypes their own password never counts towards it
+LOGIN_PROBES = 8
 UPLINK_DOWN_WEIGHT = 2
 BOX_FAIL_WEIGHT = 3
 DNS_FACTOR, DNS_MIN_QUERIES, DNS_WEIGHT = 10, 500, 2
@@ -154,6 +167,45 @@ SCAN_RESPONDERS = 10            # distinct local responders in the window ...
 SCAN_PORTS = 50                 # ... or distinct ports on one responder
 SCAN_FAILED_PCT = 70            # ... and at least this share of the origin's connections failed
 SCAN_WEIGHT = 5                 # like ids.severe: one is enough for triage
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    """The counts that decide whether the scan, failed-sign-in, alert, refusal and DNS-burst signals exist at all.
+    The constants above are the defaults; the firewall's `[brain.thresholds]` (brain_config's `thresholds`) replaces them per box. The
+    weights are not here: they stay the same on every box. The firewall checks the bounds; this side keeps any
+    positive whole number, so a firewall with wider bounds than this agent still gets what it set."""
+    scan_hosts: int = SCAN_RESPONDERS
+    scan_ports: int = SCAN_PORTS
+    scan_unanswered_percent: int = SCAN_FAILED_PCT
+    login_failures: int = LOGIN_FAILURES
+    login_window_minutes: int = LOGIN_WINDOW // 60
+    login_probes: int = LOGIN_PROBES
+    alert_rules: int = IDS_MANY_SIDS
+    alert_targets: int = IDS_SPREAD_HOSTS
+    brain_refusals: int = REFUSED_COUNT
+    dns_queries_per_round: int = DNS_MIN_QUERIES
+
+    @property
+    def login_window_s(self) -> int:
+        return self.login_window_minutes * 60
+
+    @classmethod
+    def from_config(cls, raw) -> "Thresholds":
+        """From brain_config's `thresholds`: a key that is absent (a firewall that does not send it), unknown, or
+        not a whole number of at least 1 (and at most 100 for a percentage) keeps its default."""
+        if not isinstance(raw, dict):
+            return cls()
+        out = {}
+        for key, default in cls.__dataclass_fields__.items():
+            v = raw.get(key)
+            top = 100 if key == "scan_unanswered_percent" else None
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 1 and (top is None or v <= top):
+                out[key] = v
+        return cls(**out)
+
+
+DEFAULT_THRESHOLDS = Thresholds()
 
 INSIDE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
@@ -210,10 +262,20 @@ class SignalState:
         self.login_mark: dict[int, frozenset] = {}
         self.login_hosts: dict[int, str] = {}                # row id -> client address, "" if not an address
         self.login_n: dict[int, int] = {}                    # row id -> failures it stands for
+        # Row id -> "unknown" (a failed login for a name that is no account on the box), "limited" (a try the
+        # console's limit refused) or "limited_unknown" (a refused try for such a name). A refused try is no failed
+        # login of its own: it is kept out of the failures' total
+        self.login_kind: dict[int, str] = {}
         self.refused_what: dict[int, str] = {}               # row id -> "<tool>: <rule>" (the firewall's words)
         self.refused_n: dict[int, int] = {}                  # row id -> refusals it stands for (×N rows)
         self.dns: dict[str, dict[int, list[float]]] = {}     # client -> bucket -> [sum of rates, samples]
         self.seen = False
+        # The ids.many / ids.spread signals of the last poll that read alerts: a host that was one stays news while
+        # it goes on, one that becomes one by a changed threshold is news only for evidence it did not have before
+        self.ids_over: set[tuple[str, str]] = set()
+        # The thresholds in force; the poll job sets them from brain_config before each `evaluate`. Rows and polls are
+        # kept as read, never as counts against a threshold, so a change applies to what the state already holds
+        self.th = DEFAULT_THRESHOLDS
         self.scans: dict[str, tuple] = {}                    # origin -> (last_at, conns, responders, ports)
         # Origin -> the poll at which its zeek.scan last met the thresholds (the signal goes on
         # below them for SCAN_CONTINUE_S, so a scan that turns to hosts that answer still brings its minutes)
@@ -240,7 +302,7 @@ class SignalState:
             self.ids.popleft()
         while self.sev_hist and now - self.sev_hist[0][0] > IDS_WINDOW:
             self.sev_hist.popleft()
-        for kind, window in (("refused", REFUSED_WINDOW), ("login", LOGIN_WINDOW)):
+        for kind, window in (("refused", REFUSED_WINDOW), ("login", self.th.login_window_s)):
             rows = self.audit[kind]
             for rid in [r for r, t in rows.items() if now - t > window]:
                 del rows[rid]
@@ -248,6 +310,7 @@ class SignalState:
                 self.login_mark.pop(rid, None)
                 self.login_hosts.pop(rid, None)
                 self.login_n.pop(rid, None)
+                self.login_kind.pop(rid, None)
                 self.refused_what.pop(rid, None)
                 self.refused_n.pop(rid, None)
 
@@ -279,6 +342,37 @@ def _read_cut(poll: Poll | None) -> bool:
     read = suri.get("read")
     return suri.get("truncated") is True or suri.get("sample_full") is True or \
         (isinstance(read, dict) and read.get("complete") is False)
+
+
+# The classes a rule's own text calls informational or about policy (Suricata's classification names). A rule of one of
+# them can carry priority 1 (the class "Potential Corporate Privacy Violation" does), which the firewall passes on as
+# severity 1: that number alone does not make a rule's alert an attack signal. The words are matched, never kept.
+INFO_CATEGORIES = frozenset({
+    "potential corporate privacy violation", "not suspicious traffic", "unknown traffic", "misc activity",
+    "generic protocol command decode", "generic icmp event", "detection of a non-standard protocol or event",
+    "device retrieving external ip address detected"})
+INFO_PREFIXES = ("ET INFO ", "ET POLICY ")      # the rule set's own names for its informational and policy rules
+# A category with one of these words is an attack class whatever the rule's name says
+ATTACK_WORDS = ("trojan", "exploit", "attack", "privilege", "denial of service", "shellcode", "executable code", "malware",
+                "command and control", "scan", "successful")
+
+
+def informational(row: dict) -> bool:
+    """Is this `by_sid` row a rule of an informational or policy class? Its category (the class description the firewall
+    passes on) names one, or the rule set's own prefix does (`INFO_PREFIXES`: ET INFO, ET POLICY) and the category is
+    empty or "Potentially Bad Traffic". A category with an attack word is never weak, and a category the brain does not
+    know leaves the rule severe on its severity alone."""
+    cat = " ".join(str(row.get("category") or "").split()).casefold()
+    if cat in INFO_CATEGORIES:
+        return True
+    if any(w in cat for w in ATTACK_WORDS):
+        return False
+    sig = str(row.get("signature") or "").lstrip()
+    return sig.startswith(INFO_PREFIXES) and cat in ("", "potentially bad traffic")
+
+
+def _info_sids(suri: dict | None) -> set[int]:
+    return {sid for sid, r in _sid_rows(suri) if informational(r)}
 
 
 def _sid_rows(suri: dict | None):
@@ -315,7 +409,7 @@ def _severe(prev: Poll | None, cur: Poll, state: SignalState) -> list[Signal]:
     def counts(suri):
         out: dict[tuple[int, str], int] = {}
         for sid, r in _sid_rows(suri):
-            if r.get("severity") != 1:
+            if r.get("severity") != 1 or informational(r):      # severity 1 alone does not make a weak class severe
                 continue
             for a in _keyed(_row_addrs(r, "top_src"), _row_addrs(r, "top_dst")):
                 out[(sid, a)] = _int(r.get("count")) or 1
@@ -335,7 +429,7 @@ def _severe(prev: Poll | None, cur: Poll, state: SignalState) -> list[Signal]:
     else:                                               # an older firewall: rows with a single source only
         for sid, r in _sid_rows(now):
             src = _row_addrs(r, "top_src")
-            if r.get("severity") == 1 and len(src) == 1 and _inside(src[0]):
+            if r.get("severity") == 1 and not informational(r) and len(src) == 1 and _inside(src[0]):
                 victims.setdefault((sid, src[0]), set()).update(
                     d for d in _row_addrs(r, "top_dst") if _inside(d) and d != src[0])
 
@@ -416,13 +510,14 @@ def _severe_pairs(suri: dict | None) -> dict[tuple[int, str], tuple[int, list[st
     if suri is None or not isinstance(suri.get("sources"), list):
         return None
     out: dict[tuple[int, str], tuple[int, list[str]]] = {}
+    weak = _info_sids(suri)
     for e in _rows(suri, "sources"):
         a = _ip(e.get("src"))
         if a is None or e.get("inside") is not True or not isinstance(e.get("severe"), list):
             continue
         for v in e["severe"]:
             sid = _int(v.get("sid")) if isinstance(v, dict) else None
-            if sid is None:
+            if sid is None or sid in weak:
                 continue
             listed = v.get("inside_dst_list") if isinstance(v.get("inside_dst_list"), list) else []
             dsts = [d for d in map(_ip, listed[:IDS_SPREAD_LIST]) if d and d != a and _inside(d)]
@@ -489,44 +584,84 @@ def _ids_grew_after(state: SignalState, host: str) -> float | None:
     return qt if grew else None
 
 
-def _many_and_spread(state: SignalState) -> list[Signal]:
-    """Both are `fresh` only when the newest poll has alerts from the host; the union over
-    10 minutes still decides whether they fire (the 10th destination within 10 minutes is new evidence itself)."""
-    newest = state.ids[-1][1] if state.ids else {}
-    last = newest.get("last", {})                      # the evidence's own time, when known
-    now_many = set(newest.get("hosts", {}))
-    now_spread = set(newest.get("pairs", {})) | set(newest.get("counts", {}))
+def _ids_union(entries) -> tuple[dict[str, set[int]], dict[str, set[str]], dict[str, int]]:
+    """Per host over `entries` (poll records of `state.ids`): the SIDs, the inside destinations and the largest exact
+    destination count (a count cannot be united across polls)."""
     sids: dict[str, set[int]] = {}
     dsts: dict[str, set[str]] = {}
     counts: dict[str, int] = {}
-    for _, e in state.ids:
-        for h, n in e.get("counts", {}).items():       # a count cannot be united across polls: the largest one
+    for e in entries:
+        for h, n in e.get("counts", {}).items():
             counts[h] = max(counts.get(h, 0), n)
         for h, s in e["hosts"].items():
             sids.setdefault(h, set()).update(s)
         for h, d in e["pairs"].items():
             dsts.setdefault(h, set()).update(d)
-    out = [Signal("ids.many", h, IDS_MANY_WEIGHT, {"sids": sorted(s)[:MAX_SIDS_IN_FACTS], "distinct_sids": len(s)},
-                  fresh=h in now_many, at=last.get(h), after=None if last.get(h) else _ids_grew_after(state, h))
-           for h, s in sorted(sids.items()) if len(s) >= IDS_MANY_SIDS and any(not engine_sid(x) for x in s)]
     for h in counts:                                   # exact, from `sources`
         dsts.setdefault(h, set())
+    return sids, dsts, counts
+
+
+def _many_over(s: set[int], th: Thresholds) -> bool:
+    return len(s) >= th.alert_rules and any(not engine_sid(x) for x in s)
+
+
+def _spread_over(d: set[str], n: int, th: Thresholds) -> bool:
+    return max(len(d), n) >= th.alert_targets
+
+
+def _many_and_spread(state: SignalState) -> list[Signal]:
+    """Both are `fresh` only when the newest poll has alerts from the host; the union over
+    10 minutes still decides whether they fire (the 10th destination within 10 minutes is new evidence itself).
+    A host that was a signal at the poll before keeps that; one that only now is over the thresholds in force
+    (a lowered threshold) is fresh only when this poll brought something the earlier ones did not, so evidence
+    read below a threshold is never news when the threshold is lowered."""
+    th = state.th
+    newest = state.ids[-1][1] if state.ids else {}
+    last = newest.get("last", {})                      # the evidence's own time, when known
+    now_many = set(newest.get("hosts", {}))
+    now_spread = set(newest.get("pairs", {})) | set(newest.get("counts", {}))
+    sids, dsts, counts = _ids_union(e for _, e in state.ids)
+    p_sids, p_dsts, p_counts = _ids_union(e for _, e in list(state.ids)[:-1])
+
+    was = state.ids_over
+
+    def many_fresh(h: str) -> bool:
+        return h in now_many and (("ids.many", h) in was or sids[h] != p_sids.get(h, set()))
+
+    def spread_fresh(h: str) -> bool:
+        return h in now_spread and (("ids.spread", h) in was or dsts[h] != p_dsts.get(h, set())
+                                    or counts.get(h, 0) > p_counts.get(h, 0))
+
+    out = [Signal("ids.many", h, IDS_MANY_WEIGHT, {"sids": sorted(s)[:MAX_SIDS_IN_FACTS], "distinct_sids": len(s)},
+                  fresh=many_fresh(h), at=last.get(h), after=None if last.get(h) else _ids_grew_after(state, h))
+           for h, s in sorted(sids.items()) if _many_over(s, th)]
     out += [Signal("ids.spread", h, IDS_SPREAD_WEIGHT,
                    {"inside_targets": max(len(d), counts.get(h, 0)), "targets": sorted(d)[:MAX_SIDS_IN_FACTS]},
-                   fresh=h in now_spread, at=last.get(h), after=None if last.get(h) else _ids_grew_after(state, h))
-            for h, d in sorted(dsts.items()) if max(len(d), counts.get(h, 0)) >= IDS_SPREAD_HOSTS]
+                   fresh=spread_fresh(h), at=last.get(h), after=None if last.get(h) else _ids_grew_after(state, h))
+            for h, d in sorted(dsts.items()) if _spread_over(d, counts.get(h, 0), th)]
+    state.ids_over = {(x.code, x.host) for x in out}
     return out
 
 
 SCAN_CONTINUE_S = 15 * 60       # an incident's window (incidents.WINDOW_S)
 
 
+def scan_over(responders: int, ports: int, conns: int, failed: int, th: Thresholds = DEFAULT_THRESHOLDS) -> bool:
+    """Is an origin's view of the window over the scan thresholds: many hosts or many ports of one host, and mostly
+    unanswered."""
+    return (responders >= th.scan_hosts or ports >= th.scan_ports) \
+        and failed * 100 >= th.scan_unanswered_percent * conns
+
+
 def _scan_grew(before: tuple | None, now: tuple) -> bool:
-    """Is this poll's view of a scan new evidence? Its newest connection time moved on (`last_at`, which an older firewall
-    does not send), or it has more connections, responders or ports than the last poll saw (an older firewall: these only)."""
+    """Is this poll's view of a scan new evidence, for a firewall that sends no scan times: it has more
+    connections, responders or ports than the last poll saw. The view's first number, the scan's newest
+    connection time, is not compared here: a firewall that sends it is judged by that time alone, in
+    `_zeek_scan`, and never reaches this function."""
     if before is None:
         return True
-    (l0, c0, r0, p0), (l1, c1, r1, p1) = before, now
+    (_, c0, r0, p0), (_, c1, r1, p1) = before, now
     return c1 > c0 or r1 > r0 or p1 > p0
 
 
@@ -538,13 +673,30 @@ def _zeek_scan(cur: Poll, state: SignalState | None = None) -> list[Signal]:
         return []
     seen: dict[str, tuple] = {}
     out = []
+    th = state.th if state is not None else DEFAULT_THRESHOLDS
     for r in _rows(cur.results["scans"], "origins"):
         host = _ip(r.get("origin"))
         responders, ports = _int(r.get("responders")) or 0, _int(r.get("max_responder_ports")) or 0
         conns, failed = _int(r.get("conns")) or 0, _int(r.get("failed")) or 0
         if host is None or conns <= 0:
             continue
-        above = (responders >= SCAN_RESPONDERS or ports >= SCAN_PORTS) and failed * 100 >= SCAN_FAILED_PCT * conns
+        view = (_int(r.get("last_at")), conns, responders, _int(r.get("ports")) or 0)
+        if state is not None and "last_at" in r:
+            state.scan_timed = True
+        # What this origin looked like before is judged for every origin, over the thresholds or not: a scan read
+        # below them is evidence already seen, so lowering a threshold never turns it into news
+        if state is not None and state.scan_timed:
+            # A firewall that gives scans' times (once seen, for every origin and poll from
+            # then on, not only while this poll has a time): only the scan's own time moving past the newest one seen
+            # for this origin is new evidence, also for an origin that left the answer and came back; answered
+            # connections that grow the counts bring their minutes, but never renew defense or hold the quiet clocks
+            last = state.scan_last.get(host, (None, 0.0))[0]
+            fresh = view[0] is not None and (last is None or view[0] > last)
+            state.scan_last[host] = (view[0] if last is None or (view[0] or 0) > last else last, cur.at)
+        else:
+            fresh = _scan_grew(state.scans.get(host) if state is not None else None, view)
+        seen[host] = view
+        above = scan_over(responders, ports, conns, failed, th)
         if above and state is not None:
             state.scan_up[host] = cur.at
         elif not above:
@@ -556,20 +708,6 @@ def _zeek_scan(cur: Poll, state: SignalState | None = None) -> list[Signal]:
             if up is None or not 0 <= cur.at - up <= SCAN_CONTINUE_S:
                 continue
         targets = [a for a in (_ip(x) for x in (r.get("top_responders") or [])[:MAX_SIDS_IN_FACTS]) if a and a != host]
-        view = (_int(r.get("last_at")), conns, responders, _int(r.get("ports")) or 0)
-        seen[host] = view
-        if state is not None and "last_at" in r:
-            state.scan_timed = True
-        if state is not None and state.scan_timed:
-            # A firewall that gives scans' times (once seen, for every origin and poll from
-            # then on, not only while this poll has a time): only the scan's own time moving past the newest one seen
-            # for this origin is new evidence, also for an origin that left the answer and came back; answered
-            # connections that grow the counts bring their minutes, but never renew defense or hold the quiet clocks
-            last = state.scan_last.get(host, (None, 0.0))[0]
-            fresh = view[0] is not None and (last is None or view[0] > last)
-            state.scan_last[host] = (view[0] if last is None or (view[0] or 0) > last else last, cur.at)
-        else:
-            fresh = _scan_grew(state.scans.get(host) if state is not None else None, view)
         facts = {"responders": responders, "ports": _int(r.get("ports")) or 0, "max_responder_ports": ports,
                  "conns": conns, "failed": failed, "failed_pct": round(100 * min(failed, conns) / conns),
                  "window_s": _int(cur.results["scans"].get("window_s")) or 0, "targets": targets}
@@ -751,7 +889,7 @@ def _observe_events(cur: Poll, state: SignalState) -> None:
             state.audit["refused"].setdefault(rid, arrived)
             state.refused_what.setdefault(rid, _refused_label(action, e.get("detail")))
             state.refused_n.setdefault(rid, _multiplicity(action, e.get("detail")))
-        elif action == "login.fail":
+        elif action in ("login.fail", "login.limited"):
             if rid not in state.audit["login"]:
                 state.audit["login"][rid] = arrived
                 state.audit_new["login"] = True
@@ -760,6 +898,11 @@ def _observe_events(cur: Poll, state: SignalState) -> None:
                 host, n = _login_detail(e.get("detail"))
                 state.login_hosts[rid] = host     # the actor is the typed user name (or `sshd`): dropped
                 state.login_n[rid] = n
+                unknown = e.get("unknown_user") is True
+                if action == "login.limited":
+                    state.login_kind[rid] = "limited_unknown" if unknown else "limited"
+                elif unknown:
+                    state.login_kind[rid] = "unknown"
                 state.login_mark[rid] = frozenset(k for k in ("tester", "protected") if e.get(k) is True)
 
 
@@ -817,7 +960,7 @@ def _audit_at(state: SignalState, kind: str) -> float | None:
 def _brain_refused(state: SignalState) -> list[Signal]:
     # `count` is the refusals the rows stand for (the ×N), and so is each label's number
     n = sum(state.refused_n.get(rid, 1) for rid in state.audit["refused"])
-    if n < REFUSED_COUNT:
+    if n < state.th.brain_refusals:
         return []
     what: dict[str, int] = {}
     for rid in state.audit["refused"]:
@@ -828,12 +971,16 @@ def _brain_refused(state: SignalState) -> list[Signal]:
 
 
 def _login_failures(state: SignalState) -> list[Signal]:
-    n = sum(state.login_n.get(rid, 1) for rid in state.audit["login"])
-    if n < LOGIN_FAILURES:
+    kind = {rid: state.login_kind.get(rid, "") for rid in state.audit["login"]}
+    n = sum(state.login_n.get(rid, 1) for rid, k in kind.items() if not k.startswith("limited"))
+    unknown = sum(state.login_n.get(rid, 1) for rid, k in kind.items() if k in ("unknown", "limited_unknown"))
+    limited = sum(1 for k in kind.values() if k.startswith("limited"))
+    if n < state.th.login_failures and unknown < state.th.login_probes:
         return []
     addrs = {a for a in (state.login_hosts.get(r, "") for r in state.audit["login"]) if a}
     host = next(iter(addrs)) if len(addrs) == 1 and _inside(next(iter(addrs))) else "box"
     facts = {"count": n, "addresses": len(addrs)}
+    facts.update({k: v for k, v in (("unknown_user", unknown), ("rate_limited", limited)) if v})
     marks = [state.login_mark.get(r, frozenset()) for r in state.audit["login"]]
     if host != "box":           # the firewall marked every row of the window: a tester's / protected host's
         facts.update({"tester": True} if all("tester" in m for m in marks) else {})
@@ -860,7 +1007,7 @@ def _dns_burst(cur: Poll, state: SignalState) -> list[Signal]:
         for b, (s, k) in buckets.items():
             if b >= horizon:
                 total, samples = total + s, samples + k
-        if samples >= DNS_MIN_SAMPLES and n >= DNS_MIN_QUERIES:
+        if samples >= DNS_MIN_SAMPLES and n >= state.th.dns_queries_per_round:
             expected = total / samples * minutes           # queries a window of this length usually holds
             if n >= DNS_FACTOR * max(expected, 1.0):
                 out.append(Signal("dns.burst", client if _inside(client) else "box", DNS_WEIGHT,

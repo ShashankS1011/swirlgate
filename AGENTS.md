@@ -2,11 +2,12 @@
 
 ## Bench (dev/BENCH.md is the source of truth)
 - Bench host: `ssh $SWIRLGATE_BENCH` (the bench host) only; passwordless sudo works there.
-- Never start/stop the bench host (it lives on a hypervisor you cannot reach). If it does not answer, stop and
-  tell the maintainer. If a run leaves the VM unreachable, stop and report; do not repair from elsewhere.
-- A base snapshot of the bench host exists. Ask the maintainer for a new one only before reboot-*/pin-*
-  suites or before installing a new swirlgate version on the bench; apply/rollback runs (`all` and the
-  feature suites) do not need one.
+- The bench host is a VM on a hypervisor that may be on demand. Start or stop it only when whoever started
+  your session gave you access to the hypervisor and said you may; without that, stop when it does not answer
+  and say so. If a run leaves the VM unreachable, stop and report; do not repair from elsewhere.
+- A base snapshot of the bench host should exist, taken by whoever has the hypervisor. Have a new one taken
+  before reboot-*/pin-* suites or before installing a new swirlgate version on the bench; apply/rollback runs
+  (`all` and the feature suites) do not need one.
 - The bench never touches any machine but its own host; production installs are the
   reviewer's job after review.
 - Run flow: `tools/bench-sync.sh` (never a hand-written `rsync ./`: it can copy a home directory

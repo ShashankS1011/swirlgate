@@ -2,17 +2,55 @@
 {% block title %}{% trans %}Add-ons · swirlgate{% endtrans %}{% endblock %}
 {% block main %}
 <h1>{% trans %}Add-ons{% endtrans %}</h1>
-<p class="muted">{% trans %}Applications swirlgate can put on this box and drive from its own config — an IDS now, more later. The list comes from swirlgate's registry, so an add-on here is one swirlgate knows how to install, configure and remove; the console can never ask for a package of its own.{% endtrans %}</p>
-{% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
+<p class="muted">{% trans %}Applications swirlgate can put on this box and drive from its own config. The list comes from swirlgate's registry.{% endtrans %}</p>
+{% if error %}<p class="error output">{{ gettext(error) }}</p>{% endif %}
+{% if kept %}<p class="help" role="status">{% trans paths=kept | join(", ") %}The add-on is removed. Its settings and data stay on this box: {{ paths }}. Delete them by hand when you no longer want them. The packages that were installed with it stay until you run <code>sudo apt autoremove</code>.{% endtrans %}</p>{% endif %}
+{% if confirm %}
+<div class="panel" role="alert" id="confirm-delete-data">
+  <h2>{% trans title=confirm.title %}Remove {{ title }} and delete its data?{% endtrans %}</h2>
+  <p>{% trans %}The add-on is removed with its packages, and then the data below is deleted from this box. It cannot be brought back from here: only a backup or a snapshot has it.{% endtrans %}</p>
+  {% if confirm.paths %}
+  <p><b>{% trans %}Deleted:{% endtrans %}</b></p>
+  <ul>{% for p in confirm.paths %}<li><code>{{ p }}</code></li>{% endfor %}</ul>
+  {% else %}
+  <p>{% trans %}None of this add-on's data folders exist on this box; only its packages and their settings are purged.{% endtrans %}</p>
+  {% endif %}
+  <p><b>{% trans %}What is lost:{% endtrans %}</b>
+  {% if confirm.name == "openvpn" %}{% trans %}the certificate authority of this box and every client certificate it issued: every OpenVPN client profile stops working for good, and a new install makes a new authority that every client has to be given again.{% endtrans %}
+  {% elif confirm.name == "ipsec" %}{% trans %}the pre-shared keys of the tunnels (the peers still have theirs, so each key has to be set again and given to the peer's side) and strongSwan's own settings.{% endtrans %}
+  {% elif confirm.name == "suricata" %}{% trans %}the rules that were downloaded, the logs and alerts, Suricata's settings and the secret codes of the rule sources.{% endtrans %}
+  {% elif confirm.name == "zeek" %}{% trans %}Zeek's logs, with everything it recorded so far, and its settings.{% endtrans %}
+  {% elif confirm.name == "crowdsec" %}{% trans %}CrowdSec's decisions database (every ban and what it learned), its hub, the credentials of this box and its enrolment in the CrowdSec Console, which has to be done again.{% endtrans %}
+  {% else %}{% trans %}its settings and data.{% endtrans %}{% endif %}</p>
+  <p class="help">{% trans %}Secrets stored for this add-on (keys, secret codes, the Console enrolment) are part of its data and are deleted with it. What you wrote yourself, such as <code>/etc/swirlgate/suricata.local.rules</code>, and the settings in <code>swirlgate.toml</code> stay. Installing the add-on again afterwards starts as a first install.{% endtrans %}</p>
+  <form method="post" action="/addons/{{ confirm.name }}/remove-data" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="danger">{% trans %}Remove and delete its data{% endtrans %}</button>
+    <a class="button" href="/addons">{% trans %}Cancel{% endtrans %}</a>
+  </form>
+</div>
+{% endif %}
+{% if result %}
+<div class="panel" role="status">
+  <p class="ok">{% trans title=result.title %}{{ title }} is removed.{% endtrans %}
+  {% if result.deleted %}{% trans paths=result.deleted | join(", ") %}Deleted: {{ paths }}.{% endtrans %}{% else %}{% trans %}No data folder was left to delete.{% endtrans %}{% endif %}</p>
+  {% if result.left %}
+  <p class="error">{% trans %}These could not be deleted and are still on this box:{% endtrans %}</p>
+  <ul>{% for x in result.left %}<li><code>{{ x.path }}</code> — {{ gettext(x.why) }}</li>{% endfor %}</ul>
+  {% if result.left_more %}<p class="error">{% trans count=result.left_more %}And {{ count }} more.{% endtrans %}</p>{% endif %}
+  {% endif %}
+  {% if result.audit %}<p class="error">{{ gettext(result.audit) }}</p>{% endif %}
+</div>
+{% endif %}
 <div class="table-wrap"><table>
   <thead><tr><th>{% trans %}Add-on{% endtrans %}</th><th>{% trans %}What it is{% endtrans %}</th><th>{% trans %}State{% endtrans %}</th><th>{% trans %}Packages{% endtrans %}</th>{% if me.is_admin %}<th></th>{% endif %}</tr></thead>
   <tbody>
   {% for a in addons %}
   <tr>
     <td>
-      {% if a.installed %}<a href="{{ a.page or "/" ~ a.name }}">{{ a.title }}</a>{% else %}{{ a.title }}{% endif %}
+      {% if a.installed %}<a href="{{ a.page or "/" ~ a.name }}">{{ gettext(a.title) }}</a>{% else %}{{ gettext(a.title) }}{% endif %}
     </td>
-    <td>{{ a.summary }}</td>
+    <td>{{ gettext(a.summary) }}</td>
     <td>{% if a.installed %}<span class="ok">{% trans %}Installed{% endtrans %}</span>{% else %}{% trans %}Not installed{% endtrans %}{% endif %}</td>
     <td>
       {% for pkg, version in a.versions.items() %}
@@ -24,6 +62,7 @@
       {% if a.installed %}
       <form method="post" action="/addons/{{ a.name }}/remove" class="row">
         <input type="hidden" name="csrf" value="{{ csrf }}">
+        {% if a.versions %}<label><input type="checkbox" name="delete_data" value="1"> {% trans %}Also delete its data{% endtrans %}</label>{% endif %}
         <button class="small danger">{% trans %}Remove{% endtrans %}</button>
       </form>
       {% else %}

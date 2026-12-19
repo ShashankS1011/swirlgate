@@ -106,7 +106,7 @@ if [ "$1" = purge ] && [ -s /var/lib/swirlgate/package-units ]; then
         done
         systemctl reset-failed $units $instances >/dev/null 2>&1 || true
     fi
-    rm -rf /run/swirlgate
+    rm -rf /run/swirlgate /run/swirlgate-boot-failed
     find /usr/lib/python3/dist-packages/swirlgate -depth -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
     # the directories dpkg could not remove because of them, if nothing else is left in them
     find /usr/lib/python3/dist-packages/swirlgate -depth -type d -empty -delete 2>/dev/null || true

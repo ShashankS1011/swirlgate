@@ -9,18 +9,90 @@ page), records it in the audit log and saves the staged copy.
 """
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import hmac
+import json
 import sqlite3
 from collections.abc import Callable
 
 from fastapi import Depends, FastAPI, Form, Request
 from fastapi.responses import HTMLResponse
 
-from swirlgate import audit, config, status, users
+from swirlgate import audit, config, fsio, status, users
 from swirlgate.config import Config, Port, Vlan
 
 
 class FormError(ValueError):
     pass
+
+
+# What an edit says when the record it opened is no longer the one in the staged config (another tab
+# or another administrator removed, renamed or changed it). Fixed texts: the console translates them.
+RECORD_GONE = "this record was removed or renamed since the page was loaded; open it again from the list"
+RECORD_CHANGED = "this record was changed since the page was loaded; open it again to see the new values"
+STALE = (RECORD_GONE, RECORD_CHANGED)
+
+
+def fingerprint(record) -> str:
+    """A short digest of a record's stored fields. An edit form carries the digest of the record it was
+    opened from, and the save is refused when the staged record no longer has it, so two tabs cannot
+    overwrite each other. Secrets are not config fields (a peer's preshared key is only a yes/no here),
+    so none ends up in a page."""
+    text = json.dumps(dataclasses.asdict(record), sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def check_unchanged(found, was: str):
+    """`found` (the staged record the edit addresses, or None) if the form still describes it; else
+    FormError. A missing digest counts as changed: an edit is always made from a form that carried one."""
+    if found is None:
+        raise FormError(RECORD_GONE)
+    if not was or not hmac.compare_digest(was.encode(), fingerprint(found).encode()):
+        raise FormError(RECORD_CHANGED)
+    return found
+
+
+def apply_fields(record, fields: dict) -> None:
+    """Write the form's fields into the existing record. Fields the form does not carry keep their stored
+    value, and the record keeps its place in its list: an edit never rebuilds or moves anything."""
+    for key, value in fields.items():
+        setattr(record, key, value)
+
+
+def edit_form(found, draft: dict | None, to_form: Callable) -> dict | None:
+    """What an open edit form shows: the typed values after a refusal (`draft`, which keeps the digest
+    of the record the form was opened from), else the stored record with its digest."""
+    if found is None:
+        return None
+    return draft or {**to_form(found), "was": fingerprint(found)}
+
+
+@dataclasses.dataclass
+class SecretStep:
+    """A secret that arrives in the same form as the record it belongs to. It is checked before anything is
+    staged, handed to the root helper's stdin (never an argument) after the record is staged, and the staged
+    change is taken back when the helper refuses it, so a record is never left staged without the secret the
+    form carried. `check` raises ValueError with a message that never holds the value; `audit` is the row
+    (action, detail) that records the fact and never the value."""
+    verb: str
+    args: tuple[str, ...]
+    value: str
+    check: Callable[[str], None]
+    audit: tuple[str, str]
+
+
+# The edits that can remove a record a secret may have been stored for while it was only staged.
+TAKES_A_RECORD_OUT = frozenset({"notify.delete", "ipsec.delete", "networks.delete", "networks.edit", "brain.model.remove",
+                                "console.tls"})
+
+
+def restore_staged(stage, previous: str | None) -> None:
+    """Put the staged copy back as it was before an edit: the earlier text, or no staged copy at all."""
+    if previous is None:
+        stage.discard()
+    else:
+        fsio.atomic_write(stage.staged_path, previous, mode=0o640)
 
 
 def editor(app: FastAPI):
@@ -29,11 +101,17 @@ def editor(app: FastAPI):
     stage = app.state.staging
 
     def edit(request: Request, session: users.Session, conn: sqlite3.Connection, csrf: str,
-             what: str, fn: Callable[[Config], None], ok_url: str, on_error: Callable[[str], HTMLResponse]):
+             what: str, fn: Callable[[Config], None], ok_url: str, on_error: Callable[[str], HTMLResponse],
+             secret: SecretStep | None = None):
         h["check_csrf"](session, csrf)
         cfg, before = stage.load()
         try:
             fn(cfg)
+            if secret is not None and secret.value:
+                try:
+                    secret.check(secret.value)
+                except ValueError as e:
+                    raise FormError(f"the secret was refused, nothing was staged: {e}") from None
         except FormError as e:
             return on_error(str(e))
         from swirlgate.modules import all_modules
@@ -59,8 +137,21 @@ def editor(app: FastAPI):
         new = [e for e in after if str(e) not in {str(b) for b in before_all}]
         if new:
             return on_error("; ".join(str(e) for e in new))
+        previous = stage.staged_path.read_text() if stage.staged_path.exists() else None
         stage.save(cfg)
+        if secret is not None and secret.value:
+            # Staged first: the helper accepts a secret for a record that is only staged, and a refusal below
+            # takes the staging back. Stored second, at once, in its usual place; the record waits for Apply.
+            code, out = stage.priv(secret.verb, *secret.args, input=secret.value + "\n")
+            if code or not isinstance(out, dict):
+                restore_staged(stage, previous)
+                stage.priv("secrets-sweep")           # whatever a helper that died halfway left behind
+                why = str((out or {}).get("error") or "the root helper did not answer").replace(secret.value, "…")
+                return on_error(f"the secret was not stored, so nothing was staged: {why}")
+            audit.record(conn, session.user.username, *secret.audit)
         audit.record(conn, session.user.username, f"staged.{what}")
+        if what in TAKES_A_RECORD_OUT:
+            stage.priv("secrets-sweep")               # a secret stored for a record that was just taken out again
         return h["back"](ok_url)
     return edit
 

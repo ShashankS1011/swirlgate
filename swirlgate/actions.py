@@ -28,8 +28,10 @@ nothing it is handed and validates again here. `load` also re-parses every row i
 the console user's, and nothing from it reaches nft text without passing through the address parsers."""
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
+import math
 import sqlite3
 import subprocess
 import sys
@@ -38,7 +40,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from swirlgate import config, netparse
+from swirlgate import bootclock, config, netparse
 from swirlgate.blockfeed import ZERO8
 
 BLOCK, ISOLATE = "block_ip", "isolate_device"
@@ -47,6 +49,9 @@ MIN_MINUTES, MAX_MINUTES, DEFAULT_MINUTES = 1, 24 * 60, 30
 MAX_LIVE = 500
 MIN_LEFT = 5                    # seconds: an element about to expire is not worth putting back
 MAX_REASON = 200
+# The words that tell a protection apart that only the change on trial has: brain_act reads them in the refusal.
+ON_TRIAL_NOTE = "in the change on trial, which protects it from the apply"
+MIN_PREFIX_V4, MIN_PREFIX_V6 = 16, 32        # the widest prefix a timed block takes: /16 (v4), /32 (v6)
 RENDERED = Path("/run/swirlgate/nftables.nft")
 NFT_TABLE = "inet swirlgate"
 BRIDGE_TABLE = "bridge swirlgate"                # only while the ruleset has it (bridge_table())
@@ -76,22 +81,29 @@ class Action:
     reason: str
     released_at: int | None = None
     released_by: str | None = None
+    left: int | None = None             # seconds left by `remaining` (set by `live`); None: counted by the wall clock
+    ceiling: bool = False               # set by `live`: no look names it yet, so `left` is its whole length, not a count
 
     @property
     def minutes(self) -> int:
         return round((self.expires_at - self.created_at) / 60)
 
     def seconds_left(self, now: float) -> int:
-        return 0 if self.released_at is not None else max(0, int(self.expires_at - now))
+        if self.released_at is not None:
+            return 0
+        return max(0, self.left) if self.left is not None else max(0, int(self.expires_at - now))
 
     def as_dict(self, now: float) -> dict:
-        return {"id": self.id, "kind": self.kind, "target": self.target, "created_at": self.created_at,
-                "expires_at": self.expires_at, "seconds_left": self.seconds_left(now), "actor": self.actor,
-                "reason": self.reason, "released_at": self.released_at, "released_by": self.released_by}
+        out = {"id": self.id, "kind": self.kind, "target": self.target, "created_at": self.created_at,
+               "expires_at": self.expires_at, "seconds_left": self.seconds_left(now), "actor": self.actor,
+               "reason": self.reason, "released_at": self.released_at, "released_by": self.released_by}
+        if self.ceiling:
+            out["time_is_a_ceiling"] = True       # `seconds_left` is the most it can have left, not what it has
+        return out
 
 
 def _row(row: sqlite3.Row) -> Action:
-    return Action(**{k: row[k] for k in row.keys()})
+    return Action(**{k: row[k] for k in row.keys() if k != "left"})
 
 
 def _for(minutes: int) -> str:
@@ -122,9 +134,10 @@ def announcement(event: str, a: Action, peer: str | None = None) -> tuple[str, s
         # The one message the owner always gets about an action the brain took; its own notifications
         # have an hourly cap, this one is bounded by [brain] actions_per_hour. The decisive words come
         # first (what, which device, how long), the brain's reason (which says the model or the rule) after.
-        until = time.strftime("%H:%M", time.localtime(a.expires_at))
+        # No clock time: the end is counted on the monotonic clock, and a box that has not set its wall clock yet
+        # (no battery-backed clock, before NTP) would print a time that is wrong while the action still ends on time.
         return (f"{verb} {shown} for {_for(a.minutes)} (the brain)",
-                f"The brain ({a.actor}) {verb.lower()} {shown} for {_for(a.minutes)}, until {until}. "
+                f"The brain ({a.actor}) {verb.lower()} {shown} for {_for(a.minutes)}; it ends by itself after that. "
                 f"Its reason: {why}. Release it on the Actions page.")
     if event == "action.add":
         return f"{verb} {shown} for {_for(a.minutes)}", f"Started by {a.actor}. Reason: {why}."
@@ -260,8 +273,9 @@ def _refuse_block(net, cfg: config.Config, run: Run) -> None:
             "in 0.0.0.0/8" if net.version == 4 and net.subnet_of(ZERO8) else None)
     if what:
         raise ActionError(f"{_text(net)} is {what}: it is never a block target")
-    if net.prefixlen < (16 if net.version == 4 else 32):
-        raise ActionError(f"{_text(net)} is wider than /{16 if net.version == 4 else 32}: "
+    widest = MIN_PREFIX_V4 if net.version == 4 else MIN_PREFIX_V6
+    if net.prefixlen < widest:
+        raise ActionError(f"{_text(net)} is wider than /{widest}: "
                           "a timed block is for one address or a small network")
     for own in own_addresses(cfg, run):
         if own.version == net.version and own in net:
@@ -316,31 +330,122 @@ def _refuse_brain_host(mac: str, cfg: config.Config, conn: sqlite3.Connection, r
                           f"{BRAIN_INSTEAD}")
 
 
-def _refuse_protected(kind: str, target: str, cfg: config.Config) -> None:
+def device_addresses(mac: str, cfg: config.Config, root: Path, run: Run) -> set[str]:
+    """Every address the firewall's own tables give a MAC: the DHCP leases, the `[[host]]` entries and the
+    neighbour table (a device with a static address has no lease). Empty when none knows the MAC, or none can
+    be read. Never raises."""
+    out: set[str] = set()
+    try:
+        from swirlgate import status
+        out |= {str(lease.ip) for lease in status.leases(root, cfg) if str(lease.mac).lower() == mac}
+    except Exception:                      # noqa: BLE001 — a table that cannot be read adds nothing
+        pass
+    out |= {str(h.ip) for h in cfg.hosts if h.ip and h.mac and str(h.mac).lower() == mac}
+    try:
+        from swirlgate import neighbours
+        out |= {e["address"] for e in neighbours.status(run)["neighbours"] if e["mac"] == mac}
+    except Exception:                      # noqa: BLE001
+        pass
+    return out
+
+
+def _in_protected(addr: str, nets: list) -> bool:
+    try:
+        a = netparse.parse_net(addr, unmap=True)
+    except ValueError:
+        return False
+    return any(p.version == a.version and a.overlaps(p) for p in nets)
+
+
+def _refuse_protected(kind: str, target: str, cfg: config.Config, root: Path | None = None,
+                      run: Run | None = None, known_only: bool = False) -> None:
+    """A host in `[actions] protected` is spared by its address and by its MAC, whichever way the request names
+    it: an isolation of a MAC is refused when the MAC is listed or when any address the firewall knows for it
+    (device_addresses) lies in a protected address or prefix; a block of an address is refused when it overlaps a
+    protected prefix or an address of a protected MAC. With address entries in the list, a MAC no table knows an
+    address for cannot be shown to be outside them: it is refused too (fail closed), and the message says how
+    to go on. `known_only` (the re-check of an action already running) refuses only what is shown to be protected:
+    a device whose address is not known right now stays isolated."""
     nets, macs = _protected(cfg)
+    root = Path("/") if root is None else root
+    run = nft_run if run is None else run
     if kind == ISOLATE:
         if target in macs:
             raise ActionError(f"{target} is in [actions] protected")
+        if not nets:
+            return
+        addrs = device_addresses(target, cfg, root, run)
+        for addr in sorted(addrs):
+            if _in_protected(addr, nets):
+                raise ActionError(f"{target} holds {addr}, which is, or lies in, an address of [actions] protected")
+        if not addrs and not known_only:
+            raise ActionError(f"{target}: no address of this device is known (no DHCP lease, no [[host]] entry, not in "
+                              "the neighbour table), so whether it is one of the hosts in [actions] protected cannot "
+                              "be checked: nothing was started. Isolate it once the box has seen it on the network")
         return
     net = ipaddress.ip_network(target)
     for p in nets:
         if p.version == net.version and net.overlaps(p):
             raise ActionError(f"{target} is, or overlaps, {p} from [actions] protected")
+    if macs:
+        pairs: list[tuple[str, str]] = []
+        try:
+            from swirlgate import status
+            pairs = [(str(lease.ip), str(lease.mac).lower()) for lease in status.leases(root, cfg)]
+        except Exception:                  # noqa: BLE001
+            pass
+        pairs += [(str(h.ip), str(h.mac).lower()) for h in cfg.hosts if h.ip and h.mac]
+        try:
+            from swirlgate import neighbours
+            pairs += [(e["address"], e["mac"]) for e in neighbours.status(run)["neighbours"]]
+        except Exception:                  # noqa: BLE001
+            pass
+        for addr, mac in pairs:
+            if mac in macs and _overlaps_target(addr, net):
+                raise ActionError(f"{target} holds {addr}, the address of {mac}, which is in [actions] protected")
 
 
+def _overlaps_target(addr: str, net) -> bool:
+    try:
+        a = netparse.parse_net(addr, unmap=True)
+    except ValueError:
+        return False
+    return a.version == net.version and a.overlaps(net)
 
-def live(conn: sqlite3.Connection, now: float) -> list[Action]:
-    rows = conn.execute("SELECT * FROM actions WHERE released_at IS NULL AND expires_at > ? ORDER BY id",
-                        (int(now),)).fetchall()
-    return [_row(r) for r in rows]
+
+def live(conn: sqlite3.Connection, now: float, mono: float | None = None, boot: str | None = None) -> list[Action]:
+    """The actions that are running, by the one notion of "running" every reader shares (`remaining`): each carries
+    the seconds it has left. Never the wall clock's reading of `expires_at`: a box that boots with its clock in the
+    past would list an action that has ended as running for years."""
+    with _snapshot(conn):
+        left_of = remaining(conn, now, mono, boot)
+        out = live_rows(conn, left_of)
+        tick = _tick(conn)
+        named = set(tick.get("left", {})) | set(tick.get("ended", ()))
+        for a in out:
+            a.left = left_of[a.id]
+            a.ceiling = f"{a.id}:{a.created_at}" not in named
+    return out
 
 
-def recent(conn: sqlite3.Connection, limit: int = 50, now: float | None = None) -> list[Action]:
-    """The newest actions that are over: released, or past their time."""
+def recent(conn: sqlite3.Connection, limit: int = 50, now: float | None = None, mono: float | None = None,
+           boot: str | None = None) -> list[Action]:
+    """The newest actions that are over: released, or ended (not running by `remaining`)."""
     now = time.time() if now is None else now
-    rows = conn.execute("SELECT * FROM actions WHERE released_at IS NOT NULL OR expires_at <= ? "
-                        "ORDER BY id DESC LIMIT ?", (int(now), max(0, int(limit)))).fetchall()
-    return [_row(r) for r in rows]
+    out: list[Action] = []
+    with _snapshot(conn):          # one reading: an action added meanwhile is not "over" for lack of a time left
+        left_of = remaining(conn, now, mono, boot)
+        for r in conn.execute("SELECT * FROM actions ORDER BY id DESC"):
+            if len(out) >= max(0, int(limit)):
+                break
+            if r["released_at"] is not None or r["id"] not in left_of:
+                out.append(_row(r))
+    return out
+
+
+def is_running(conn: sqlite3.Connection, action_id: int, now: float) -> bool:
+    """Is this action running now, by the same rule as `live`?"""
+    return action_id in remaining(conn, now)
 
 
 def _set_of(kind: str, target: str) -> str:
@@ -405,10 +510,16 @@ def _netdev(netdev: bool | None) -> bool:
 
 def add(conn: sqlite3.Connection, cfg: config.Config, kind: str, target, minutes, *, actor: str, reason: str,
         run: Run = nft_run, force: bool = False, now: float | None = None, root: Path = Path("/"),
-        bridged: bool | None = None, netdev: bool | None = None) -> Action:
+        bridged: bool | None = None, netdev: bool | None = None, mono: float | None = None,
+        boot: str | None = None, on_trial: config.Config | None = None) -> Action:
     """Validate, record, put the element in its set with a timeout (an isolate: in the bridge table's set too,
-    same transaction). nft failing takes the row back. `bridged` None: read from the rendered ruleset."""
+    same transaction). nft failing takes the row back. `bridged` None: read from the rendered ruleset. `mono` and
+    `boot`: the monotonic clock and boot id the running actions are counted by (`remaining`), the box's own by default.
+    `on_trial`: the config of a change that is applied and not yet confirmed. `[actions] protected` is read from it
+    as well as from `cfg`: what it adds protects at once, and what it removes still protects until the confirm."""
     now = time.time() if now is None else now
+    mono = _mono() if mono is None else mono
+    boot = _boot_id() if boot is None else boot
     if kind not in KINDS:
         raise ActionError(f"unknown kind '{str(kind)[:32]}' (block_ip or isolate_device)")
     if isinstance(minutes, bool) or not isinstance(minutes, int) or not MIN_MINUTES <= minutes <= MAX_MINUTES:
@@ -424,10 +535,17 @@ def add(conn: sqlite3.Connection, cfg: config.Config, kind: str, target, minutes
     else:
         _refuse_isolate(target, cfg, root, conn, run)
     if not force:
-        _refuse_protected(kind, target, cfg)
+        _refuse_protected(kind, target, cfg, root, run)
+        if on_trial is not None:
+            try:
+                _refuse_protected(kind, target, on_trial, root, run)
+            except ActionError as e:
+                raise ActionError(f"{e} ({ON_TRIAL_NOTE})") from None
     conn.execute("BEGIN IMMEDIATE")
     try:
-        current = live(conn, now)
+        # What is running is what the reload path puts back: counted by the box's own clock, so a wall clock far ahead
+        # does not hide an action from the limit, the duplicate or the overlap check.
+        current = live_rows(conn, remaining(conn, now, mono, boot))
         if len(current) >= MAX_LIVE:
             raise ActionError(f"{MAX_LIVE} actions are running: release one first")
         for a in current:
@@ -447,7 +565,14 @@ def add(conn: sqlite3.Connection, cfg: config.Config, kind: str, target, minutes
                            "VALUES (?, ?, ?, ?, ?, ?)", (kind, target, int(now), int(now) + minutes * 60,
                                                          actor[:64], reason))
         action_id = cur.lastrowid
+        # the start on the ledger's own clock, in the transaction of the row: no committed row is without it. A record
+        # that cannot be written never stops the action: the row is then counted from the first time it is seen.
+        try:
+            stamp_started(conn, mono, boot, {_key({"id": action_id, "created_at": int(now)}): mono})
+        except sqlite3.Error:
+            pass
         conn.execute("COMMIT")
+        note_clock(conn, now, mono, boot)
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -458,6 +583,11 @@ def add(conn: sqlite3.Connection, cfg: config.Config, kind: str, target, minutes
                           for t in _tables(set_name, _bridged(bridged), _netdev(netdev))))
     except BaseException:
         conn.execute("DELETE FROM actions WHERE id = ?", (action_id,))
+        note_clock(conn, now, mono, boot)    # the row is gone: so is what the look wrote about it
+        try:
+            stamp_started(conn, mono, boot, drop=(_key({"id": action_id, "created_at": int(now)}),))
+        except sqlite3.Error:
+            pass                             # a start no row has is never read against another's: the key has its time
         raise
     if kind == ISOLATE:
         gone = forget_neighbours(target, run)
@@ -517,14 +647,22 @@ def last_change(conn: sqlite3.Connection, targets, now: float) -> int:
     target or several: device_names): the action's release or, never released, its expiry once passed (a released
     action has one end). An action's start is no change here: a device a person has just isolated is not news, it
     is held (held_now). 0 when it never was. A "NOT isolated" message about the device older than this is about
-    an earlier state: a new one is news."""
+    an earlier state: a new one is news. An end dated after `now` (made while the clock was ahead, or the clock was
+    set back since) says nothing of when the device was freed: it is no change, so a message already sent for the
+    device stays its message of the hour."""
     names = [targets] if isinstance(targets, str) else sorted(set(targets))
     if not names:
         return 0
-    row = conn.execute(
-        "SELECT MAX(CASE WHEN released_at IS NOT NULL THEN released_at WHEN expires_at <= ? THEN expires_at ELSE 0 END) "
-        f"FROM actions WHERE target IN ({', '.join('?' * len(names))})", (int(now), *names)).fetchone()
-    return int(row[0] or 0) if row else 0
+    left_of = remaining(conn, now)
+    best = 0
+    for r in conn.execute(f"SELECT id, released_at, expires_at FROM actions WHERE target IN ({', '.join('?' * len(names))})",
+                          tuple(names)):
+        if r["released_at"] is not None:
+            if r["released_at"] <= now + SLACK:
+                best = max(best, int(r["released_at"]))
+        elif r["id"] not in left_of and r["expires_at"] <= now + SLACK:
+            best = max(best, min(int(r["expires_at"]), int(now)))      # ended by itself: no later than now
+    return best
 
 
 def held_flushed(conn: sqlite3.Connection, address: str, now: float, newest: bool = False) -> Action | None:
@@ -583,14 +721,28 @@ def _running(conn: sqlite3.Connection, kind: str, targets, now: float) -> Action
     names = [targets] if isinstance(targets, str) else sorted(set(targets))
     if not names:
         return None
-    row = conn.execute(f"SELECT * FROM actions WHERE kind = ? AND released_at IS NULL AND expires_at > ? AND target IN "
-                       f"({', '.join('?' * len(names))}) ORDER BY expires_at DESC LIMIT 1",
-                       (kind, int(now), *names)).fetchone()
-    return _row(row) if row else None
+    left_of = remaining(conn, now)
+    rows = conn.execute(f"SELECT * FROM actions WHERE kind = ? AND released_at IS NULL AND target IN "
+                        f"({', '.join('?' * len(names))}) ORDER BY expires_at DESC", (kind, *names)).fetchall()
+    for r in rows:
+        if r["id"] in left_of:
+            a = _row(r)
+            a.left = left_of[a.id]
+            return a
+    return None
+
+
+def _held(run: Run, set_name: str, elem: str) -> bool:
+    """Does the kernel's `set_name` hold `elem` now (False when the sets cannot be listed)?"""
+    found = kernel_elements(run)
+    return found is not None and elem in found.get(set_name, {})
 
 
 def release(conn: sqlite3.Connection, action_id, *, actor: str, run: Run = nft_run,
-            now: float | None = None, bridged: bool | None = None, netdev: bool | None = None) -> Action:
+            now: float | None = None, bridged: bool | None = None, netdev: bool | None = None,
+            mono: float | None = None, boot: str | None = None) -> Action:
+    """End an action now. What the kernel's set still holds is released, whatever the ledger's own count says about
+    its time: the set is what is in force, and a person must always be able to lift it."""
     now = time.time() if now is None else now
     if isinstance(action_id, bool) or not isinstance(action_id, int):
         raise ActionError("an action id is a number")
@@ -600,34 +752,514 @@ def release(conn: sqlite3.Connection, action_id, *, actor: str, run: Run = nft_r
     a = _row(row)
     if a.released_at is not None:
         raise ActionError(f"action {a.id} was already released")
-    if a.expires_at <= now:
-        raise ActionError(f"action {a.id} already ended by itself")
     set_name, elem = _element(a.kind, a.target)
-    lines = [f"delete element {t} {set_name} {{ {elem} }}\n"
-             for t in _tables(set_name, _bridged(bridged), _netdev(netdev))]
-    r = run(["nft", "-f", "-"], input="".join(lines))
-    # An element that is not in the set any more (the set was flushed, the table replaced) is released all the same.
-    # With two or three lines one missing element fails the whole transaction: then each line alone, so the others go.
-    if r.returncode != 0 and _gone(r) and len(lines) > 1:
-        for line in lines:
-            r = run(["nft", "-f", "-"], input=line)
-            if r.returncode != 0 and not _gone(r):
-                break
-    if r.returncode != 0 and not _gone(r):
-        raise ActionError("nft refused it: " + ((r.stderr or r.stdout or "").strip()[-300:] or "no reason given"))
-    conn.execute("UPDATE actions SET released_at = ?, released_by = ? WHERE id = ?",
-                 (int(now), str(actor)[:64] or "root", a.id))
-    return _row(conn.execute("SELECT * FROM actions WHERE id = ?", (a.id,)).fetchone())
+    # The ownership check, the nft delete and the ledger update are one step: an add of the same target waits for the
+    # lock, so it cannot put in its element between the check and the delete and then lose it.
+    with _write_lock(conn):
+        live_ids = remaining(conn, now, mono, boot)
+        if a.id not in live_ids:
+            # A running action of the same target owns the element: this row is over, and releasing it must not lift that one.
+            owned = any(r["id"] in live_ids for r in conn.execute(
+                "SELECT id FROM actions WHERE kind = ? AND target = ? AND released_at IS NULL", (a.kind, a.target)))
+            if owned or not _held(run, set_name, elem):
+                raise ActionError(f"action {a.id} already ended by itself")
+        lines = [f"delete element {t} {set_name} {{ {elem} }}\n"
+                 for t in _tables(set_name, _bridged(bridged), _netdev(netdev))]
+        r = run(["nft", "-f", "-"], input="".join(lines))
+        # An element that is not in the set any more (the set was flushed, the table replaced) is released all the same.
+        # With two or three lines one missing element fails the whole transaction: then each line alone, so the others go.
+        if r.returncode != 0 and _gone(r) and len(lines) > 1:
+            for line in lines:
+                r = run(["nft", "-f", "-"], input=line)
+                if r.returncode != 0 and not _gone(r):
+                    break
+        if r.returncode != 0 and not _gone(r):
+            raise ActionError("nft refused it: " + ((r.stderr or r.stdout or "").strip()[-300:] or "no reason given"))
+        # Only the release that finds the row still running writes: two releases of the same action at once leave the
+        # first one's time and actor in the ledger.
+        done = conn.execute("UPDATE actions SET released_at = ?, released_by = ? WHERE id = ? AND released_at IS NULL",
+                            (int(now), str(actor)[:64] or "root", a.id))
+        if done.rowcount == 0:
+            raise ActionError(f"action {a.id} was already released")
+        note_clock(conn, now, mono, boot)
+        return _row(conn.execute("SELECT * FROM actions WHERE id = ?", (a.id,)).fetchone())
 
 
-def load_script(conn: sqlite3.Connection, now: float, bridged: bool = False, netdev: bool = False) -> tuple[str, int]:
+CLOCK_KEY = "actions_clock"
+
+
+def _mono() -> float:
+    """The clock the ledger counts on, in one place so that a test can drive it: CLOCK_MONOTONIC, which stops while
+    the box is suspended exactly as the kernel's set-element timeouts (jiffies) do, so the ledger's count of an
+    action and the kernel's cannot drift apart over a suspend."""
+    return bootclock.monotonic()
+
+
+def _boot_id() -> str:
+    return bootclock.boot_id()
+
+
+def _synced() -> bool:
+    """Is the wall clock set by a time source now (`bootclock.synchronised`)? In one place so that a test can drive it."""
+    return bootclock.synchronised()
+
+
+STARTED_KEY = "actions_started"
+STARTED_KEEP_S = 2 * 3600       # how long a start stays on the record: the brain's limit looks back an hour
+STARTED_REFRESH_S = 30          # the look writes the record's last sight again once it is this old
+
+
+def _started_record(conn: sqlite3.Connection) -> dict | None:
+    """The record of starts as written: {"boot", "seen", "at"}, all on `_mono`'s clock of that boot (`seen`: the
+    reading when it was last written, so that `seen - at[key]` is a start's age then). None when it is absent,
+    unreadable or lacks any of the three."""
+    try:
+        from swirlgate import db
+        data = json.loads(db.get_setting(conn, STARTED_KEY) or "")
+        return {"boot": str(data["boot"]), "seen": float(data["seen"]),
+                "at": {str(k): float(v) for k, v in data["at"].items()}}
+    except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        return None
+
+
+def started_this_boot(conn: sqlite3.Connection, boot: str | None = None) -> dict[str, float]:
+    """When each recent action was started, on this boot's `_mono` clock (by `_key`), for a reader that must tell
+    "within the last hour" while the wall clock may have been stepped: a difference of two readings of that clock is
+    never changed by a step. The starts of an earlier boot are carried over by the age they had when the record was
+    last written, which is a start on this boot's clock before its beginning (a negative number): a row is that much
+    older than this boot's own elapsed time, at the least. Empty when the record is absent or unreadable."""
+    boot = _boot_id() if boot is None else boot
+    rec = _started_record(conn)
+    if rec is None or not boot:
+        return {}
+    if rec["boot"] == boot:
+        return rec["at"]
+    return {k: -max(0.0, rec["seen"] - v) for k, v in rec["at"].items()}
+
+
+def stamp_started(conn: sqlite3.Connection, mono: float | None = None, boot: str | None = None,
+                  add: dict[str, float] | None = None, drop: tuple[str, ...] = ()) -> None:
+    """Write the record of starts: the ones still within STARTED_KEEP_S (an earlier boot's carried over to this
+    one's clock), `add`ed starts (by `_key`, on `_mono`'s clock), less `drop`; its last sight is now. Inside a
+    transaction the caller opened it is part of it. May raise sqlite3.Error."""
+    from swirlgate import db
+    mono = _mono() if mono is None else mono
+    boot = _boot_id() if boot is None else boot
+    if not boot:
+        return
+    with _write_lock(conn):
+        at = {k: v for k, v in started_this_boot(conn, boot).items()
+              if mono - v < STARTED_KEEP_S and k not in drop}
+        at.update(add or {})
+        db.set_setting(conn, STARTED_KEY, json.dumps({"boot": boot, "seen": mono, "at": at}))
+
+
+def _refresh_started(conn: sqlite3.Connection, mono: float | None, boot: str | None) -> None:
+    """The look keeps the record's last sight young (and a new boot's first look carries it onto that boot's clock),
+    so that a reboot finds each start's age as of a minute ago, not as of its first write. Never raises."""
+    try:
+        mono = _mono() if mono is None else mono
+        boot = _boot_id() if boot is None else boot
+        rec = _started_record(conn)
+        if rec is not None and rec["at"] and (rec["boot"] != boot or mono - rec["seen"] >= STARTED_REFRESH_S):
+            stamp_started(conn, mono, boot)
+    except sqlite3.Error:
+        pass
+
+
+def _key(row) -> str:
+    """What the look's records are filed under: the id and the start time. Ids are not unique over the life of a
+    database (a row taken back after a failed nft call, a database made again start them from 1): a record made for
+    an earlier action 1 must never be read as this one's."""
+    return f"{row['id']}:{row['created_at']}"
+
+
+def _tick(conn: sqlite3.Connection) -> dict:
+    """What the last look at the ledger recorded: the boot it was in, the monotonic clock then, the seconds each
+    running action had left and the actions whose end was seen (both by `_key`). Also, when the look wrote them, the
+    wall clock then (`wall`), whether that clock was set by a time source (`sync`), whether that wall clock may be
+    believed across a reboot (`trust`, `poison`: see `_believed`), and the downtime still to be settled in this
+    boot (`carry`, see `_carry_of`); a record without them says nothing of the clock (`wall` None, `sync` False,
+    `trust` False, `carry` None). A number that is not finite makes the clock part, or the whole record, unreadable.
+    Empty when there is none or it is not ours."""
+    try:
+        from swirlgate import db
+        data = json.loads(db.get_setting(conn, CLOCK_KEY) or "")
+        left = {str(k): float(v) for k, v in data["left"].items()}
+        out = {"boot": str(data["boot"]), "mono": float(data["mono"]), "left": left,
+               "ended": {str(i) for i in data.get("ended", [])}, "wall": None, "sync": False, "carry": None,
+               "trust": False, "poison": False}
+        if not (math.isfinite(out["mono"]) and all(math.isfinite(v) for v in left.values())):
+            return {}
+    except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        return {}
+    try:
+        out["wall"] = float(data["wall"])
+        out["sync"] = data.get("sync") is True
+        if not math.isfinite(out["wall"]):
+            raise ValueError("not finite")
+        out["trust"] = out["sync"] and data.get("trust") is True
+        out["poison"] = data.get("poison") is True
+    except (KeyError, TypeError, ValueError, OverflowError):
+        out["wall"], out["sync"], out["trust"], out["poison"] = None, False, False, False
+    out["carry"] = _carry_of(data.get("carry"))
+    return out
+
+
+STEP_SLACK = 5     # seconds: two looks of one boot whose wall clock and monotonic clock differ by more were
+                                # not in step (the wall clock was set in between)
+
+
+def _believed(tick: dict, boot: str, now: float, mono: float, sync: bool) -> dict:
+    """Whether the wall clock of this look may be carried over a reboot: `trust`. It may when a time source had set
+    the clock at this look and at the look before it in the same boot, and the wall clock moved like the monotonic
+    one between them (`STEP_SLACK`). Two looks that both saw the clock set by a time source and disagree mean the
+    clock was changed while the kernel still called it synchronised (a clock set by hand, a hypervisor's jump): it
+    is wrong from then on and agrees with itself, so the boot is `poison`ed and none of its looks is carried. There
+    is no way back inside the boot: a flag that goes and comes again cannot be told from one set by hand. A pair
+    whose earlier look was not synchronised is the time source setting a wrong clock after boot, and poisons
+    nothing. The first look of a boot has none to compare with and is not trusted."""
+    prev = tick if tick and tick.get("boot") == boot and tick.get("wall") is not None else None
+    if prev is None:
+        return {"trust": False, "poison": False}
+    ok = abs((now - prev["wall"]) - (mono - prev["mono"])) <= STEP_SLACK
+    poison = prev["poison"] or (not ok and prev["sync"] and sync)
+    return {"trust": bool(sync and prev["sync"] and ok and not poison), "poison": poison}
+
+
+def _carry_of(raw) -> dict | None:
+    """The record of a boot's downtime that is still to be settled, as written: {"boot", "mono", "wall", "keys"}: the
+    boot, the monotonic clock of that boot's first look, the wall clock of the last look of the boot before (which
+    saw the clock set by a time source), and the actions (by `_key`) that look named. None when it is absent or
+    unreadable."""
+    try:
+        out = {"boot": str(raw["boot"]), "mono": float(raw["mono"]), "wall": float(raw["wall"]),
+               "keys": sorted({str(k) for k in raw["keys"]})}
+    except (KeyError, TypeError, ValueError):
+        return None
+    return out if math.isfinite(out["mono"]) and math.isfinite(out["wall"]) else None
+
+
+def remaining(conn: sqlite3.Connection, now: float, mono: float | None = None, boot: str | None = None) -> dict[int, int]:
+    """The whole seconds (rounded up, for display and for the sets) each running action has left; `_left_exact` has
+    the unrounded values, which are what a look must write down.
+
+    The seconds each unreleased action of the ledger has left, by a clock that cannot jump.
+
+    An action's time is counted in what the box measures itself: at every look (an add, a release, the short
+    watch, the shutdown) the seconds each one had left are written down with the boot id and the monotonic clock,
+    and later the time since is taken from the monotonic clock of the same boot. The wall clock is read for an action
+    no look has seen yet (a row an older version wrote), as the difference to its end, and never again: a reading far
+    in the future or the past, a time step that is corrected later, changes nothing here.
+
+    After a reboot the monotonic clock starts again, and the time the box was off is not known here: an action comes
+    back with the time it had left at the last look. That errs on the side of the protection: counting the wall clock
+    at boot would let a clock that boots in the past bring back what ended, and one that boots in the future drop
+    what still runs. The time off is taken off later, once, by `settle_downtime`, when the wall clock can be believed.
+    An action whose end a look saw is over whatever the clock says. Records that name an id with another start time
+    are for another action and are ignored.
+
+    An action the record does not name (the record is absent, unreadable, cut off or another's) has no time this
+    clock can count, and no other clock is believed about it: neither the wall clock nor the date of another row (a
+    row dated far ahead says nothing about it). It shows its whole length, never more, and what the kernel's set
+    holds settles it (`settle_unnamed`). A look never marks it over, so a doubt does not end an action. `drift` does not
+    take such an action for one that has only just started.
+
+    A record is read against the clock now: the one an earlier version wrote on the clock that also counts the time
+    the box was suspended is never behind this one, so the time since it can only be read too short, never too long."""
+    return {i: min(int(left + 0.999), MAX_MINUTES * 60) for i, left in _left_exact(conn, mono, boot).items()}
+
+
+def _left_exact(conn: sqlite3.Connection, mono: float | None, boot: str | None) -> dict[int, float]:
+    """`remaining` without the rounding: a look that wrote the rounded figure back as the next baseline would add up
+    to a second at every look, and the ledger would run ahead of the kernel's timeout."""
+    mono = _mono() if mono is None else mono
+    boot = _boot_id() if boot is None else boot
+    tick = _tick(conn)
+    elapsed = max(0.0, mono - tick["mono"]) if tick and boot and tick["boot"] == boot else 0.0
+    out: dict[int, float] = {}
+    for r in conn.execute("SELECT id, created_at, expires_at FROM actions WHERE released_at IS NULL ORDER BY id"):
+        key = _key(r)
+        if key in tick.get("ended", ()):
+            continue
+        if key in tick.get("left", {}):
+            left = tick["left"][key] - elapsed
+        else:
+            left = r["expires_at"] - r["created_at"]
+        if left > 0:
+            out[r["id"]] = left
+    return out
+
+
+@contextlib.contextmanager
+def _write_lock(conn: sqlite3.Connection):
+    """One write transaction around a read-then-write: another process (the helper's `add`, the look, a release) cannot
+    commit between the reads and the write, so what is decided from the reads is decided about one state of the
+    ledger. Inside a transaction the caller opened, it changes nothing."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+@contextlib.contextmanager
+def _snapshot(conn: sqlite3.Connection):
+    """Reads that must agree with each other (the seconds each action has left, and the rows they belong to) see one
+    committed state of the ledger; nothing is written."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def _note(conn: sqlite3.Connection, now: float, mono: float | None, boot: str | None, only_news: bool,
+          adopt: dict[str, float] | None = None, end: set[str] | None = None, synced: bool | None = None,
+          settled: bool = False) -> bool:
+    """Read the ledger once, under the write lock, and write down what each running action has left and which are
+    over. An action is marked over only when the same reading shows it unreleased and without time left: a row
+    another process commits meanwhile is not in the reading at all. An action no earlier look named is named when it
+    starts (the wall clock reads its start within SLACK) and otherwise only by `settle_unnamed` (`adopt`: the time the
+    kernel gives it, `end`: it is over), and is never marked over on a reading of its own. `only_news`: write nothing
+    while no action runs and there is nothing new to say about the ended ones.
+
+    The record also carries the wall clock and whether it was set by a time source (`synced`, read now when None).
+    The first look of a boot whose boot before it ended with a look that saw a synchronised clock opens the downtime
+    to be settled (`settle_downtime`) with that look's wall clock and the actions it named; every later look of the
+    boot copies it on, and `settled` drops it. Never raises: a locked database only means the last look stays the
+    newest."""
+    try:
+        from swirlgate import db
+        mono = _mono() if mono is None else mono
+        boot = _boot_id() if boot is None else boot
+        with _write_lock(conn):
+            left_of = _left_exact(conn, mono, boot)
+            tick = _tick(conn)
+            named = set(tick.get("left", {})) | set(tick.get("ended", ()))
+            rows = conn.execute("SELECT id, created_at, released_at FROM actions").fetchall()
+            keys = {r["id"]: _key(r) for r in rows}
+            unreleased = {r["id"] for r in rows if r["released_at"] is None}
+            starting = {r["id"] for r in rows if 0 <= now - r["created_at"] <= SLACK}
+            left = {keys[i]: min(s, MAX_MINUTES * 60) for i, s in left_of.items()
+                    if i in keys and (keys[i] in named or i in starting)}
+            left.update({k: v for k, v in (adopt or {}).items() if k in keys.values()})
+            over = {keys[i] for i in unreleased - set(left_of) if keys[i] in named} | ((end or set()) & set(keys.values()))
+            for k in over:
+                left.pop(k, None)
+            carry = None if settled else tick.get("carry")
+            if carry is not None and carry["boot"] != boot:
+                carry = None
+            if tick and tick["boot"] != boot and tick["sync"] and tick["trust"] and tick["wall"] is not None and not settled:
+                carry = {"boot": boot, "mono": mono, "wall": tick["wall"], "keys": sorted(k for k in tick["left"] if k in left)}
+            if only_news and not left and not (over - tick.get("ended", set())) and not tick.get("left"):
+                return False
+            ended = (set(tick.get("ended", ())) | over) & set(keys.values())   # a mark with no row of that start time is nobody's
+            sync = _synced() if synced is None else bool(synced)
+            record = {"boot": boot, "mono": mono, "left": left, "ended": sorted(ended), "wall": now, "sync": sync}
+            record.update(_believed(tick, boot, now, mono, sync))
+            if carry is not None:
+                record["carry"] = carry
+            db.set_setting(conn, CLOCK_KEY, json.dumps(record))
+            return True
+    except sqlite3.Error:
+        return False
+
+
+def settle_unnamed(conn: sqlite3.Connection, run: Run = nft_run, now: float | None = None, mono: float | None = None,
+                   boot: str | None = None) -> None:
+    """Let the kernel say what an action no look names has left: the element its set holds, with the time the kernel
+    gives it, and none (the set does not hold it, or a newer action of the same target owns the element) means it is
+    over. The kernel's set is what is in force, so this is the one place an unnamed action is ended. An action that
+    started within SLACK is left alone (its element may not be there yet). Does nothing when the sets cannot be
+    listed. Never raises."""
+    try:
+        found = kernel_elements(run)
+        if found is None:
+            return
+        now = time.time() if now is None else now
+        with _write_lock(conn):
+            tick = _tick(conn)
+            named = set(tick.get("left", {})) | set(tick.get("ended", ()))
+            rows = [r for r in conn.execute("SELECT * FROM actions WHERE released_at IS NULL ORDER BY id")
+                    if _key(r) not in tick.get("ended", ())]
+            owner = {(r["kind"], r["target"]): r["id"] for r in rows}
+            adopt: dict[str, int] = {}
+            end: set[str] = set()
+            for r in rows:
+                key = _key(r)
+                if key in named or 0 <= now - r["created_at"] < SLACK:
+                    continue
+                try:
+                    set_name, elem = _element(r["kind"], r["target"])
+                except ActionError:
+                    continue
+                kernel_left = found[set_name].get(elem) if owner[(r["kind"], r["target"])] == r["id"] else 0
+                if elem in found[set_name] and kernel_left is None:
+                    continue                     # an element with no timeout is not this ledger's to time
+                if kernel_left and kernel_left > 0:
+                    adopt[key] = min(int(kernel_left), MAX_MINUTES * 60)
+                else:
+                    end.add(key)
+            if adopt or end:
+                _note(conn, now, mono, boot, False, adopt, end)
+    except sqlite3.Error:
+        pass
+
+
+def settle_downtime(conn: sqlite3.Connection, run: Run, now: float, mono: float | None = None,
+                    boot: str | None = None, synced: bool | None = None) -> bool:
+    """The time the box was off, taken off the actions that were running when it stopped; once in a boot, at the
+    first look at which the wall clock is set by a time source. True when the boot's downtime was settled (whether or
+    not anything was taken off).
+
+    At boot the actions are put back with the time they had left at the last look, and the wall clock is not
+    believed: a hardware clock that is ahead would end an isolation early, one that fell back to its build date
+    would give a negative time off. The first look that can be believed measures: the wall clock has moved
+    `now - carry.wall` since the last look of the boot before (which saw it set by a time source too, or there is
+    nothing to settle), and `mono - carry.mono` of that is time the ledger has counted in this boot already, so the
+    rest is time nothing counted. Each action the last look named, and still running, has that much less left; one
+    with nothing left is over and leaves the kernel's set. The boot's downtime is then done with, whatever it came to:
+    a figure of no more than SLACK seconds or below zero takes nothing off, and a second synchronised look, a reload
+    or a reconcile of the boot never takes it off again. Actions started in this boot are not in the record and are
+    never touched. A boot whose clock is never set by a time source takes nothing off, and the next boot settles only
+    the time between its own start and the last look of this one.
+
+    The kernel's sets are refilled from the ledger in the same transaction (`load`); when nft refuses, the ledger
+    keeps its record and the next look tries again. Never raises."""
+    try:
+        if not (_synced() if synced is None else synced):
+            return False
+        mono = _mono() if mono is None else mono
+        boot = _boot_id() if boot is None else boot
+        with _write_lock(conn):
+            tick = _tick(conn)
+            carry = tick.get("carry")
+            if not carry or not boot or carry["boot"] != boot or tick["boot"] != boot:
+                return False
+            down = (now - carry["wall"]) - (mono - carry["mono"])
+            adopt: dict[str, float] = {}
+            end: set[str] = set()
+            if down > SLACK:
+                left_of = _left_exact(conn, mono, boot)
+                ids = {_key(r): r["id"] for r in conn.execute("SELECT id, created_at FROM actions WHERE released_at IS NULL")}
+                for key in carry["keys"]:
+                    if ids.get(key) in left_of:
+                        left = left_of[ids[key]] - down
+                        (adopt.__setitem__(key, left) if left > 0 else end.add(key))
+            if not _note(conn, now, mono, boot, False, adopt, end, synced=True, settled=True):
+                raise sqlite3.OperationalError("the look was not written")
+            if adopt or end:
+                load(conn, run, now, mono=mono, boot=boot)
+            return True
+    except (sqlite3.Error, ActionError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def note_clock(conn: sqlite3.Connection, now: float, mono: float | None = None, boot: str | None = None) -> None:
+    """A look at the ledger: write down what each running action has left and which ones are over. Never raises:
+    a locked database only means the last look stays the newest."""
+    _note(conn, now, mono, boot, only_news=False)
+
+
+def _has_unnamed(conn: sqlite3.Connection, now: float) -> bool:
+    """Is a running action named by no look, and old enough for the kernel's set to hold it (`settle_unnamed` leaves
+    one that started within SLACK alone)? False when the ledger cannot be read."""
+    try:
+        tick = _tick(conn)
+        named = set(tick.get("left", {})) | set(tick.get("ended", ()))
+        return any(_key(r) not in named and not 0 <= now - r["created_at"] < SLACK for r in conn.execute(
+            "SELECT id, created_at FROM actions WHERE released_at IS NULL"))
+    except sqlite3.Error:
+        return False
+
+
+def look(conn: sqlite3.Connection, now: float | None = None, mono: float | None = None,
+         boot: str | None = None, run: Run | None = None, synced: bool | None = None) -> bool:
+    """The short look: what each running action has left, and which have ended, written down now. Run every minute
+    by `swirlgate-actions-look.timer` and once more when the box stops, so that a reboot, whose clock is not to be
+    believed, brings back at most what the last look saw running. Nothing is written while no action runs and
+    there is nothing new to say about the ended ones. True when a record was written.
+
+    `run`, when given, lets the look take the kernel's time for a running action no look names (a row written by a
+    version that kept no record, or whose record was lost) instead of leaving it showing its whole length until the
+    hourly check: the sets are read only then, so the normal minute costs no nft call. The same `run` lets the first
+    look of a boot at which the wall clock is set by a time source take the time the box was off from the actions
+    (`settle_downtime`); `synced` is that reading, taken now when None."""
+    now = time.time() if now is None else now
+    synced = _synced() if synced is None else synced
+    wrote = _note(conn, now, mono, boot, only_news=True, synced=synced)
+    _refresh_started(conn, mono, boot)
+    if run is not None and _has_unnamed(conn, now):
+        settle_unnamed(conn, run, now, mono, boot)
+    if run is not None and synced:
+        settle_downtime(conn, run, now, mono, boot, synced)
+    return wrote
+
+
+def look_after_load(conn: sqlite3.Connection, now: float | None = None, mono: float | None = None,
+                    boot: str | None = None) -> bool:
+    """The first look of a boot, made as soon as the sets are filled: until a look in this boot has been written, the
+    time each action has left is read as it was when the box stopped, so `action list` would show it frozen. Only when
+    every running action is named by the last look: a row no look names is judged by the kernel's set, which the hourly
+    check asks (`settle_unnamed`), and the timer's look does not name it either. True when a record was written."""
+    try:
+        tick = _tick(conn)
+        named = set(tick.get("left", {})) | set(tick.get("ended", ()))
+        if any(_key(r) not in named for r in conn.execute(
+                "SELECT created_at, id FROM actions WHERE released_at IS NULL")):
+            return False
+    except sqlite3.Error:
+        return False
+    return look(conn, now, mono, boot)
+
+
+def look_after_refill() -> bool:
+    """`look_after_load` for a caller that has just put the ledger into the sets by another road (the ruleset's
+    reload): opens the console database itself and never raises, as the ledger may be absent or busy. True when a
+    record was written."""
+    from swirlgate import db
+    if not (db.state_dir() / "swirlgate.db").exists():
+        return False
+    try:
+        conn = db.connect(timeout=LOOK_WAIT_S)
+        try:
+            return look_after_load(conn)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def load_script(conn: sqlite3.Connection, now: float, bridged: bool = False, netdev: bool = False, *,
+                mono: float | None = None, boot: str | None = None) -> tuple[str, int]:
     """The transaction that refills the three sets (and, `bridged`/`netdev`, the bridge and netdev tables'
-    act_isolate) from the ledger, and how many actions it carries."""
+    act_isolate) from the ledger, and how many actions it carries. How long each has left comes from `remaining`,
+    not from the wall clock."""
     lines = [f"flush set {NFT_TABLE} {s}" for s in SETS]
     lines += [f"flush set {t} act_isolate" for t in mac_tables(bridged, netdev)[1:]]
     count = 0
-    for a in live(conn, now):
-        left = min(int(a.expires_at - now), MAX_MINUTES * 60)
+    left_of = remaining(conn, now, mono, boot)
+    tick = _tick(conn)
+    named = set(tick.get("left", {})) | set(tick.get("ended", ()))
+    for a in live_rows(conn, left_of):
+        left = left_of[a.id]
+        if f"{a.id}:{a.created_at}" not in named:
+            # No look names it, so its whole length is only a ceiling and the kernel's set (empty after a boot) cannot
+            # say better. Its own dates give a lower figure: what its end leaves on the wall clock, never more than
+            # its length (a date ahead of the clock) and nothing when the clock says it is over. An over-long
+            # isolation of a person's device is a harm too; the next look takes the kernel's time from there.
+            left = min(left, max(0, int(a.expires_at - now)))
         if left < MIN_LEFT:
             continue
         try:
@@ -640,17 +1272,50 @@ def load_script(conn: sqlite3.Connection, now: float, bridged: bool = False, net
     return "\n".join(lines) + "\n", count
 
 
+def live_rows(conn: sqlite3.Connection, left_of: dict[int, int]) -> list[Action]:
+    return [_row(r) for r in conn.execute("SELECT * FROM actions WHERE released_at IS NULL ORDER BY id")
+            if r["id"] in left_of]
+
+
+PROTECTED_NOTE = "[actions] protected"      # the ledger's "released by" for an action ended because its target is protected now
+
+
+def release_protected(conn: sqlite3.Connection, cfg: config.Config, run: Run = nft_run, now: float | None = None,
+                      root: Path = Path("/")) -> list[Action]:
+    """An action that is running although its target is in `[actions] protected` now (the entry was added after the
+    action started) is released, with a note in the ledger, before the ledger is put back into the sets: a device
+    the owner has since protected must not stay cut off until the time is up. Only what is shown to be protected goes
+    (a device whose address is not known right now stays isolated). Returns what was released."""
+    now = time.time() if now is None else now
+    out = []
+    for a in live_rows(conn, remaining(conn, now)):
+        try:
+            _refuse_protected(a.kind, a.target, cfg, root, run, known_only=True)
+        except (ActionError, ValueError):
+            try:
+                out.append(release(conn, a.id, actor=PROTECTED_NOTE, run=run, now=now))
+            except ActionError:
+                continue                    # nft refused: the row stays, the next look tries again
+    return out
+
+
 def load(conn: sqlite3.Connection, run: Run = nft_run, now: float | None = None,
-         bridged: bool | None = None, netdev: bool | None = None) -> int:
+         bridged: bool | None = None, netdev: bool | None = None, *, mono: float | None = None,
+         boot: str | None = None) -> int:
     """Put every live action back with its remaining time (one transaction, sets flushed first; an isolate
     into every table the ruleset has: inet, bridge, netdev)."""
-    script, count = load_script(conn, time.time() if now is None else now, _bridged(bridged), _netdev(netdev))
-    _nft(run, script)
+    # The write lock is held from the reading to the end of the nft call: an add that commits a row meanwhile waits,
+    # so the flush in the script cannot take out the element of an action the script was not made from.
+    with _write_lock(conn):
+        script, count = load_script(conn, time.time() if now is None else now, _bridged(bridged), _netdev(netdev),
+                                    mono=mono, boot=boot)
+        _nft(run, script)
     return count
 
 
 LEDGER_TRIES = 3                # a ledger that cannot be read is tried again, bounded
 LEDGER_WAIT_S = 4               # sqlite's busy wait per try (3 tries + 2 pauses: about 14 s at most)
+LOOK_WAIT_S = 5                 # sqlite's busy wait for the short look and the one at shutdown
 SLACK = 5                       # seconds: an action that starts or ends this close to a look is not "out of step"
 
 
@@ -761,13 +1426,24 @@ def drift(conn: sqlite3.Connection, run: Run = nft_run, now: float | None = None
         return None
     want: dict[tuple[str, str], Action] = {}
     allowed: set[tuple[str, str]] = set()
-    for a in live(conn, now):
+    left_of = remaining(conn, now)
+    seen = _tick(conn).get("left", {})
+    for a in live_rows(conn, left_of):
         try:
             key = _element(a.kind, a.target)
         except ActionError:
             continue
         allowed.add(key)
-        if a.expires_at - now > MIN_LEFT + SLACK and a.created_at <= now - SLACK:
+        # A young action may not be in the kernel's set yet. Its age is what it has used of its time (its length
+        # less what it has left), not the wall clock's reading of its start: that clock may be anywhere. That age
+        # is only known for an action a look has recorded; for one the record does not name (it was lost, cut off
+        # or is another's) the "left" is the whole length whatever its age, so the action counts as young only
+        # when the wall clock itself says it started a moment ago.
+        if f"{a.id}:{a.created_at}" in seen:
+            young = (a.expires_at - a.created_at) - left_of[a.id] < SLACK
+        else:
+            young = 0 <= now - a.created_at < SLACK
+        if left_of[a.id] > MIN_LEFT + SLACK and not young:
             want[key] = a
     for r in conn.execute("SELECT * FROM actions WHERE (released_at IS NOT NULL AND released_at >= ?) "
                           "OR (expires_at <= ? AND expires_at >= ?)", (int(now - 30), int(now), int(now - 30))):
@@ -783,6 +1459,16 @@ def drift(conn: sqlite3.Connection, run: Run = nft_run, now: float | None = None
     return out
 
 
+def _release_protected_now(conn: sqlite3.Connection, run: Run, now: float | None) -> None:
+    """`release_protected` against the confirmed config, when it can be read; never raises."""
+    try:
+        from swirlgate import apply
+        cfg = apply._running_config(apply.Paths())
+        release_protected(conn, cfg, run, now)
+    except Exception:                       # noqa: BLE001 — no config to judge by: nothing is released
+        pass
+
+
 def reconcile(run: Run = nft_run, now: float | None = None) -> list[str]:
     """For the hourly watch (root): when the ledger can be read and the sets differ from it, load the
     ledger into them (one transaction). Returns what differed ([] when nothing was done). Never raises: what it
@@ -795,8 +1481,11 @@ def reconcile(run: Run = nft_run, now: float | None = None) -> list[str]:
     except sqlite3.Error:
         return []
     try:
+        note_clock(conn, time.time() if now is None else now)       # the hourly watch's look at the ledger
         if "set act_isolate {" not in RENDERED.read_text():
             return []
+        _release_protected_now(conn, run, now)
+        settle_unnamed(conn, run, now)          # what no look named is judged by the kernel before the two are compared
         odd = drift(conn, run, now)
         if not odd:
             return []
@@ -810,15 +1499,30 @@ def reconcile(run: Run = nft_run, now: float | None = None) -> list[str]:
 
 def main(argv: list[str] | None = None, run: Run = nft_run) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv != ["load"]:
-        print("usage: python3 -m swirlgate.actions load", file=sys.stderr)
+    if argv not in (["load"], ["look"]):
+        print("usage: python3 -m swirlgate.actions load | look", file=sys.stderr)
         return 2
     from swirlgate import db
+    if argv == ["look"]:
+        # Never fails and never waits long: it runs while the box stops.
+        if not (db.state_dir() / "swirlgate.db").exists():
+            return 0
+        try:
+            conn = db.connect(timeout=LOOK_WAIT_S)
+            try:
+                look(conn, run=run)
+            finally:
+                conn.close()
+        except sqlite3.Error as e:
+            print(f"swirlgate actions: the look at the ledger was not made ({str(e)[-160:]})", file=sys.stderr)
+        return 0
     if not RENDERED.exists() or not (db.state_dir() / "swirlgate.db").exists():
         return 0                            # no ruleset, or no console database yet: nothing to put back
     conn = db.connect()
     try:
+        _release_protected_now(conn, run, None)
         load(conn, run)
+        look_after_load(conn)
     except (ActionError, sqlite3.Error, OSError, subprocess.SubprocessError) as e:
         print(str(e)[-400:], file=sys.stderr)
         return 1

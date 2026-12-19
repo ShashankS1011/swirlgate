@@ -18,10 +18,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from swirlgate import apply
 from swirlgate.config import Ipv6, Network, Zone
 from swirlgate.web.app import FAIL_LIMIT
 from tests.ssh_test_keys import ED
-from tests.web_util import PASSWORD, csrf_of, env, viewer  # noqa: F401
+from tests.web_util import PASSWORD, csrf_of, env, viewer, was  # noqa: F401
 
 ROOT = Path(__file__).resolve().parent.parent
 MSGFMT = ROOT / "tools" / "msgfmt.py"
@@ -473,6 +474,19 @@ def _pending_shapes(client, priv):
     return texts
 
 
+def _pending_blocked_shapes(client, priv):
+    """The Pending page for a change on trial that cannot be confirmed, and for one that nothing will roll back."""
+    before = dict(priv.state)
+    priv.state = {"state": "pending", "deadline": 10 ** 10, "started": 1, "unsettled": {"why": "x", "at": 1}}
+    texts = [client.get("/changes/pending").text]
+    priv.state = {"state": "pending", "deadline": 10 ** 10, "started": 1, "no_timer": "x"}
+    texts.append(client.get("/changes/pending").text)
+    priv.state = {"state": "pending", "deadline": 10 ** 10, "started": 1, "unsettled": {"why": "x", "at": 1, "repair": True}}
+    texts.append(client.get("/changes/pending").text)
+    priv.state = before
+    return texts
+
+
 def _history_pages(client, tmp_path):
     """The History page with two confirmed versions in it, and with none; then each of
     those two versions' own page — one differs from the running config, one is identical to it (so
@@ -504,7 +518,15 @@ def _brain_pages(client, csrf, stage, priv, running):
             'address = "100.64.0.2/30"\ngateway = "100.64.0.1"\nzone = "wan"\n')
     texts = []
     with mock.patch.object(notify, "emit", lambda *a, **k: True):     # nothing may reach a real spool
-        return _brain_texts(client, csrf, priv, running, texts, bare, spare, link)
+        texts = _brain_texts(client, csrf, priv, running, texts, bare, spare, link)
+    from swirlgate import config
+    from tests.conftest import EXAMPLE
+    from tests.test_brain import GRANTS
+    running.write_text(EXAMPLE.read_text() + link + GRANTS)        # the thresholds staged apart from the running ones
+    staged = stage.load()[0]
+    staged.brain.thresholds = config.BrainThresholds(scan_ports=100)
+    stage.save(staged)
+    return [*texts, client.get("/brain").text]
 
 
 def _brain_model_texts(client, csrf, priv, running, link):
@@ -521,6 +543,7 @@ def _brain_model_texts(client, csrf, priv, running, link):
     texts.append(post("/brain/model/key", key="x").text)             # not applied: no key yet
     texts.append(post("/brain/model", **{**local, "url": "http://192.168.50.20:8080/v1"}).text)   # on your network
     texts.append(post("/brain/model", **hosted).text)                # the confirmation, with no grants
+    texts.append(post("/brain/model", **hosted, key="k").text)       # the confirmation that asks for the key again
     post("/brain/grants", may_enter="defense", defense_minutes="60", g_management_health="on")
     texts.append(post("/brain/model", **hosted).text)                # the confirmation, a lan link
     texts.append(post("/brain/model", **hosted, confirm="on").text)  # staged, outside the network
@@ -663,6 +686,7 @@ def _page_texts(client, csrf, stage, priv, running, tmp_path):
     texts += _wizard_pages(client, csrf)
     texts += _changes_shapes(client, stage, priv)
     texts += _pending_shapes(client, priv)
+    texts += _pending_blocked_shapes(client, priv)
     texts += _history_pages(client, tmp_path)
     texts += _firewall_pages(client, csrf, stage)
     texts += _rule_pages(client, stage)
@@ -700,7 +724,159 @@ def _page_texts(client, csrf, stage, priv, running, tmp_path):
     texts += _notify_pages(client, stage, priv)
     texts += _certificate_pages(client, csrf, stage, priv)
     texts += _actions_pages(client, csrf, tmp_path)
+    texts += _edit_pages(client, csrf, stage, priv)       # the forms that open a record
+    texts += _tr_coverage_pages(client, csrf, stage, priv, running)
     texts += _audit_pages(client, stage)      # last: it empties the audit table
+    return texts
+
+
+def _tr_coverage_pages(client, csrf, stage, priv, running):
+    """Pages in the shapes that print what the other helpers do not reach: the Ports page with no port
+    configured and one without a link, the CrowdSec page in each of its states (an admin's and a
+    viewer's), and the refusals the forms hand back for an empty or a wrong field."""
+    from fastapi.testclient import TestClient
+    texts = []
+    post = lambda path, **kw: texts.append(client.post(path, data={"csrf": csrf, **kw}).text)
+    # Ports: the table, a box with no port at all, the VLAN form refusing a non-number
+    texts.append(client.get("/ports").text)
+    saved = stage.text()
+    cfg, _ = stage.load()
+    cfg.ports, cfg.vlans, cfg.networks = [], [], []
+    stage.save(cfg)
+    texts.append(client.get("/ports").text)
+    stage.write_text(saved)
+    post("/ports/vlans/add", name="guest", port="lan1", id="abc")
+    # CrowdSec: the section off, on with the Central API off, on with no zone and no network, the Console
+    # not told apart and not enrolled, a key left empty; then the same page as a viewer reads it
+    viewer = TestClient(client.app, base_url=str(client.base_url))
+    client.post("/users", data={"csrf": csrf, "username": "cv", "password": PASSWORD, "role": "viewer"})
+    viewer.post("/login", data={"username": "cv", "password": PASSWORD})
+    viewer.post("/account/language", data={"csrf": csrf_of(viewer), "language": "tr"})
+    priv.installed.add("crowdsec")
+    cfg, _ = stage.load()
+    cfg.extra.pop("crowdsec", None)
+    stage.save(cfg)
+    texts += [client.get("/crowdsec").text, viewer.get("/crowdsec").text]
+    cfg.extra["crowdsec"] = {"community": "off", "ban": "4h", "sources": ["sshd"], "outbound": True,
+                             "portscan": []}
+    stage.save(cfg)
+    texts += [client.get("/crowdsec").text, viewer.get("/crowdsec").text]
+    ok = priv.cs
+    priv.cs = dict(ok, running=True, errors=[], capi={})
+    cfg.extra["crowdsec"] = {"community": "off", "ban": "4h", "sources": ["sshd"]}
+    stage.save(cfg)
+    texts.append(client.get("/crowdsec").text)
+    cfg.extra["crowdsec"] = {"community": "share", "ban": "4h", "sources": ["sshd"]}
+    stage.save(cfg)
+    priv.cs = dict(ok, running=True, errors=[], lists=[{"name": "community", "count": 7, "last": 1764300000}],
+                   capi={"state": "ok", "detail": "", "enrolled": False}, bans=[], alerts=[], sources=[],
+                   bouncers=[])
+    texts.append(client.get("/crowdsec").text)
+    priv.cs = dict(priv.cs, capi={"state": "ok", "detail": "", "enrolled": None})
+    texts.append(client.get("/crowdsec").text)
+    priv.cs = ok
+    cfg.zones, cfg.networks = [], []
+    stage.save(cfg)
+    texts.append(client.get("/crowdsec").text)
+    stage.write_text(saved)
+    post("/crowdsec/enroll", key="")
+    # forms that come back with a sentence
+    post("/firewall/actions/add", kind="", target="", minutes="5")
+    post("/firewall/actions/add", kind="block_ip", target="192.0.2.9", minutes="0")
+    post("/firewall/actions/protected", protected="\n".join(f"10.0.{n}.1" for n in range(65)))
+    post("/adblock/feeds/add", name="", url="", preset="")
+    post("/adblock/feeds/add", name="", url="https://lists.example/a.txt", preset="hagezi-multi")
+    post("/adblock/policy/add", name="kids")
+    post("/backup", enabled="on", dir="/srv/b", keep="many")
+    post("/firewall/countries", countries="", direction="in", every="7d")
+    post("/dns/doh/add", name="", url="", ip="", preset="")
+    post("/dns/doh/add", name="", url="https://dns.example.org/dns-query", ip="192.0.2.53", preset="quad9")
+    post("/networks/add", name="pw", zone="home", proto="dhcp", ports=["lan6"], password="secret-pass")
+    post("/notifications/add", name="", kind="webhook", url="https://example.net/hook")
+    post("/notifications/add", name="mine", kind="webhook", url="https://example.net/hook", min_severity="info",
+         events=["system"], enabled="on")
+    post("/notifications/mine/secret", secret="")
+    post("/brain/model/key", key="k")
+    post("/certificate/settings", tls="self-signed", name="", token="abc")
+    texts.append(client.get("/history/nosuchversion").text)
+    # Brain: a direct link whose update proxy waits for squid, one with a name opted in to resolve inside,
+    # and a box with a free port that has no link yet
+    from tests.ai_switch import SQUID
+    golden = (ROOT / "tests" / "golden" / "brain" / "swirlgate.toml").read_text().replace(
+        'address = "198.51.100.2"\n', 'address = "198.51.100.2"\nupdates = true\n')
+    running_was, squid_was = running.read_text(), SQUID.on
+    SQUID.on = False
+    stage.write_text(golden)
+    texts.append(client.get("/brain").text)
+    running.write_text(golden.replace('updates = true\n', 'updates = true\nupdate_hosts = ["apt.example.org"]\n'
+                                      'update_inside_hosts = ["apt.example.org"]\n'))
+    texts.append(client.get("/brain").text)
+    from tests.conftest import EXAMPLE
+    running.write_text(EXAMPLE.read_text() + '\n[[port]]\nname = "usb0"\nmac = "02:00:00:00:00:99"\n')
+    stage.write_text(running.read_text())
+    texts.append(client.get("/brain").text)           # no link yet, a free port, squid not on the box
+    SQUID.on = squid_was
+    running.write_text(running_was)
+    stage.write_text(saved)
+    return texts
+
+
+def _edit_pages(client, csrf, stage, priv):
+    """The pages that edit a record in place, in the shapes that print their sentences: each record's own
+    form filled in, a refused save that keeps the typed values, a save from a form that is out of date, and
+    a record that is not there any more. The staged copy is put back afterwards."""
+    from tests.test_web_edit_in_place import was_of
+    staged = stage.text()
+    had_staged = stage.staged_path.exists()
+    texts = []
+    rule = {"name": "home-to-web", "src": "home", "dest": "srv", "proto": "tcp", "dest_ip": "192.168.50.6",
+            "dest_port": "80,443", "target": "accept"}
+    texts.append(client.get("/firewall/rules?edit=home-to-web").text)
+    texts.append(client.post("/firewall/rules/home-to-web/edit", data={            # refused, typed value kept
+        "csrf": csrf, "was": was_of(client, "/firewall/rules?edit=home-to-web"), **rule,
+        "dest_port": "22 } accept"}).text)
+    texts.append(client.post("/firewall/rules/home-to-web/edit", data={            # a form that is out of date
+        "csrf": csrf, "was": "0" * 16, **rule}).text)
+    texts.append(client.get("/firewall/rules?edit=nothing-here").text)             # not there any more
+    client.post("/firewall/redirects/add", data={"csrf": csrf, "name": "web-tls", "src": "wan", "proto": "tcp",
+                                                 "src_dport": "8443", "dest_ip": "192.168.50.6", "dest_port": "443"})
+    texts.append(client.get("/firewall/redirects?edit=web-tls").text)
+    texts.append(client.get("/firewall/redirects?edit=nothing-here").text)
+    from tests.test_web_edit_in_place import peer_edit, wg_edit
+    before_wg = dict(priv.wg)
+    post = lambda url, **kw: client.post(url, data={"csrf": csrf, **kw})
+    post("/wireguard/add", name="wg0", address="10.13.14.1/24", zone="lab", listen_port="51820")
+    post("/wireguard/wg0/peers/add", peer="phone", public_key="A" * 42 + "E=", allowed_ips="10.13.14.2/32")
+    post("/wireguard/wg0/peers/add", peer="laptop", public_key="B" * 42 + "E=", allowed_ips="10.13.14.3/32",
+         preshared_key="on")
+    texts.append(client.get("/wireguard?edit=wg0").text)                           # an interface's form
+    texts.append(client.get("/wireguard?edit=wg0&peer=phone").text)                # a peer without a key
+    texts.append(client.get("/wireguard?edit=wg0&peer=laptop").text)               # a peer with one
+    texts.append(peer_edit(client, csrf, "laptop", **{"peer": "notebook"}).text)   # its rename, refused
+    texts.append(wg_edit(client, csrf, was="0" * 16).text)                         # out of date
+    texts.append(client.get("/wireguard?edit=wg9").text)                           # not there
+    priv.wg = before_wg
+    from tests.test_web_edit_in_place import TUNNEL, host_edit, tunnel_edit
+    from swirlgate.modules import ipsec as ipsec_module
+    swanctl_on_the_box = ipsec_module.installed
+    ipsec_module.installed = lambda: True
+    priv.installed.add("ipsec")
+    post("/ipsec/add", name="office", **TUNNEL)
+    texts.append(client.get("/ipsec?edit=office").text)                            # a tunnel's form
+    texts.append(tunnel_edit(client, csrf, local_subnets="10.0.0.0/8").text)       # refused, typed value kept
+    texts.append(tunnel_edit(client, csrf, was="0" * 16).text)                     # out of date
+    texts.append(client.get("/ipsec?edit=nothing").text)                           # not there
+    ipsec_module.installed = swanctl_on_the_box
+    priv.installed.discard("ipsec")
+    texts.append(client.get("/dhcp?edit=web").text)                                # a static lease's form
+    post("/dhcp/hosts/add", name="printer", mac="02:00:00:00:10:aa", ip="192.168.50.7")
+    texts.append(host_edit(client, csrf, "printer", name="web", mac="02:00:00:00:10:aa",
+                           ip="192.168.50.7").text)                                # its name taken
+    texts.append(client.get("/dhcp?edit=nothing").text)                            # not there
+    if had_staged:
+        stage.write_text(staged)
+    else:
+        stage.discard()
     return texts
 
 
@@ -995,10 +1171,64 @@ def _applying_texts(client, csrf, stage, priv, tmp_path) -> str:
                              ("restart", "swirlgate-zeek.service"), ("restart", "")):
             prog.write_text(f'{{"step": "{step}", "detail": "{detail}"}}')
             out += client.get("/changes/applying").text
+        before = dict(priv.state)
+        priv.state = {"state": "pending", "deadline": 10 ** 10, "started": 1}      # a rollback at work
+        prog.write_text('{"step": "rollback", "detail": ""}')
+        out += client.get("/changes/pending").text
+        prog.write_text('{"step": "restart", "detail": ""}')       # as the loop left it
+        priv.state = before
         return out
     finally:
         priv.apply_gate.set()
         web_app.APPLY_WAIT = old_wait
+
+
+def _unmatched_texts(client, csrf, stage, priv) -> str:
+    """An Apply refused because no port of the configuration is a NIC of this machine (with the machine's cards, and
+    with none), and the confirm page of an apply that went on with a port missing."""
+    out = ""
+    nic = {"nic": "enp1s0", "mac": "02:00:00:bb:00:09", "link": "1000 Mb/s", "driver": "igc"}
+    try:
+        cfg, _ = stage.load()
+        cfg.system.hostname = "mine"
+        stage.save(cfg)
+        for nics in ([nic], []):
+            priv.apply_answer = (2, {"error": "x", "unmatched": {"ports": [{"name": "lan1", "mac": "02:00:00:00:00:01"}],
+                                                                "nics": nics}})
+            out += client.post("/changes/apply", data={"csrf": csrf}).text
+        priv.state = {"state": "pending", "deadline": 10 ** 10, "started": 1,
+                      "ports_missing": [{"name": "spare", "mac": "02:00:00:00:00:02"}]}
+        out += client.get("/changes/pending").text
+    finally:
+        priv.apply_answer = None
+        priv.state = {"state": "idle"}
+        stage.discard()
+    return out
+
+
+def _moved_texts(client, csrf, stage, running) -> str:
+    """The Changes page when the running config changed under the staged copy: the notice, the refused Apply
+    and the refused carry-over."""
+    before = running.read_text()
+    out = ""
+    try:
+        cfg, _ = stage.load()
+        cfg.system.hostname = "mine"
+        stage.save(cfg)
+        running.write_text(before.replace('hostname = "', 'hostname = "other-', 1) if 'hostname = "' in before
+                           else '[system]\nhostname = "other"\n' + before)
+        out += client.get("/changes").text
+        out += client.post("/changes/apply", data={"csrf": csrf}).text
+        out += client.post("/changes/rebase", data={"csrf": csrf}).text
+        stage.priv.sweep_fails = True                    # the discard that could not clean up the secrets
+        out += client.post("/changes/discard", data={"csrf": csrf}).text
+        stage.priv.sweep_fails, stage.priv.sweep_removes = False, True       # one that cleaned up a stored secret
+        out += client.post("/changes/discard", data={"csrf": csrf}).text
+    finally:
+        stage.priv.sweep_fails = stage.priv.sweep_removes = False
+        stage.discard()
+        running.write_text(before)
+    return out
 
 
 def _inspection_texts(client, running, tmp_path) -> str:
@@ -1056,6 +1286,19 @@ def _suricata_rules_texts(client, csrf, priv, running, tmp_path) -> str:
     out += client.post("/suricata", data={"csrf": csrf, "enabled": "on", "networks": ["home"], "mode": "x"}).text
     client.post("/suricata", data={"csrf": csrf, "enabled": "on", "networks": ["home"], "mode": "ips"})
     out += client.get("/suricata").text
+    # the packets in the path: with an interval and after a restart
+    import time
+    inline = {"at": int(time.time()), "uptime_s": 900, "accepted": 5000, "blocked": 30, "rejected": 0, "replaced": 0,
+              "rule_blocked": 1, "restarted": True, "interval_s": 60, "interval_rule_blocked": 0,
+              "interval": {"accepted": 900, "blocked": 4, "rejected": 0, "replaced": 0}}
+    s.write_text(json.dumps({"suricata": {"running": True, "by_rule": rules, "inline": inline}}))
+    out += client.get("/suricata").text
+    # the same numbers with Suricata's reasons: the table of why packets were dropped
+    why = {"rules": 1, "flow_drop": 3}
+    s.write_text(json.dumps({"suricata": {"running": True, "by_rule": rules, "inline": {
+        **inline, "drop_reasons": why, "interval_drop_reasons": why}}}))
+    out += client.get("/suricata").text
+    s.write_text(json.dumps({"suricata": {"running": True, "by_rule": rules}}))
     client.post("/suricata", data={"csrf": csrf, "enabled": "on", "networks": ["home"], "mode": "ids"})
     client.post("/suricata/rules/drop", data={"csrf": csrf, "sid": "2"})
     out += client.get("/suricata").text
@@ -1095,7 +1338,7 @@ def _suricata_rules_texts(client, csrf, priv, running, tmp_path) -> str:
     return out
 
 
-def test_every_msgid_in_the_tr_catalog_is_used(env, tmp_path):
+def test_every_msgid_in_the_tr_catalog_is_used(env, tmp_path, monkeypatch):
     """Each msgid must be something the console actually prints, or it does not belong in the file.
 
     The English pages say the msgids themselves (no catalog), so the pages fetched with every
@@ -1111,6 +1354,14 @@ def test_every_msgid_in_the_tr_catalog_is_used(env, tmp_path):
     pages += client.get("/").text                    # the disk-writes card's other mode
     pages += client.get("/?refresh=0").text          # auto-refresh stopped: the link to start it
     pages += _applying_texts(client, csrf, stage, priv, tmp_path)
+    pages += _moved_texts(client, csrf, stage, running)
+    was, priv.state = priv.state, {"state": "idle"}
+    pages += client.post("/changes/rollback", data={"csrf": csrf}).text      # the button with no change on trial
+    priv.state = was
+    priv.confirm_refused = apply.NOT_CONFIRMABLE                         # a restart's trial, which no confirm keeps
+    pages += client.post("/changes/confirm", data={"csrf": csrf}).text
+    priv.confirm_refused = None
+    pages += _unmatched_texts(client, csrf, stage, priv)
     pages += _inspection_texts(client, running, tmp_path)
     pages += _suricata_rules_texts(client, csrf, priv, running, tmp_path)
     # Status → Logs: the form, a cut table, a missing previous boot, the uplink note
@@ -1120,6 +1371,35 @@ def test_every_msgid_in_the_tr_catalog_is_used(env, tmp_path):
     pages += client.get("/logs?boot=-1").text + client.get("/logs?boot=-2").text
     priv.journal_entries = []
     pages += client.get("/logs").text
+    state = tmp_path / "var/lib/swirlgate/state.json"          # the banner of a box that started on an earlier config
+    for rec in ({"used": "20251201-100000.toml", "why": "x"}, {"used": None, "why": "x"},
+                {"used": None, "why": "x", "lifeline": {"source": "swirlgate.toml", "where": "m0 at 192.0.2.1/24"}}):
+        state.write_text(json.dumps({"state": "idle", "boot_fallback": rec}))
+        pages += client.get("/").text
+    state.write_text(json.dumps({"state": "idle", "config_refused": {"problems": ["x"], "fix": "y"}}))
+    pages += client.get("/").text
+    state.unlink()
+    for name in ("openvpn", "ipsec", "suricata", "zeek", "crowdsec", "ai"):     # the question for each add-on
+        priv.installed.add(name)
+        pages += client.post(f"/addons/{name}/remove", data={"csrf": csrf, "delete_data": "1"}).text
+    priv.data_left = [{"path": "/opt/zeek/logs", "why": "is a mount point: left alone"},
+                      {"path": "/etc/crowdsec", "why": "is a symbolic link: left alone"},
+                      {"path": "/etc/openvpn", "why": "a directory above it is a symbolic link: left alone"}]
+    priv.data_paths = ["/etc/openvpn"]
+    pages += client.post("/addons/openvpn/remove-data", data={"csrf": csrf}).text
+    priv.data_paths, priv.data_left, priv.data_audit_fail = [], [], True
+    pages += client.post("/addons/zeek/remove-data", data={"csrf": csrf}).text
+    pages += client.post("/addons/zeek/remove", data={"csrf": csrf, "delete_data": "1"}).text
+    original = type(priv).__call__                         # a removal that leaves data on the box
+    monkeypatch.setattr(type(priv), "__call__", lambda self, verb, *a, input=None: (
+        (0, {"name": "crowdsec", "installed": False, "kept": ["/etc/crowdsec"]}) if verb == "addon-remove"
+        else original(self, verb, *a, input=input)))
+    pages += client.post("/addons/crowdsec/remove", data={"csrf": csrf}).text
+    priv.doctor = {"checks": [{"name": "sudo", "level": "warn", "detail": "passwordless sudo: 90-dev: dev", "fix": "x",
+                               "key": "k1", "accepted": {"by": "admin", "at": 1790000000, "reason": "dev box"}},
+                              {"name": "listen", "level": "warn", "detail": "unexpected: tcp 0.0.0.0:8123 python3",
+                               "fix": "y", "key": "k2", "accepted": None}]}
+    pages += client.get("/security").text                # an accepted warning, and one that can be accepted
     missing = [m for m in _tr_entries() if m and not _msgid_shown(m, pages)]
     assert missing == []
 
@@ -1215,7 +1495,9 @@ def _unmarked_words(part: str, allowed: set[str]) -> set[str]:
     """Words of three characters or more that sit outside the pseudo-locale marks of one page part.
 
     A name with a digit or a dash in it is one word (lan1, br-srv), so those stay with the word."""
-    unmarked = re.sub(r"⟦[^⟧]*⟧", " ", part)          # everything that went through gettext
+    unmarked = part
+    while (inner := re.sub(r"⟦[^⟦⟧]*⟧", " ", unmarked)) != unmarked:    # everything that went through gettext,
+        unmarked = inner                                                  # a mark inside a mark included
     return set(re.findall(r"[A-Za-zÀ-ÿ][A-Za-z0-9À-ÿ]{2,}",
                           re.sub(r"<[^>]*>", " ", unmarked))) - allowed
 
@@ -1537,7 +1819,7 @@ def test_a_tr_user_reads_step_five_in_turkish(env, real_tr):
     stage.save(cfg)
     page = client.get("/welcome/5").text
     assert "Şu anda bu konsol <strong>lan6</strong> üzerinden cevap veriyor" in page
-    assert "ağı <code>mgmt</code> ve bölgesi <code>mgmt</code> içinde, adresini ağınızdan alarak" in page
+    assert "ağı <code>mgmt</code> ve zone'u <code>mgmt</code> içinde, adresini ağınızdan alarak" in page
     assert "Yönetimi yerel ağa taşı</label>" in page
     assert "yönetim portu <code>lan</code> ağına (lan3) katılır" in page
     assert "<h2>Bunu uyguladıktan sonra</h2>" in page
@@ -1666,6 +1948,19 @@ def test_a_tr_user_reads_the_pending_page_in_turkish(env, real_tr):
         assert english not in joined
 
 
+def test_a_tr_user_reads_the_pending_page_of_a_change_that_cannot_be_kept_in_turkish(env, real_tr):
+    client, csrf, stage, priv, _ = env
+    set_language(client, csrf, "tr")
+    restart, no_timer, undone = _pending_blocked_shapes(client, priv)
+    assert "Denemedeki değişiklik</h1>" in restart and "yeniden başlatma onu onaylamaz" in restart
+    assert "kendiliğinden geri alacak hiçbir şey kalmadı" in no_timer
+    assert "kutunun artık çalıştırmadığı" in undone
+    for page in (restart, no_timer, undone):
+        assert ">Şimdi geri al<" in page and ">Onayla<" not in page and "Bu değişiklik kalsın mı?" not in page
+    for english in ("Change on trial", "Nothing will roll this change back", "could not be put back", "does not confirm it"):
+        assert english not in "".join((restart, no_timer, undone))
+
+
 def test_the_pending_page_wraps_its_own_words(env, pseudo_tr):
     """The pseudo-locale check over the body of the Pending page, in each of its four shapes. The
     countdown figure and its unit, and the timestamp the rolled-back line passes as a placeholder,
@@ -1676,6 +1971,9 @@ def test_the_pending_page_wraps_its_own_words(env, pseudo_tr):
     for part in _pending_shapes(client, priv):
         body = part.split("<main>")[1].split("</main>")[0]
         body = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{2,4}", " ", body)   # the ts filter's stamp
+        assert _unmarked_words(body, allowed) == set(), body[:400]
+    for part in _pending_blocked_shapes(client, priv):
+        body = part.split("<main>")[1].split("</main>")[0]
         assert _unmarked_words(body, allowed) == set(), body[:400]
     pages = _pending_shapes(client, priv)
     assert "⟦Keep this change?⟧" in "".join(pages) and "⟦Confirm⟧" in "".join(pages)
@@ -1689,9 +1987,9 @@ def test_a_tr_user_reads_the_history_page_in_turkish(env, real_tr, tmp_path):
     empty_page, list_page = _history_pages(client, tmp_path)[:2]
 
     assert "<h1>Geçmiş</h1>" in list_page and "<h1>History</h1>" not in list_page
-    assert "Bir uygulamadan sonra onaylanmış her yapılandırma, yenisi üstte." in list_page
+    assert "Bir değişiklik sonrası onaylanmış her yapılandırma" in list_page
     assert "<th>Onaylanma</th>" in list_page and "<th>Confirmed</th>" not in list_page
-    assert ">görüntüle, çalışanla farkı<" in list_page
+    assert ">çalışan yapılandırma ile farkı görüntüle<" in list_page
     assert "view, diff to running" not in list_page
     assert "20251119-130000" in list_page                      # the name prints as it is
     assert "Henüz onaylanmış değişiklik yok." in empty_page
@@ -1720,14 +2018,14 @@ def test_a_tr_user_reads_one_confirmed_version_in_turkish(env, real_tr, tmp_path
     set_language(client, csrf, "tr")
     diff_page, same_page = _history_pages(client, tmp_path)[2:]
 
-    assert "<h1>Onaylanmış yapılandırma 20251119-120000</h1>" in diff_page
+    assert "<h1>Seçilen yapılandırma 20251119-120000</h1>" in diff_page
     assert "Confirmed config 20251119-120000" not in diff_page
     assert ">Tüm sürümler<" in diff_page and ">All versions<" not in diff_page
-    assert ">Hazırlanan yapılandırmaya kopyala<" in diff_page
-    assert "Bu yalnızca hazırlar: çalışan sistem" in diff_page
-    assert "<a href=\"/changes\">Değişiklikler</a> sayfasında uyguladığınızda değişir." in diff_page
-    assert "<h2>Kendi metni</h2>" in diff_page and "<h2>Its own text</h2>" not in diff_page
-    assert "Fark: çalışan → bu sürüm" in diff_page
+    assert ">Bu yapılandırmaya geri dön<" in diff_page
+    assert "Bu yapılandırma, <a href=\"/changes\">Değişiklikler</a> sayfasında uyguladığınızda geçerli olur" in diff_page
+    assert "<a href=\"/changes\">Değişiklikler</a> sayfasında uyguladığınızda geçerli olur." in diff_page
+    assert "<h2>Yapılandırma</h2>" in diff_page and "<h2>Its own text</h2>" not in diff_page
+    assert "Fark: çalışan yapılandırma ile seçili yapılandırma farkı" in diff_page
     assert "Diff: running → this version" not in diff_page
     assert "Çalışan yapılandırmanın aynısı." in same_page
     assert "Identical to the running config" not in same_page
@@ -1795,7 +2093,7 @@ def _networks_pages(client, csrf, stage, priv):
     texts.append(add(name="lab1", port="nosuchport"))                     # pick the port it lives on
     texts.append(add(name="lab1", proto="carrier"))                       # proto: one of ...
     texts.append(add(name="lab1", address=""))                            # a static network needs ...
-    texts.append(post("/networks/wan/edit", zone="wan", proto="pppoe", address="", gateway="",
+    texts.append(post("/networks/wan/edit", was=was(stage, "network", "wan"), zone="wan", proto="pppoe", address="", gateway="",
                       username="me@isp.example", mtu="abc"))              # MTU must be a whole number
     cfg, _ = stage.load()
     cfg.network("wan").proto, cfg.network("wan").username = "pppoe", "me@isp.example"
@@ -1830,7 +2128,7 @@ def test_a_tr_user_reads_backup_in_turkish(env, real_tr):
     page = client.get("/backup").text
     assert "<h1>Yedekleme</h1>" in page and "Gecelik yedek" in page and ">Kaydet<" in page.replace("Kaydet</button>", ">Kaydet<")
     assert "Every night at about" not in page and "Nightly backup" not in page
-    assert "Yedek indir" in page and "WireGuard özel anahtarları" in page and "Download a backup" not in page
+    assert "Hemen yedek oluştur ve indir" in page and "WireGuard anahtarları" in page and "Download a backup" not in page
     bad = client.post("/backup/download", data={"csrf": csrf, "password": "not it"}).text
     assert "Şifre yanlış." in bad and "Wrong password." not in bad
 
@@ -1856,12 +2154,12 @@ def test_a_tr_user_reads_the_networks_page_in_turkish(env, real_tr):
      up_page, off_page, not_applied, viewer_page, empty_page) = _networks_pages(client, csrf, stage, priv)
 
     assert "<h1>Ağlar</h1>" in table and "<h1>Networks</h1>" not in table
-    for header in ("Ağ", "Aygıt", "Portlar", "Bölge", "Adres", "Ağ geçidi"):
+    for header in ("Ağ", "Cihaz", "Portlar", "Zone", "Adres", "Ağ geçidi"):
         assert f"<th>{header}</th>" in table
     for english in ("<th>Device</th>", "<th>Gateway</th>", "No networks yet"):
         assert english not in table
     assert ">Sil<" in table and ">Kaydet<" in table
-    assert "wan ağının portları: lan1 — bunları" in table
+    assert "Portların ağlara atamalarını <a href=\"/ports\">Portlar</a> sayfasından" in table
     assert ">Ağ ekle<" in add_named and "bir port seçin" in add_named
     assert "ağa bir ad verin" in add_named and "give the network a name" not in add_named
     assert "bu ağın üzerinde duracağı portu seçin" in add_port
@@ -1962,16 +2260,16 @@ def test_a_tr_user_reads_the_ipv6_page_in_turkish(env, real_tr):
      viewer_ula, viewer_none, helper_down, empty_page) = _ipv6_pages(client, csrf, stage, priv)
 
     assert "<h1>IPv6</h1>" in all_off and "<h2>Ağlar</h2>" in all_off
-    for header in ("Ağ", "Aygıt", "Adres", "Sahte kaynak engelleme", "Şimdi"):
+    for header in ("Ağ", "Cihaz", "Adres", "Sahte kaynak engelleme", "Şimdi"):
         assert f"<th>{header}</th>" in all_off
     for english in ("<th>Anti-spoofing</th>", "<th>Now</th>", "Unique local prefix"):
         assert english not in all_off
     assert "Sahte kaynak engelleme" in all_off and "Şu an" in all_off
     assert "sahte kaynak engelleme" in staged and ">Kaydet<" in staged
-    assert "(üst hat)" in staged and "operatörden, /60 ister" in staged
+    assert "(uplink)" in staged and "operatörden, /60 ister" in staged
     assert "devredilen önekin bir /64'ü, alt ağ 3" in staged
     assert "2001:db8:0:40::1/64, fe80::1 üzerinden" in staged
-    assert "<h2>Benzersiz yerel önek</h2>" in staged and "Rastgele bir tane seçin (RFC 4193)" in staged
+    assert "<h2>Benzersiz yerel önek</h2>" in staged and "Öneki rastgele seçin (RFC 4193)" in staged
     assert "ipv6: şunlardan biri olmalı: off, dhcpv6, static, delegated" in bad_mode
     assert "static bir IPv6 ağ için address6 gerekir" in no_addr
     assert "pd_length tam sayı olmalı" in bad_pd and "subnet_id tam sayı olmalı" in bad_subnet
@@ -2040,7 +2338,7 @@ def test_a_tr_user_reads_the_sqm_page_in_turkish(env, real_tr):
 
     assert "<h1>SQM (akıllı kuyruklama)</h1>" in off_form
     assert "SQM (smart queueing)" not in off_form
-    assert "Üst hattı şekillendir" in off_form and ">Kaydet<" in off_form
+    assert "Uplink'i şekillendir" in off_form and ">Kaydet<" in off_form
     for label in ("İndirme, Mbit/s", "Yükleme, Mbit/s", "Ek yük, bayt"):
         assert label in off_form
     assert "cake hat yük altında akıcı tutar" in off_form and "hız testinin gösterdiğinin yaklaşık" in off_form
@@ -2353,10 +2651,10 @@ def test_a_tr_user_reads_the_wireguard_page_in_turkish(env, real_tr):
     assert "<th>Eş</th>" in peers and "<th>Genel anahtar</th>" in peers and "<th>Uç nokta</th>" in peers
     assert ">çalışmıyor<" in no_peer and "ilk uygulamada üretilir" in no_peer and "Eş yok." in no_peer
     assert ">çalışıyor<" in live and "Genel anahtar:" in live
-    assert "UDP 51820 üzerinden dinliyor" in live and "Yeni bir aygıt için yapılandırma" in live
+    assert "UDP 51820 üzerinden dinliyor" in live and "Yeni bir cihaz için yapılandırma" in live
     assert "yalnızca dışarı arar" in peers
     assert ">Eş ekle<" in peers and "Önceden paylaşılan anahtar" in peers
-    assert "Yeni arayüz" in no_zone and "New interface" not in no_zone and "bölgeye aittir" in no_zone
+    assert "Yeni arayüz" in no_zone and "New interface" not in no_zone and "zone'a aittir" in no_zone
     joined = empty + no_peer + peers + live + view + no_zone
     for english in ("No peers.", "Add peer", "Last handshake", "no listen port",
                     "made on the first apply", "Public key:"):
@@ -2446,18 +2744,18 @@ def test_a_tr_user_reads_the_openvpn_page_in_turkish(env, real_tr):
     assert "Önce <a href=\"/addons\">OpenVPN eklentisini kurun</a>" in not_installed
     assert "kurulduktan sonra ayarları burada görünür" in not_installed
     assert "port tam sayı olmalı" in port_refused and "whole number" not in port_refused
-    assert "Uzak aygıtlar için bir VPN sunucusu" in no_server
+    assert "uzak cihazlar için VPN sunucusu" in no_server
     assert "<summary>Sunucuyu aç</summary>" in no_server and ">Sunucuyu kapat<" not in no_server
-    assert "Kutu kendi sertifika otoritesine sahiptir" in no_server
+    assert "Kutu kendi sertifika otoritesidir" in no_server
     assert "önce sunucu ayarlarını kaydedin" in add_refused
     assert "save the server settings first" not in add_refused
     assert ">Sunucu:" in no_client and "bir sonraki uygulamada başlar" in no_client
-    assert "havuz <code>10.9.0.0/24</code> · bölge <strong>lab</strong>" in no_client
+    assert "havuz <code>10.9.0.0/24</code> · zone <strong>lab</strong>" in no_client
     for header in ("<th>Ad</th>", "<th>Sertifika</th>", "<th>Bağlı</th>", "<th>Nereden</th>",
                    "<th>Adres</th>", "<th>Trafik (alınan / gönderilen)</th>"):
         assert header in no_client
     assert "<h2>İstemciler</h2>" in no_client and "İstemci yok." in no_client
-    assert ">İstemci ekle<" in no_client and "Bir profil, her şeyi içinde barındıran tek bir" in no_client
+    assert ">İstemci ekle<" in no_client and "istemcinin özel anahtarını da içeren</strong> tek bir" in no_client
     assert "bir sonraki uygulamada üretilir" in one_client and "İstemci yok." not in one_client
     assert ">hayır<" in one_client and ">Kaldır<" in one_client and ">Profili indir<" not in one_client
     assert ">çalışıyor<" in live and "sunucu sertifikası bitiş: 2029-02-26" in live
@@ -2466,13 +2764,13 @@ def test_a_tr_user_reads_the_openvpn_page_in_turkish(env, real_tr):
     assert "tarihinden beri" in live and "198.51.100.7:51234" in live and "10.9.0.2" in live
     assert "Kaldırılanlar: old (iptal edildi), phone (bir sonraki değişiklik onaylandığında iptal edilir)" in live
     assert "<summary>Sunucu ayarlarını değiştir</summary>" in live and ">Sunucuyu kapat<" in live
-    for label in ("Bölge", "İstemci havuzu", "Protokol", "Port", "İstemciler için rotalar",
+    for label in ("Zone", "İstemci havuzu", "Protokol", "Port", "İstemciler için rotalar",
                   "Profillerin aradığı adres", "İstemciler DNS için bu kutuyu kullanır",
                   "Tüm istemci trafiğini bu kutu üzerinden geçir"):
         assert label in live
-    assert "VPN'e kendi bölgesini verin" in live and "üst hat bölgesine bir yönlendirmeye" in live
+    assert "VPN'e kendi zone'unu verin" in live and "uplink zone'una bir yönlendirme de gerekir" in live
     assert "vpn.example.org (isteğe bağlı)" in live
-    assert "Önce <a href=\"/firewall\">Güvenlik duvarı</a> sayfasında bir bölge ekleyin: sunucu bir bölgeye aittir." in no_zone
+    assert "Önce <a href=\"/firewall\">Firewall</a> sayfasında bir zone ekleyin: sunucu bir zone'a aittir." in no_zone
     assert "Add a zone on the" not in no_zone
     assert ">İstemci ekle<" not in view and ">Profili indir<" not in view and "İstemci yok." not in view
     joined = not_installed + no_server + add_refused + no_client + one_client + live + view + no_zone
@@ -2583,10 +2881,10 @@ def test_a_tr_user_reads_the_ipsec_page_in_turkish(env, real_tr):
     assert "strongSwan bir eklentidir ve bu kutuda henüz yok." in not_installed
     assert "Önce <a href=\"/addons\">IPsec eklentisini kurun</a>" in not_installed
     assert "kurulduktan sonra tünelleri burada görünür" in not_installed
-    assert "Başka bir ağ geçidine yönlendirilen tüneller" in no_tunnel
-    assert "Anahtarı olmayan bir tünel uygulamada atlanır" in no_tunnel
+    assert "Başka bir ağ geçidine kurulan tüneller" in no_tunnel
+    assert "Anahtarı olmayan tünel uygulamada atlanır" in no_tunnel
     assert ">Tüneller:" in no_tunnel and "bir sonraki uygulamada başlar" in no_tunnel
-    for header in ("<th>Ad</th>", "<th>Bölge</th>", "<th>Karşı uç</th>",
+    for header in ("<th>Ad</th>", "<th>Zone</th>", "<th>Karşı uç</th>",
                    "<th>Yerel → karşı alt ağlar</th>", "<th>Öneriler</th>", "<th>Arayan</th>",
                    "<th>Anahtar</th>", "<th>Durum</th>", "<th>Başlama</th>",
                    "<th>Trafik (alınan / gönderilen)</th>"):
@@ -2595,13 +2893,13 @@ def test_a_tr_user_reads_the_ipsec_page_in_turkish(env, real_tr):
     assert ">Tünel ekle<" in no_tunnel and "Bu kutu arar" in no_tunnel
     assert "isteğe bağlı; varsayılan: bu kutunun adresi" in no_tunnel
     assert "isteğe bağlı; varsayılan: karşı uç" in no_tunnel
-    assert "en fazla 10 karakter" in no_tunnel and "Tünele kendi bölgesini verin" in no_tunnel
+    assert "en fazla 10 karakter" in no_tunnel and "Tünele kendi zone'unu verin" in no_tunnel
     assert ">bu kutu<" in one_tunnel and ">yok<" in one_tunnel and ">tanımlı<" not in one_tunnel
     assert ">kapalı<" in one_tunnel and ">Anahtarı tanımla<" in one_tunnel and ">Üret<" in one_tunnel
     assert "önceden paylaşılan anahtar" in one_tunnel and "Karşı uç: office" in one_tunnel
     assert "iki yarısı yer değiştirmiş olarak aynı biçim" in one_tunnel
     assert "ipsec-psk office-peer" in one_tunnel
-    assert "Burada tanımlanan ya da üretilen anahtar hemen saklanır" in one_tunnel
+    assert "Burada yazılan ya da üretilen anahtar hemen saklanır" in one_tunnel
     assert ">karşı uç<" in two and "compatible" in two and "gw.example.org" in two
     assert "strongSwan çalışıyor" in live and ">çalışıyor<" in live and ">bağlanıyor<" in live
     assert "2.0 KiB / 4.0 KiB" in live and ">tanımlı<" in live
@@ -2615,7 +2913,7 @@ def test_a_tr_user_reads_the_ipsec_page_in_turkish(env, real_tr):
     assert "root yardımcısı anahtarı saklamadı" in silent_helper
     assert "the root helper did not store the key" not in silent_helper
     assert ">Anahtarı tanımla<" not in view and ">Üret<" not in view and "Tünel yok." not in view
-    assert "Önce <a href=\"/firewall\">Güvenlik duvarı</a> sayfasında bir bölge ekleyin: her tünel bir bölgeye aittir." in no_zone
+    assert "Önce <a href=\"/firewall\">Firewall</a> sayfasında bir zone ekleyin: her tünel bir zone'a aittir." in no_zone
     assert "a tunnel belongs to one" not in no_zone
     joined = (not_installed + no_tunnel + one_tunnel + two + live + not_running + helper_line
               + page_line + shown_key + empty_key + silent_helper + view + no_zone)
@@ -2759,7 +3057,7 @@ def test_the_zones_page_says_no_zones_in_turkish(env, real_tr):
     staged = stage.text()
     stage.write_text('[system]\nhostname = "gw-test"\n')
     page = client.get("/firewall").text
-    assert page.count("Henüz bölge yok.") == 2
+    assert page.count("Henüz zone yok.") == 2
     assert "No zones yet." not in page
     stage.write_text(staged)
 
@@ -2772,15 +3070,109 @@ def test_a_tr_user_reads_the_rules_page_in_turkish(env, real_tr):
     page = client.get("/firewall/rules").text
     assert "<h1>Kurallar</h1>" in page and "<title>Kurallar · swirlgate</title>" in page
     assert "<th>Kaynak</th>" in page and "<th>Saat aralığı</th>" in page and "<th>Eylem</th>" in page
-    assert "<label>Kaynak bölge" in page and "<label>Bitiş saati" in page
+    assert "<label>Kaynak zone" in page and "<label>Bitiş saati" in page
     assert '<span class="days">Günler' in page
     assert ">Kural ekle<" in page and ">Sil<" in page
     assert "her zaman" in page and ">bu kutu<" in page and "— bu kutu —" in page
-    assert "Bir kural, bölgenin iletim politikasından önce denenir" in page
+    assert "Kurallar, zone'un yönlendirme politikasından önce denenir" in page
     assert "Gece yarısını aşan bir aralık" in page
+    assert 'value="mon">Pzt</label>' in page and 'value="sun">Paz</label>' in page
     for english in ("<th>Source</th>", "Time window", "Add a rule", "Source zone", "Days",
                     "always", "this box", "A rule is checked before"):
         assert english not in page
+
+
+def test_a_tr_user_reads_the_rule_and_port_forwarding_forms_in_turkish(env, real_tr):
+    """The edit forms of the two firewall lists: the heading with the record's name, the buttons, the
+    sentence about the place in the list, and the two refusals a stale or missing record gets."""
+    client, csrf, stage, priv, _ = env
+    set_language(client, csrf, "tr")
+    rule, refused, stale, gone, redirect, redirect_gone = _edit_pages(client, csrf, stage, priv)[:6]
+    assert "home-to-web kuralını düzenle" in rule and ">Kaydet<" in rule and ">Vazgeç<" in rule
+    assert "Kural listedeki yerini korur" in rule and "Edit rule" not in rule
+    assert 'value="22 } accept"' in refused
+    assert "bu kayıt sayfa yüklendikten sonra değiştirildi" in stale
+    assert "bu kayıt sayfa yüklendikten sonra silindi ya da yeniden adlandırıldı" in gone
+    assert "web-tls port yönlendirmesini düzenle" in redirect and "Edit port forwarding" not in redirect
+    assert "silindi ya da yeniden adlandırıldı" in redirect_gone
+
+
+def test_the_rule_and_port_forwarding_forms_wrap_their_own_words(env, pseudo_tr):
+    client, csrf, stage, priv, _ = env
+    set_language(client, csrf, "tr")
+    words = (BOX_WORDS + " lab home-to-web web-tls nothing-here tcp udp icmp any accept reject drop "
+             "mon tue wed thu fri sat sun dns dhcp vpn")
+    allowed = PRODUCT_NAMES | UNITS | set(re.split(r"[^A-Za-z0-9]+", words))
+    parts = _edit_pages(client, csrf, stage, priv)
+    # the second page says the config's own refusal, which is English wherever it is shown (the add form's too)
+    for part in parts[:1] + parts[2:6]:
+        body = part.split("<main>")[1].split("</main>")[0]
+        assert _unmarked_words(body, allowed) == set(), body[:400]
+    assert "⟦The rule keeps its place in the list. The change is staged like any other.⟧" in "".join(parts)
+
+
+def test_a_tr_user_reads_the_wireguard_edit_forms_in_turkish(env, real_tr):
+    client, csrf, stage, priv, _ = env
+    set_language(client, csrf, "tr")
+    iface, phone, laptop, renamed, stale, gone = _edit_pages(client, csrf, stage, priv)[6:12]
+    assert "wg0 düzenle" in iface and "Ad değişmez" in iface and ">Vazgeç<" in iface
+    assert "phone düzenle" in phone and 'name="preshared_key"' in phone
+    assert "önceden paylaşılan anahtar: açık (korunur)" in laptop
+    assert "Genel anahtar eşin kimliğidir" in laptop and "Edit " not in laptop
+    assert "adı değişmez" in renamed and "Edit " not in renamed
+    assert "değiştirildi" in stale and "silindi ya da yeniden adlandırıldı" in gone
+
+
+def test_the_wireguard_edit_forms_wrap_their_own_words(env, pseudo_tr):
+    client, csrf, stage, priv, _ = env
+    set_language(client, csrf, "tr")
+    words = BOX_WORDS + " lab wg0 wg9 phone laptop notebook AAE BBE"
+    allowed = PRODUCT_NAMES | UNITS | set(re.split(r"[^A-Za-z0-9]+", words))
+    for part in _edit_pages(client, csrf, stage, priv)[6:12]:
+        body = part.split("<main>")[1].split("</main>")[0]
+        body = re.sub(r'<pre class="diff">.*?</pre>', " ", body, flags=re.S)
+        assert _unmarked_words(body, allowed) == set(), body[:400]
+
+
+def test_a_tr_user_reads_the_tunnel_and_static_lease_edit_forms_in_turkish(env, real_tr):
+    client, csrf, stage, priv, _ = env
+    set_language(client, csrf, "tr")
+    form, refused, stale, gone, lease, taken, lease_gone = _edit_pages(client, csrf, stage, priv)[12:19]
+    assert "office tünelini düzenle" in form and "Ad değiştirilemez. Saklı anahtarı korumak için" in form
+    assert ">Vazgeç<" in form and "Edit tunnel" not in form
+    assert "overlaps remote_subnets" in refused and 'value="10.0.0.0/8"' in refused
+    assert "değiştirildi" in stale and "silindi ya da yeniden adlandırıldı" in gone
+    assert "web düzenle" in lease and "Edit web" not in lease
+    assert "başka bir sabit kiralamanın adı zaten bu" in taken
+    assert "silindi ya da yeniden adlandırıldı" in lease_gone
+
+
+def test_the_tunnel_and_static_lease_edit_forms_wrap_their_own_words(env, pseudo_tr):
+    client, csrf, stage, priv, _ = env
+    set_language(client, csrf, "tr")
+    words = BOX_WORDS + " lab office nothing printer web modern compatible"
+    allowed = PRODUCT_NAMES | UNITS | set(re.split(r"[^A-Za-z0-9]+", words))
+    parts = _edit_pages(client, csrf, stage, priv)[12:19]
+    for i, part in enumerate(parts):
+        if i == 1:              # the config's own refusal, English wherever it is shown
+            continue
+        body = part.split("<main>")[1].split("</main>")[0]
+        body = re.sub(r'<pre class="diff">.*?</pre>', " ", body, flags=re.S)
+        assert _unmarked_words(body, allowed) == set(), body[:400]
+
+
+def test_a_rule_s_days_are_named_in_turkish(env, real_tr):
+    """The table shows a rule's days in the reader's language; the config keeps its own codes."""
+    client, csrf, stage, *_ = env
+    r = client.post("/firewall/rules/add", data={
+        "csrf": csrf, "name": "night", "src": "home", "dest": "", "proto": "tcp", "src_ip": "", "dest_ip": "",
+        "dest_port": "22", "target": "reject", "start_time": "22:00", "stop_time": "06:00",
+        "weekdays": ["mon", "sat"]}, follow_redirects=False)
+    assert r.status_code == 303
+    assert next(x for x in stage.load()[0].rules if x.name == "night").weekdays == ["mon", "sat"]
+    assert "<code>mon, sat \u00b7 22:00\u201306:00</code>" in client.get("/firewall/rules").text
+    set_language(client, csrf, "tr")
+    assert "<code>Pzt, Cmt \u00b7 22:00\u201306:00</code>" in client.get("/firewall/rules").text
 
 
 def test_the_rules_page_says_no_rules_in_turkish(env, real_tr):
@@ -2803,10 +3195,10 @@ def test_a_tr_user_reads_the_port_forwarding_page_in_turkish(env, real_tr):
                                                  "dest_ip": "192.168.50.6", "dest_port": "443"})
     page = client.get("/firewall/redirects").text
     assert "<h1>Port yönlendirme</h1>" in page
-    assert "<th>Geldiği bölge</th>" in page and "<th>Geldiği port</th>" in page
+    assert "<th>Geldiği zone</th>" in page and "<th>Geldiği port</th>" in page
     assert "<th>Gittiği yer</th>" in page
     assert "web-tls" in page and "192.168.50.6:443" in page
-    assert "Bir port yönlendirme, bir bölgeden" in page
+    assert "Bir port yönlendirme, bir zone'dan" in page
     assert 'placeholder="yukarıdakiyle aynı"' in page and "yukarıdakiyle aynı" in page
     assert ">Port yönlendirme ekle<" in page and ">Sil<" in page
     for english in ("Port forwarding", "From zone", "Arriving on", "Goes to", "same as above",
@@ -2836,7 +3228,7 @@ def test_a_tr_user_reads_the_quarantine_page_in_turkish(env, real_tr):
     assert "<h2>Bir cihazı karantinaya al</h2>" in page
     assert 'placeholder="ad (isteğe bağlı)"' in page and 'placeholder="neden (isteğe bağlı)"' in page
     assert "Karantinaya alınan cihaz DHCP kiralamasını yine alır" in page
-    assert "doğrudan <a href=\"/dhcp\">DHCP</a> sayfasındaki kiralamasından" in page     # the link kept
+    assert "doğrudan <a href=\"/dhcp\">DHCP</a> sayfasından da karantinaya" in page     # the link kept
     assert "02:00:00:00:00:99" in page and "yok" in page
     for english in ("Device quarantine", "Current lease", "Release", "Quarantine a device",
                     "name (optional)", "why (optional)", "A quarantined device still gets"):
@@ -2866,8 +3258,7 @@ def test_a_tr_user_reads_the_block_feeds_page_in_turkish(env, real_tr):
     assert "<th>Son başarı</th>" in page and "<th>Son hata</th>" in page
     assert ">Kapat<" in page and ">Sil<" in page and ">Şimdi güncelle<" in page
     assert "uygulanmış her listeyi hemen indirir" in page
-    assert "Engelleme listesi, adres döndüren bir URL&#39;dir" in page or \
-        "Engelleme listesi, adres döndüren bir URL" in page
+    assert "İndirilemeyen bir liste son iyi halini korur." in page and "çekilen listeler direkt engellenir" in page
     assert "<summary>Liste ekle</summary>" in page and ">Ekle<" in page
     assert "ip — bu adresleri düşür" in page and "mac — bu cihazları karantinaya al" in page
     assert "http:// yalnızca özel bir adreste" in page
@@ -2968,7 +3359,7 @@ def test_a_tr_user_reads_the_dns_page_in_turkish(env, real_tr):
     assert "Yok — DNS kutudan şifrelenmeden çıkar." in page
     assert "Yok." in page
     assert "Üst akış sunucuları" in page and "rebind istisnaları" in page
-    assert "Soru günlüğü" not in page       # the summary line belongs to a viewer
+    assert "Soru logu" not in page       # the summary line belongs to a viewer
     assert "Yerel DNS kayıtları" in page
     for english in ("None — DNS leaves the box unencrypted.", "Upstream servers",
                     "Local DNS records", "Names answered NXDOMAIN", "custom…", "Add<"):
@@ -2981,11 +3372,11 @@ def test_a_tr_user_reads_the_dns_page_in_turkish(env, real_tr):
     assert "printer.lan" in page and "resolver.arpa" in page
     assert "DoH hiçbir sunucuya ulaşamadığında" in page
     assert "Hiçbiri: DoH kapalıysa hiçbir şey çözümlenmez." in page
-    assert "Düz: şifrelemeden aşağıdaki üst akış sunucularına döner." in page
+    assert "Düz: şifrelemeden aşağıdaki upstream sunucularına döner." in page
     assert ">Kaldır<" in page and ">Kaydet<" in page
     assert "Yerel DNS kayıtları" in page and "NXDOMAIN yanıtı verilen adlar" in page
     assert "swirlgate, DHCP çalıştırdığı ağlarda" in page
-    assert "üst akış sunucuları yerine swirlgate'in kendi vekiline sorar" in page
+    assert "kendi vekiline sorar" not in page and "With a server below" not in page
     assert "Firefox ve iCloud Private Relay kenara çekilmeye çağrılır" in page
     assert "'printer.lan' için" not in page and "the name and every name below it" not in page
     stage.write_text(staged)
@@ -2999,7 +3390,7 @@ def test_a_tr_viewer_reads_the_dns_summary_in_turkish(viewer, real_tr):
     page = client.get("/dns").text
     assert "Üst akış: 100.64.0.1." in page
     assert "Rebind istisnaları: example.org." in page
-    assert "Soru günlüğü: kapalı." in page
+    assert "Soru logu: kapalı." in page
     staged = stage.text()
     stage.write_text(staged + '\n[[dns.doh]]\nname = "cloudflare"\n'
                                'url = "https://cloudflare-dns.com/dns-query"\nip = "1.1.1.1"\n')
@@ -3011,8 +3402,8 @@ def test_a_tr_viewer_reads_the_dns_summary_in_turkish(viewer, real_tr):
                      + '\n[[dns.doh]]\nname = "cloudflare"\n'
                        'url = "https://cloudflare-dns.com/dns-query"\nip = "1.1.1.1"\n')
     page = client.get("/dns").text
-    assert "DoH kapalıyken: şifrelenmemiş üst akış sunucuları." in page
-    assert "Soru günlüğü: açık." in page
+    assert "DoH kapalıyken: şifrelenmemiş upstream sunucuları." in page
+    assert "Soru logu: açık." in page
     stage.write_text(staged)
 
 
@@ -3093,10 +3484,10 @@ def test_a_tr_user_reads_the_adblock_page_in_turkish(env, real_tr, tmp_path):
     assert "Son üretim:" in page and " ad." in page
     assert "300 000 adın üzerinde: küçük bir kutuda dnsmasq çok bellek ister" in page
     assert "önbellekten" in page and "hiç indirilmedi" in page
-    assert "Günlük işi hemen" in page and "önce Uygula" in page
+    assert "Her gün kendiliğinden yapılan indirmeyi şimdi çalıştırır." in page
     assert "İki ya da üç liste genellikle yeter" in page
     assert "kural tabanlıdır ve burada sunulamaz" in page
-    assert "Bu bir filtre, duvar değil" in page
+    assert "Kendi şifreli DNS" in page
     assert "Last build" not in page and "from cache" not in page and "never fetched" not in page
     stage.write_text(staged)
     (tmp_path / "var/lib/swirlgate/dns-block/state.json").unlink(missing_ok=True)
@@ -3151,8 +3542,8 @@ def test_a_tr_user_reads_the_mdns_page_in_turkish(env, real_tr):
     assert "Kapalı: ağlar arasında hiçbir şey yansıtılmıyor." in page
     assert "mDNS ile bulunan bir Chromecast" in page
     assert "Kendi adresi olan ağ yok" not in page        # the reference box has four networks
-    assert "En az iki ağ. Varsayılan rotanın çıktığı bölgedeki" in page
-    assert "apt install avahi-daemon" in page and "Uygula <code>" in page
+    assert "En az iki ağ seçmelisiniz." in page
+    assert "<code>avahi-daemon</code> kurulu değilse" in page
     assert ">Kaydet<" in page and "yansıtılacağı ağlar" in page
     for english in ("mDNS reflector", "Off: nothing is reflected", "Reflect mDNS between",
                     "At least two networks"):
@@ -3225,7 +3616,7 @@ def test_a_tr_user_reads_the_suricata_page_in_turkish(env, real_tr):
     assert "Suricata yalnızca aşağıda seçtiğiniz ağlardaki trafiğin bir kopyasını izler" in admin_page
     assert "Trafiği izle (enabled)" in admin_page and "<legend>İzlenecek ağlar</legend>" in admin_page
     assert ">Kaydet<" in admin_page and "<h2>Nereye bakar</h2>" in admin_page
-    assert "Bir yakalama noktası bir ağdır, kablo değil" in admin_page
+    assert "Dinlenecek yeri ağ olarak seçersiniz" in admin_page
     assert "<summary>Son uyarılar <span" in admin_page and "Uyarı yok." in admin_page
     for header in ("<th>Zaman</th>", "<th>Arayüz</th>", "<th>Seviye</th>", "<th>İmza</th>",
                    "<th>Kategori</th>"):
@@ -3318,24 +3709,24 @@ def test_a_tr_user_reads_the_zeek_page_in_turkish(env, real_tr):
     assert "izlemek için en az bir ağ seçin" in refused
     assert "pick at least one network to watch" not in refused
     assert "<h1>Zeek</h1>" in admin_page and "<title>Zeek · swirlgate</title>" in admin_page
-    assert "Zeek, aşağıda seçtiğiniz ağlardaki trafik hakkında bağlantı, DNS, HTTP ve TLS üst verisi yazar" in admin_page
+    assert "Zeek, seçtiğiniz ağlardaki her bağlantının kaydını tutar" in admin_page
     assert "<legend>İzlenecek ağlar</legend>" in admin_page and ">Kaydet<" in admin_page
-    assert "<h2>Nereye bakar</h2>" in admin_page and "Bu kutuda tek bir Zeek kümesi çalışır" in admin_page
-    assert "<h2>Düğümler</h2>" in admin_page and "<h2>Güncel günlükler</h2>" in admin_page
+    assert "<h2>Nereye bakar</h2>" in admin_page and "Dinlenecek yeri ağ olarak seçersiniz" in admin_page
+    assert "<h2>Düğümler</h2>" in admin_page and "<h2>Güncel loglar</h2>" in admin_page
     for header in ("<th>Ad</th>", "<th>Tür</th>", "<th>Durum</th>", "<th>PID</th>",
-                   "<th>Günlük</th>", "<th>Boyut</th>"):
+                   "<th>Log</th>", "<th>Boyut</th>"):
         assert header in admin_page
-    assert "Düğüm yok." in admin_page and "Henüz günlük yok." in admin_page
+    assert "Düğüm yok." in admin_page and "Henüz log yok." in admin_page
     assert "Yapılandırmada henüz ağ yok." in no_networks
     assert "<span class=\"ok\">çalışıyor</span>" in with_rows
     assert "worker-iot" in with_rows and "crashed" in with_rows and "1240" in with_rows
     assert "2 KiB" in with_rows or "2.0 KiB" in with_rows
-    assert "Düğüm yok." not in with_rows and "Henüz günlük yok." not in with_rows
+    assert "Düğüm yok." not in with_rows and "Henüz log yok." not in with_rows
     assert "İzlenen:" in viewer_page and "srv" in viewer_page
     assert "Kapalı." in nothing_page and "hiçbiri" in nothing_page
     assert ">Kaydet<" not in viewer_page
     for english in ("<h2>Nodes</h2>", "Current logs", "No nodes.", "No logs yet.", "<th>Type</th>",
-                    "<th>Size</th>", "Sizes only", "One Zeek cluster runs"):
+                    "<th>Size</th>", "Sizes only", "You pick what to watch"):
         assert english not in admin_page
 
 
@@ -3404,13 +3795,13 @@ def test_a_tr_user_reads_the_security_page_in_turkish(env, real_tr):
     assert "Denetimler yapılamadı: " in helper_down and "the helper died" in helper_down
     assert "The checks could not run" not in helper_down
     assert "<h2>SSH anahtarları</h2>" in keys_page
-    assert "Buraya eklenen bir anahtar, güvenlik duvarında bir kabuktur" in keys_page
+    assert "Buraya eklenen bir anahtar, firewall'da shell açar" in keys_page
     for header in ("<th>Kullanıcı</th>", "<th>Tür</th>", "<th>Parmak izi</th>", "<th>Yorum</th>"):
         assert header in keys_page
     assert ">Kaldır<" in keys_page and "admin" in keys_page
     assert "Burada anahtar tanımlı değil." in checks and "No keys set here." not in checks
     assert "Genel anahtar (tek satır: tür, anahtar, isteğe bağlı yorum)" in checks
-    assert "özel anahtarı asla" in checks and ">Anahtar ekle<" in checks
+    assert "özel anahtarı yapıştırmadığınıza dikkat edin" in checks and ">Anahtar ekle<" in checks
     assert "o anahtar artık yapılandırmada değil" in gone
     assert "that key is not in the config any more" not in gone
     assert "not root" in refused                       # config's own message, built around a name
@@ -3473,7 +3864,7 @@ def _addons_pages(client, csrf, stage, priv):
 def test_a_tr_user_reads_the_addons_page_in_turkish(env, real_tr):
     """addons.html: the h1 (the menu's word, reused), the intro line, the four table headers, the
     two state cells, the two buttons (Install and Remove are the catalog's own words) and the help
-    line. An add-on's own title, its one-word summary, a package name and a version stay."""
+    line. A package name and a version stay."""
     client, csrf, stage, priv, _ = env
     set_language(client, csrf, "tr")
     none_installed, two_installed, refused, empty_page, viewer_page = \
@@ -3506,10 +3897,10 @@ def test_the_addons_page_wraps_its_own_words(env, pseudo_tr):
     names, the package names and their versions are the box's words."""
     client, csrf, stage, priv, *_ = env
     set_language(client, csrf, "tr")
-    words = (BOX_WORDS + " suricata zeek crowdsec openvpn ipsec charon systemd ids metadata bans vpn"
-             " IPsec OpenVPN IDS site to lts core crowdsec netcat add on addons install remove installed not registry named"
+    words = (BOX_WORDS + " suricata zeek crowdsec openvpn ipsec charon systemd"
+             " IPsec OpenVPN site to lts core crowdsec netcat add on addons install remove installed not registry named"
              " apt log config staged rollback system right away minutes fetches packages"
-             " AI MCP access for clients and the brain")       # the AI add-on's row (title, summary)
+             " AI")       # the registry's own titles
     allowed = PRODUCT_NAMES | UNITS | set(re.split(r"[^A-Za-z0-9]+", words))
     pages = _addons_pages(client, csrf, stage, priv)
     for part in pages:
@@ -3524,11 +3915,11 @@ def test_a_tr_user_reads_traffic_mcp_and_export_in_turkish(env, real_tr):
     client, csrf, stage, priv, _ = env
     set_language(client, csrf, "tr")
     page = client.get("/traffic").text
-    assert "<h2>Aygıt başına</h2>" in page and "Ağa giren" in page and "Per device" not in page
+    assert "<h2>Cihaz başına</h2>" in page and "Ağa giren" in page and "Per device" not in page
     page = client.get("/mcp-tokens").text
     assert "<h1>MCP istemcileri</h1>" in page and ">Anahtar üret<" in page and "Make token" not in page
     page = client.get("/export").text
-    assert "Kapalı: [netflow] bölümü yok" in page and "<h2>Günlük</h2>" in page
+    assert "Kapalı: [netflow] bölümü yok" in page and "<h2>Sistem logu</h2>" in page
     assert "Export flows" not in page and "Journal" not in page
 
 
@@ -3543,19 +3934,18 @@ def test_a_tr_user_reads_the_general_page_in_turkish(env, real_tr, monkeypatch):
     nothing_set, all_set, refused, viewer_page = _general_pages(client, csrf, stage)
 
     assert "<h1>Genel</h1>" in nothing_set and "<title>Genel · swirlgate</title>" in nothing_set
-    assert "Bu makinenin kendisiyle ilgili üç ayar" in nothing_set
     for header in ("<th>Ayar</th>", "<th>Yapılandırmada</th>", "<th>Ne yapar</th>"):
         assert header in nothing_set
     assert nothing_set.count("ayarlanmadı — kutu kendi değerinde kalır") == 2
     assert "Ağdaki ve konsol başlığındaki ad" in nothing_set
-    assert "her günlük satırı bu saate göre işler" in nothing_set
-    assert "Kutunun kendi ekranındaki ve oturum açma istemindeki düzen" in nothing_set
+    assert "her log satırı bu saate göre işler" in nothing_set
+    assert "Kutunun kendi ekranındaki ve oturum açma istemindeki klavye dili" in nothing_set
     assert "<label>Makine adı" in nothing_set and "kutu kendi adında kalsın" in nothing_set
     assert "en çok 63 karakter" in nothing_set and "kurulduğu gibi kalsın" in nothing_set
-    assert "Bu kutuya kurulmuş saat dilimleri" in nothing_set
+    assert "Bulunduğunuz saat dilimi" in nothing_set
     assert "<code>layout:variant</code> olarak yazılır" in nothing_set and ">Kaydet<" in nothing_set
     assert ">Kurulum sihirbazını tekrar çalıştır<" in nothing_set
-    assert "İlk oturum sihirbazı: bu kutunun adı, saati ve klavyesi" in nothing_set
+    assert "İlk oturum sihirbazı: bu kutunun adını, saatini ve klavye dilini" in nothing_set
     assert "Europe/Berlin" in all_set and "gw-renamed" in all_set and "de" in all_set
     assert "ayarlanmadı — kutu kendi değerinde kalır" not in all_set
     assert "system.hostname: lowercase letters, digits and" in refused   # config's own sentence
@@ -3675,12 +4065,16 @@ def _updates_pages(client, csrf, stage, priv):
              upgraded=[{"name": "openssh-client", "from": "9.6p1-1", "to": "9.9p1-1"}, {"name": "libnew-dep",
                                                                                          "from": None, "to": "2.0"}]),
         dict(base, outcome="ok", result="upgraded", upgraded=[{"name": "openssh-client", "from": "9.6p1-1",
-                                                                "to": "9.9p1-1"}]),
+                                                                "to": "9.9p1-1"}],
+             config_rewritten={"notes": ["a tab inside the text became a space"], "history": "20251101-100000.toml"}),
         dict(base, outcome="ok", result="nothing"),
         dict(base, outcome="held back", result="held", held=["swirlgate"]),
         dict(base, outcome="lists not refreshed", result="refresh_failed", refresh_ok=False,
              refresh_error="W: Failed to fetch http://repo.example.org/InRelease  Connection failed"),
         dict(base, outcome="failed: apt-get upgrade", result="failed", apt_exit=100, error="E: Unable to fetch"),
+        dict(base, outcome="failed: apt-get upgrade", result="failed", apt_exit=100, error="E: dpkg",
+             failed_packages=["crowdsec"], not_fetched=["vendor-x"], restarted=["crowdsec.service"],
+             upgraded=[{"name": "libnew-dep", "from": None, "to": "2.0"}]),
         dict(base, outcome="ok", result="finished", legacy=True),
         dict(base, outcome="ok", result="upgraded", legacy=True,
              upgraded=[{"name": "openssh-client", "from": None, "to": None}]),
@@ -3707,6 +4101,18 @@ def _updates_pages(client, csrf, stage, priv):
     priv.up.update(unfinished=[stuck, dict(stuck, name="adduser")])
     texts.append(client.get("/updates").text)
     priv.up.update(unfinished=[])
+    priv.up.update(lists_age=0.0, lists_clock_behind=86400.0, pending_skipped=True,
+                   upgrade={"running": True, "started": None, "interrupted": None})   # lists dated after the clock
+    texts.append(client.get("/updates?refresh=0").text)
+    priv.up.update(pending_skipped=False, upgrade={"running": False, "started": None, "interrupted": None})
+    texts.append(client.get("/updates").text)
+    priv.up.update(lists_clock_behind=None)
+    failed = "Err:1 http://apt.example.org stable InRelease"       # a source failed: the incomplete lists, both shapes
+    priv.up.update(lists_age=60.0, lists_failed=failed, pending=[{"name": "example-tool", "from": "1.0", "to": "1.1", "security": False}], pending_skipped=False)
+    texts.append(client.get("/updates").text)
+    priv.up.update(pending_skipped=True, upgrade={"running": True, "started": None, "interrupted": None})
+    texts.append(client.get("/updates?refresh=0").text)
+    priv.up.update(lists_failed="", pending_skipped=False, upgrade={"running": False, "started": None, "interrupted": None})
     priv.up = up
     return texts
 
@@ -3722,7 +4128,11 @@ def test_a_tr_user_reads_the_updates_page_in_turkish(env, real_tr):
     set_language(client, csrf, "tr")
     empty, one, two, confirm, confirm_off, running, running2, interrupted, last_runs, ok_no_names, \
         nothing, failed, unknown, refused, helper_down, viewer_page, *runs = _updates_pages(client, csrf, stage, priv)
-    r_mixed, r_up, r_nothing, r_held, r_refresh, r_failed, r_finished, r_legacy, r_unknownver, r_still, r_still2, r_fresh, r_days, r_notime, r_stuck1, r_stuck2 = runs
+    r_mixed, r_up, r_nothing, r_held, r_refresh, r_failed, r_failed_names, r_finished, r_legacy, r_unknownver, r_still, r_still2, r_fresh, r_days, r_notime, r_stuck1, r_stuck2, r_behind1, r_behind2, r_incomplete, r_incomplete2 = runs
+    assert "Kutunun saati paket listelerinin gerisinde, bu yüzden yaşları söylenemez" in r_behind1
+    assert "kutunun saati paket listelerinin gerisinde." in r_behind2
+    assert "en az 1 güncelleme bekliyor" in r_incomplete and "paket listeleri eksik, bir kaynak" in r_incomplete
+    assert "Paket listeleri eksik: bir kaynak başarısız oldu (Err:1 http://apt.example.org" in r_incomplete2
     assert "Kutu şimdi kapatılsın mı?" in confirm_off and "Şimdi kapat" in confirm_off
 
     assert "<h1>Güncellemeler</h1>" in empty and "<title>Güncellemeler · swirlgate</title>" in empty
@@ -3739,7 +4149,7 @@ def test_a_tr_user_reads_the_updates_page_in_turkish(env, real_tr):
     assert "Geri bırakılanlar (apt bunlara dokunmak için bir şey kaldırmak zorunda kalırdı): linux-image-amd64" in two
     assert "Yükseltmenin kuracağı yeni paketler: libnew-dep" in two
     assert "Sizin beklettiğiniz (<code>apt-mark hold</code>): firmware-bnx2" in two
-    assert "apt meşgul: another process holds dpkg&#39;s lock. Bitene kadar ne kontrol ne kurulum yapılabilir." in two
+    assert "apt meşgul: başka bir süreç dpkg kilidini tutuyor. Bitene kadar ne kontrol ne kurulum yapılabilir." in two
     assert ">Şimdi kontrol et<" in two and ">Şimdi kur<" in two
     assert "Şimdi kur, tamamını kendi hizmetiyle" in two and "asla paket seçmez" in two
     assert "Yeniden başlatma gerekiyor — bu paketler bunu istedi: linux-image-amd64." in two
@@ -3764,6 +4174,9 @@ def test_a_tr_user_reads_the_updates_page_in_turkish(env, real_tr):
     assert f"{when} — hiçbir şey yükseltilmedi: paket listeleri yenilenemedi" in r_refresh
     assert "Paket listeleri yenilenemedi: W: Failed to fetch http://repo.example.org/InRelease" in r_refresh
     assert f"{when} — başarısız: apt-get upgrade" in r_failed and "E: Unable to fetch" in r_failed
+    assert "dpkg şunların kurulumunu bitiremedi: crowdsec." in r_failed_names
+    assert "İndirilemeyenler: vendor-x." in r_failed_names and "yeniden başlattığı eklenti servisleri: crowdsec.service" in r_failed_names
+    assert "hatayla durdu, ancak şu paketler yükseltildi" in r_failed_names
     assert f"{when} — bitti; hiçbir paket kurulmadı" in r_finished
     assert "sürümleri bilinmiyor" in r_unknownver
     assert "başlangıç zamanı bilinmiyor" in r_notime
@@ -3889,42 +4302,42 @@ def test_a_tr_user_reads_the_snapshots_page_in_turkish(env, real_tr):
     rows, empty_list, old_roots, staged, panel_staged, done, drop_panel, no_rollback, post_refused, \
         panel, helper_down, viewer_page = _snapshots_pages(client, csrf, stage, priv)
 
-    assert "<h1>Anlık kopyalar &amp; işletim sistemi geri yükleme</h1>" in rows
-    assert "<title>Anlık kopyalar · swirlgate</title>" in rows
-    assert "<h2>Anlık kopya listesi</h2>" in rows
-    assert "En yeni 10 çift saklanır" in rows and "snapper'ın kendi temizliği bunları budar" in rows
+    assert "<h1>Snapshot'lar &amp; Geri yükleme</h1>" in rows
+    assert "<title>Snapshot'lar · swirlgate</title>" in rows
+    assert "<h2>Snapshot listesi</h2>" in rows
+    assert "En yeni 10 çift saklanır" in rows
     for header in ("<th>Tarih</th>", "<th>Tür</th>", "<th>Açıklama</th>"):
         assert header in rows
     assert "(önemli)" in rows and ">Buraya geri yükle…<" in rows
     assert "Bir geri yükleme geride bir şey bırakmadı." in rows
-    assert "Henüz anlık kopya yok. Bir sonraki apt çalışmasıyla başlarlar." in empty_list
+    assert "Henüz snapshot yok. Bir sonraki apt çalışmasıyla başlarlar." in empty_list
     assert "Kontenjanlar kapalı" not in rows and "(kontenjanlar kapalı)" in old_roots
     assert "<h2>Eski root dizinleri</h2>" in old_roots and "<th>Yalnız tuttuğu alan</th>" in old_roots
     assert "8.5 GiB" in old_roots or "9126805504" in old_roots
     assert ">Eski root'u sil…<" in old_roots
     assert "Her geri yükleme, değiştirdiği sistemi, siz silene kadar kendi adı altında saklar" in old_roots
-    assert "Anlık kopya 3 için geri yükleme hazırlandı." in staged
+    assert "Snapshot 3 için geri yükleme hazırlandı." in staged
     assert "Bir sonraki açılış onunla olur; o zamana kadar vazgeçilebilir." in staged
     assert ">Vazgeç<" in staged and ">Hazırla<" not in staged   # the banner's Cancel it
     assert "Vazgeçmek, bu kutunun kendi root dizinini" in staged
-    assert "Bu kutu anlık kopya 3 (2026-11-20 07:15:02) sürümüne geri yüklendi ve şu anda onu çalıştırıyor." in done
+    assert "Bu kutu snapshot 3 (2026-11-20 07:15:02) sürümüne geri yüklendi ve şu anda onu çalıştırıyor." in done
     assert "Geriye bir şey kalmadı — eski root zaten silinmişti." in done
-    assert "<h2>Sistem anlık kopya 5 sürümüne geri yüklensin mi?</h2>" in panel_staged
-    assert "tek bir anlık kopya" in panel_staged and "Geri dönen:" in panel_staged
+    assert "<h2>Sistem snapshot 5 sürümüne geri yüklensin mi?</h2>" in panel_staged
+    assert "tek bir snapshot" in panel_staged and "Geri dönen:" in panel_staged
     assert "Dönmeyen:" in panel_staged and "Onaylanmış daha yeni yapılandırmalar" in panel_staged
     assert "bunu bitirmek için" in panel_staged and ">Hazırla<" in panel_staged and ">Vazgeç<" in panel_staged
-    assert "Anlık kopya 3 için bir geri yükleme zaten hazırlandı — önce ona yeniden başlayın" in panel_staged
+    assert "Snapshot 3 için bir geri yükleme zaten hazırlandı — önce ona yeniden başlayın" in panel_staged
     assert "<h2>Eski root @rootfs.before-3-20251121-123111 silinsin mi?</h2>" in drop_panel
-    assert ">Sil<" in drop_panel and "Bu, son geri yüklemin değiştirdiği sistemdir" in drop_panel
+    assert ">Sil<" in drop_panel and "Bu, son geri yüklemenin değiştirdiği sistemdir" in drop_panel
     assert "Bu kutuda işletim sistemi geri yükleme yok: the root filesystem is ext4." in no_rollback
     assert "swirlgate'in ISO'sundan yapılan bir kurulum" in no_rollback
     assert "Sistem → Güvenlik</a>" in no_rollback
     assert "is not a snapshot this box can roll back to" in post_refused   # the route's own line
-    assert "açıklama yok" in panel_staged and "tek bir anlık kopya" in panel_staged
+    assert "açıklama yok" in panel_staged and "tek bir snapshot" in panel_staged
     assert "bir apt çalışmasından önce" in panel and "açıklama yok" not in panel
     assert "the root helper is not reachable" in helper_down
-    assert "<h1>Anlık kopyalar &amp; işletim sistemi geri yükleme</h1>" in helper_down
-    assert ">Buraya geri yükle…<" not in viewer_page and "Anlık kopya listesi" in viewer_page
+    assert "<h1>Snapshot'lar &amp; Geri yükleme</h1>" in helper_down
+    assert ">Buraya geri yükle…<" not in viewer_page and "Snapshot listesi" in viewer_page
     for english in ("<h2>Snapshot list</h2>", "The old roots", "Nothing left behind",
                     "No snapshots yet", "Roll back to here", "Stage it", "Delete it",
                     "What goes back", "Description</th>", "Alone it holds", "Cancel it"):
@@ -3987,3 +4400,20 @@ def test_a_tr_user_reads_the_certificate_page_in_turkish(env, real_tr):
     assert "belirteç bu kutuda saklandı" in stored and "abcdefghij123" not in stored
     renewed = client.post("/certificate/renew", data={"csrf": csrf}).text
     assert "oturumunuz açık kalır" in renewed
+
+
+def test_every_sentence_a_template_asks_for_is_in_the_tr_catalog():
+    """The other direction of the used-msgid check: a `{% trans %}` body or a literal `gettext()` in a
+    template that has no entry in the tr catalog shows in English to a Turkish user. The two signed-out
+    pages ask for the product's own name, which stays."""
+    import jinja2
+    from jinja2.ext import extract_from_ast, i18n
+    env = jinja2.Environment(extensions=[i18n])
+    have = {k for k in _tr_entries() if k}
+    missing = []
+    for path in sorted((ROOT / "swirlgate" / "web" / "templates").glob("*.html")):
+        for line, _, message in extract_from_ast(env.parse(path.read_text(encoding="utf-8"))):
+            asked = message[0] if isinstance(message, tuple) else message
+            if asked is not None and asked not in have and asked != "Swirlgate":
+                missing.append((path.name, line, asked[:80]))
+    assert missing == []

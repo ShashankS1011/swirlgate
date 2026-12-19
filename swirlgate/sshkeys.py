@@ -26,7 +26,7 @@ TYPES = ("ssh-ed25519", "sk-ssh-ed25519@openssh.com", "ecdsa-sha2-nistp256", "ec
 MIN_RSA_BITS = 3072
 MAX_LINE = 16 * 1024
 MAX_COMMENT = 200
-USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
 
 
 class SshKeyError(ValueError):

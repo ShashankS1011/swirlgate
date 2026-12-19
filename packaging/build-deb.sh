@@ -25,9 +25,11 @@ done < <(find "$PY/swirlgate/web/locale" -name '*.po' -print0 2>/dev/null)
 # The documentation, served by the console at /docs (swirlgate/web/app.py DOCS_DIR): built fresh each
 # time, so a package never carries docs from another version. `make docs` needs the network once, for
 # its own venv (Zensical); the site it builds reaches nothing outside the box.
-make docs
+# `docs-box`, not `docs`: the same pages without the brand kit and the README's pictures (about 1.6 MB a box never
+# shows; the website keeps them, tools/build-website.sh runs `make docs`).
+make docs-box
 install -d "$ROOT/usr/share/swirlgate/docs"
-cp -r site/. "$ROOT/usr/share/swirlgate/docs/"
+cp -r site-box/. "$ROOT/usr/share/swirlgate/docs/"
 find "$ROOT/usr/share/swirlgate/docs" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
 # swirlgate.__version__ reads importlib.metadata: without a dist-info it falls back to 0.0.0+dev.
 install -d "$PY/swirlgate-$VERSION.dist-info"
@@ -98,6 +100,7 @@ install -m 644 packaging/crowdsec/scenarios/*.yaml "$ROOT/usr/share/swirlgate/cr
 install -d "$ROOT/etc/ssh/sshd_config.d"
 install -m 644 packaging/ssh/09-swirlgate-keys.conf "$ROOT/etc/ssh/sshd_config.d/09-swirlgate-keys.conf"
 install -m 644 packaging/apt/52swirlgate-unattended-upgrades "$ROOT/etc/apt/apt.conf.d/52swirlgate-unattended-upgrades"
+install -m 644 packaging/apt/53swirlgate-addon-services "$ROOT/etc/apt/apt.conf.d/53swirlgate-addon-services"
 # The archive key (public key only), in a directory this package owns: the postinst puts it into
 # /usr/share/keyrings/swirlgate.gpg (swirlagent does the same from its own directory; dpkg would refuse one
 # file owned by both). A tree without the key builds without it and says so.
@@ -111,7 +114,7 @@ install -m 644 examples/example.toml "$ROOT/usr/share/doc/swirlgate/example.toml
 install -m 644 packaging/copyright "$ROOT/usr/share/doc/swirlgate/copyright"
 install -m 755 packaging/debian/preinst packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm \
     "$ROOT/DEBIAN/"
-printf '/etc/ppp/ip-up.d/swirlgate-forwarding\n/etc/ppp/ip-up.d/swirlgate-uplink-dns\n/etc/ppp/ip-down.d/swirlgate-uplink-dns\n/etc/apt/apt.conf.d/52swirlgate-unattended-upgrades\n/etc/ssh/sshd_config.d/09-swirlgate-keys.conf\n' > "$ROOT/DEBIAN/conffiles"
+printf '/etc/ppp/ip-up.d/swirlgate-forwarding\n/etc/ppp/ip-up.d/swirlgate-uplink-dns\n/etc/ppp/ip-down.d/swirlgate-uplink-dns\n/etc/apt/apt.conf.d/52swirlgate-unattended-upgrades\n/etc/apt/apt.conf.d/53swirlgate-addon-services\n/etc/ssh/sshd_config.d/09-swirlgate-keys.conf\n' > "$ROOT/DEBIAN/conffiles"
 # Suggests (not Recommends: apt installs those, and a firewall must not start announcing itself
 # over mDNS) avahi-daemon — it is only the mDNS reflector's program ([mdns], modules/mdns.py): a box that never
 # turns it on should not have gained a running avahi, and one that wants the reflector can

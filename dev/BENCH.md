@@ -6,12 +6,14 @@ tests do not. A change's bench part is accepted only from a run here.
 ## Access
 
 - `ssh $SWIRLGATE_BENCH` (Debian 13, full kernel). This host only.
-- The bench host is a VM on a hypervisor that may be on demand. **You do not start or stop it**, and you have no
-  access to the hypervisor. If the bench host does not answer, stop and say so; the maintainer starts it.
-- A base snapshot exists. Ask the maintainer for a new one only before the reboot/pin
-  suites or before installing a new swirlgate version on the bench; apply/rollback runs (`all` and the
-  feature suites) roll themselves back and do not need one. If you leave the bench host unreachable (lost SSH
-  after an apply that did not roll back), stop and report: do not try to repair it from another host.
+- The bench host is a VM on a hypervisor that may be on demand. The run does not start or stop it: whoever
+  started the session decides who may, and a run that was given no access to the hypervisor stops when the
+  bench host does not answer and says so, so that the host can be started.
+- A base snapshot should exist, taken by whoever has the hypervisor. Have a new one taken before the
+  reboot/pin suites and before installing a different swirlgate version on the bench (the run cannot take or
+  restore it without that access); apply/rollback runs (`all` and the feature suites) roll themselves back and
+  do not need one. If a run leaves the bench host unreachable (lost SSH after an apply that did not roll
+  back), stop and report: do not try to repair it from another host.
 - Nothing from the bench goes anywhere else: not a development box, not a production router, not a
   NAS. Production installs are done by the reviewer, after review.
 
@@ -23,7 +25,7 @@ passwordless sudo, the developers' and the coding agent's keys), then `linux-ima
 image lacks: `busybox` (udhcpc), `bind9-dnsutils` (dig), `iperf3`, `pppoe` (pppoe-server), `ndisc6`
 (rdisc6), `kea-dhcp6-server` + `radvd` (the fake IPv6 ISP of `v6`; their own units disabled), `dpkg-dev`
 (`updates` builds a local repo), `rsync`, `jq`, `systemd-journal-remote`, and `python3-venv` + `python3-pip`
-(the .deb build runs `make docs`, which makes its own venvs; without them the venv has no pip and the
+(the .deb build runs `make docs-box`, which makes its own venvs; without them the venv has no pip and the
 build stops at `import tomli_w`). Without them `all` fails 17 of 27
 (no DHCP lease in the namespaces), `v6` 11 and `updates` skips. The suites install the rest themselves (tcpdump, dnscrypt-proxy, avahi, snapper).
 
@@ -68,12 +70,16 @@ ssh $SWIRLGATE_BENCH 'sudo bash /opt/swirlgate/tests/vm/bench.sh <suite>'
   or apply path.
 - The feature suites: `hostname`, `builtins`, `vlan`, `records`, `blocklist`, `doh`, `ntp`, `pppoe`, `sqm`,
   `suricata`, `zeek` (the others, `openvpn`, `mac`, `wg`, `policy`, `mdns`, `counters`, …, are listed in the header of `tests/vm/bench.sh`).
-- `actions`, `brainlink` and `brain` (= `brainlink` then the pairing): see their lines in
-  the header of `tests/vm/bench.sh`. `brainlink` and `brain` need a spare port (`lan6`); `brain` needs
-  the .deb and the console running, and takes about eight minutes.
+- `actions`, `brainlink` and `brain` (= `brainlink`, then the pairing, the brain's timed actions and the model
+  endpoint rules): see their lines in the header of `tests/vm/bench.sh`. `brainlink` and `brain` need a spare
+  port (`lan6`); `brain` needs the .deb and the console running, and takes more than ten minutes (the pairing part alone is about eight).
+- `brain-agent`, `brain-drill` and `brain-caps`: the brain's agent on a second test machine (named by
+  `SWIRLGATE_BENCH_BRAIN`, an ssh target the first machine's root reaches without a password), the drill on the
+  same two machines, and the permission-group checks on one machine. Their lines in the header say what each
+  needs.
 - `acme`: the console's certificate from Let's Encrypt **staging** by DNS-01. Needs a zone and a DNS token of the
   operator's (`SWIRLGATE_BENCH_ACME_ZONE`, `SWIRLGATE_BENCH_ACME_TOKEN_FILE`; neither is in the repository) and skips with one
-  line without them. A stub for now: written, `bash -n` checked, never run.
+  line without them. Not yet run against a real zone.
 - `notify`: a `[[notify]]` webhook channel against a POST-recording listener the suite
   writes and starts itself (python3; `python3 -m http.server` does not take POST) on the box's own inside
   address `192.168.40.1:18080` — **not** `127.0.0.1`: a webhook's `http://` is allowed only to a private

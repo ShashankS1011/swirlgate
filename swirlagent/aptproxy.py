@@ -33,7 +33,7 @@ OFF = "off"
 PROXY_PORT = 3128            # swirlgate's BRAIN_PROXY_PORT: the only port the root helper points apt at
 _WORD_RE = re.compile(r"^(off|3128)$")
 HEADER = ("// written by swirlagent: apt reaches its package sources through the firewall's update proxy "
-          "(docs/guides/brain.md). Removed by `swirlagent unpair`.\n")
+          "(docs/guides/brain-link.md). Removed by `swirlagent unpair`.\n")
 
 
 def request_file() -> Path:

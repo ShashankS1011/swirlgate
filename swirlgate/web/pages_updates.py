@@ -16,8 +16,8 @@ power button.
 While swirlgate-upgrade.service runs the page follows the run (`/static/updates-watch.js`, the console's one
 script): the run restarts the console under itself, for 4 to 21 seconds, and a plain meta refresh that lands
 in that gap leaves the browser on its own error page for good, because nothing retries. The script asks for
-this page again every few seconds, shrugs off the refused connections, and reloads once the page says the
-run is over (`<meta name="swirlgate-upgrade">`: running, idle or unknown). Without script the page falls
+its state every few seconds, shrugs off the refused connections, and reloads once the page says the
+run is over (`/updates/state`: running, idle or unknown, one helper call, no page render). Without script the page falls
 back to a meta refresh inside <noscript>. `?refresh=0` is the "stop following" link.
 The outcome afterwards comes from the record the upgrade script left (last_manual, read by
 updates.read_record). The "who" of the last manual run is the audit row, not a field of the record: the
@@ -29,11 +29,16 @@ A viewer reads: no forms, no buttons. Every POST is CSRF + origin checked and au
 from __future__ import annotations
 
 import sqlite3
+import time
 
 from fastapi import Depends, FastAPI, Form, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from swirlgate import audit, users
+
+
+# Shorter than the script's poll interval (4 s), so each poll of a lone tab reads fresh and several tabs share one.
+STATE_TTL = 3.0
 
 
 def _age(seconds) -> str:
@@ -75,6 +80,21 @@ def register(app: FastAPI) -> None:
                     watch=running and request.query_params.get("refresh") != "0",
                     actor=last_run_actor(conn), error=error, confirm_reboot=confirm_reboot,
                     confirm_poweroff=confirm_poweroff)
+
+    # What the following script asks: one small answer, shared by every open tab for the length of one poll
+    # interval, from a helper verb that makes one systemctl call. The page itself costs a render and the whole
+    # status, and every tab asked for it every few seconds.
+    seen: dict = {"at": 0.0, "state": "unknown"}
+
+    @app.get("/updates/state")
+    def updates_state(session: users.Session = Depends(current)):
+        now = time.monotonic()
+        if now - seen["at"] >= STATE_TTL or seen["at"] > now:
+            code, out = stage.priv("updates-running")
+            state = (out or {}).get("state") if not code else None
+            seen["state"] = state if state in ("running", "idle") else "unknown"
+            seen["at"] = now
+        return JSONResponse({"state": seen["state"]}, headers={"Cache-Control": "no-store"})
 
     @app.get("/updates", response_class=HTMLResponse)
     def updates_view(request: Request, session: users.Session = Depends(current),

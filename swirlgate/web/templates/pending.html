@@ -3,12 +3,34 @@
 {% block head %}{% if st.state == "pending" %}<meta http-equiv="refresh" content="5">{% endif %}{% endblock %}
 {% block main %}
 {% if st.error %}<p class="error">{{ gettext(st.error) }}</p>{% endif %}
-{% if st.state == "pending" %}
+{% if st.state == "pending" and rolling_back %}
+<h1>{% trans %}Change on trial{% endtrans %}</h1>
+<p class="warn">{% trans %}The change is being rolled back. This page says when the previous config is back.{% endtrans %}</p>
+{% elif st.state == "pending" and blocked %}
+<h1>{% trans %}Change on trial{% endtrans %}</h1>
+<p class="warn">{{ gettext(blocked) }}</p>
+{% if me.is_admin %}
+<div class="actions">
+<form method="post" action="/changes/rollback" class="inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}"><button class="danger">{% trans %}Roll back now{% endtrans %}</button>
+</form>
+</div>
+{% endif %}
+{% elif st.state == "pending" %}
 <h1>{% trans %}Keep this change?{% endtrans %}</h1>
+{% if busy and not applying %}<p class="warn">{% trans %}The change is still being applied. Wait until this page says it is applied, then confirm.{% endtrans %}</p>{% endif %}
+{% if not applying %}
 {% set left = st.deadline - now %}
 <p class="countdown">{{ left if left > 0 else 0 }} s</p>
 <p>{% trans %}You can still see this page, so the console is reachable. Confirm to keep the change; otherwise it is rolled back when the countdown ends.{% endtrans %}</p>
-{% if me.is_admin %}
+{% endif %}
+{% if st.ports_missing %}
+<p class="warn">{% trans %}These ports of the configuration match no network card of this machine, so they do nothing until that card is fitted:{% endtrans %}</p>
+<ul>{% for p in st.ports_missing %}<li>{{ p.name }} <code>{{ p.mac }}</code></li>{% endfor %}</ul>
+{% endif %}
+{% if applying %}
+<p class="warn">{% trans %}The change is still being applied. Wait until this page says it is applied, then confirm.{% endtrans %}</p>
+{% elif me.is_admin %}
 <div class="actions">
 <form method="post" action="/changes/confirm" class="inline">
   <input type="hidden" name="csrf" value="{{ csrf }}"><button>{% trans %}Confirm{% endtrans %}</button>

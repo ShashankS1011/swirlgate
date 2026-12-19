@@ -81,66 +81,87 @@ Without the repository, install the `.deb` from the
 (`sudo apt install ./swirlgate_<version>_all.deb`); that box then gets no new swirlgate until the source is
 added.
 
+`systemd-networkd` must be enabled first; the package says so when it is not. On a cloud image, where cloud-init
+writes the NIC's network, take the NIC away from cloud-init first (before the apply in step 4): the two commands are in
+the [tested steps](guides/proxmox.md#installing-swirlgate-in-it) (the other steps there are for a Proxmox guest and a
+PPPoE uplink).
+
 <div class="admonition warning" markdown>
-<p class="admonition-title"><strong>The console answers as soon as the package is installed</strong></p>
 
-After `sudo apt install swirlgate` the console listens on port **8443 on every IPv4 address of the machine at once**,
-whatever network each address is on, and no swirlgate firewall exists yet (there is no config). What protects it
-until the first account exists is the **setup code**: the install prints it (`swirlgate: console setup code: …`)
-and `sudo swirlgate setup-code` prints it again. Whoever has the code can create the first account.
+<p class="admonition-title"><strong>The console listens on every address from the moment of the install</strong></p>
 
-On a machine that sits on a shared network, do the setup below at once, or stop the console until you are ready:
-`sudo systemctl stop swirlgate-web.service`, and `sudo systemctl start swirlgate-web.service` when you are. A reboot
-starts it again.
+The package starts the web console on port 8443 on every address of the box, and until a config is applied the box has
+no firewall: anyone who can reach the box can open the page that creates the first console account (it asks for the
+setup code, which `apt` printed and `sudo swirlgate setup-code` prints again). On a network you do not trust, hold it
+back until the config below is applied: `sudo systemctl stop swirlgate-web.service`. The service is enabled, so it
+starts again at the next boot (the reboot below), or at once with `sudo systemctl start swirlgate-web.service`.
 
 </div>
 
-From a fresh install to a first applied config, on a plain Debian 13 (do it at the machine's own screen, or through
-a hypervisor console: the apply below can take the network you are logged in on away):
+On a plain Debian, an SSH session that is already open keeps working through the apply and the confirm and ends at the
+reboot; new SSH logins fail from about a second after the first apply until then, because the rules name the ports
+(`nic0`, ...) and a NIC is given that name only at the next boot. After the reboot SSH answers only at the address
+the config gives the LAN port, not at the address the machine had before. Work from the box's own screen or the
+hypervisor's console; that is the safe way.
 
-1. **Install** from the repository (above), or from the `.deb`. `systemd-networkd` must be enabled first; the
-   package says so when it is not. On a cloud image, where cloud-init writes the NIC's network, turn that off
-   before step 5: the two commands are in the [tested steps](guides/proxmox.md#installing-swirlgate-in-it)
-   (the other steps there are for a Proxmox guest and a PPPoE uplink).
-2. **Find the NICs.** `ip -br link` lists them with their MAC addresses. `swirlgate ports` cannot do it here: it
-   lists the ports *of the config*, and there is none yet (it says *cannot read /etc/swirlgate/swirlgate.toml*).
-3. **Write the config.** Either let swirlgate write the router-shaped one the installer would have written for this
-   machine's wired NICs, pinned by MAC (the lowest PCI address is `nic0`, the WAN, a DHCP client; `nic1` is the LAN,
-   `192.168.2.1/24`, with DHCP; every other NIC is named and down, see [First setup](first-setup.md)):
+The first config, step by step:
 
-    ```
-    swirlgate factory-config > ~/swirlgate.toml
-    ```
+1. **See the NICs.** `swirlgate ports` needs no config and no root. It lists the machine's wired NICs: the name the
+   kernel gives each now (`eth0`, `enp1s0`), its permanent MAC (what a `[[port]] mac` carries), link and speed, the
+   driver and the name `swirlgate factory-config` will give it (`nic0`, `nic1`, ...). Wi-Fi, bridges, VLANs and VPN
+   devices are not listed.
+2. **Write the config.** `swirlgate factory-config` prints the config the installer would have written, and
+   `--mgmt` takes the NIC you are logged in through, as a safety check that it is a wired NIC of this box: its
+   current name, its MAC, or its `nicN` name (the order is the NICs' PCI addresses, lowest first, USB NICs after every
+   PCI one, so the same box always gets the same names; a name that is one NIC's current name and another's `nicN`
+   place is refused, and so is one that matches no NIC; both messages list the NICs). `--mgmt` does not choose a role:
+   with two or more NICs `nic0` is the WAN and `nic1` the LAN (the console and SSH answer there, at
+   `https://192.168.2.1:8443`), with one NIC it is a DHCP client and the console answers there. Keep the box's
+   name with `--hostname "$(hostname)"`; the default is `swirlgate`.
 
-    or copy the example, `cp /usr/share/doc/swirlgate/example.toml ~/swirlgate.toml`
-    (the same file as `examples/example.toml` in the source tree), and put your own NICs in it.
+   ```
+   swirlgate factory-config --mgmt eth0 --hostname "$(hostname)" > swirlgate.toml
+   ```
 
-    A port's name is yours to choose: `nic0`, `lan1`, `wan`. What finds the NIC is its `mac` in a `[[port]]` section,
-    the NIC's own permanent address in lower case, as `ip -br link` prints it (see
-    [`[[port]]`](reference/configuration.md#port)). Networks refer to ports by name, so to map a NIC, put its MAC in a
-    `[[port]]` and its name in a `[[network]]`'s `ports`.
-    A port that is in no network is taken down. The NIC takes its name **at the next boot** (a `.link` file keyed
-    on the MAC), not at the apply.
-4. **Check the file.** `sudo swirlgate validate ~/swirlgate.toml` checks the file against swirlgate's rules (a file
-   that is not valid TOML gets one line with its line and column, and exit status 2). It does **not** look at the
-   hardware: a config whose MACs belong to no NIC of this machine validates, so compare the `mac` of each `[[port]]`
-   with `ip -br link` yourself.
-5. **Apply and confirm.** `sudo swirlgate apply ~/swirlgate.toml`, then `sudo swirlgate confirm`
-   from a second session (the box's own screen, or the hypervisor's console): without the confirm the old state
-   comes back after 90 seconds, which is also what saves you when the apply cut you off. If the 90 seconds pass
-   before you confirm, apply again and confirm in time. Keep the file out of `/etc/swirlgate` until then: the
-   confirm writes it there, and a file that is already there is what a rollback goes back to.
-6. **Reboot** once, so the NICs take the names the config gave them (`ip -br link` shows them). After it,
-   `sudo swirlgate ports` shows each port with its network, its zone and its link; a port that says `missing` has
-   a wrong MAC.
-7. **Open the console** at the address the box has on the LAN (`https://192.168.2.1:8443` with the factory shape),
-   compare the certificate fingerprint the install printed, and enter the setup code. That creates your first
-   console account and opens the [setup wizard](first-setup.md#2-the-setup-wizard).
+   Or copy the example, `cp /usr/share/doc/swirlgate/example.toml swirlgate.toml` (the same file as
+   `examples/example.toml` in the source tree), and put the MACs from step 1 in its `[[port]]` sections.
 
-**What the doctor says on a plain Debian.** `sudo swirlgate doctor` there shows warnings that belong to the
-machine, not to swirlgate: `reboot` (an update waits for a reboot), `secure-boot` (the machine booted in legacy BIOS
-mode), `sudo` (a cloud image's passwordless sudo), `listen` (systemd-resolved answers LLMNR on port 5355) and
-`timezone` (UTC until you set a zone). Each names its fix, and none stops swirlgate from working.
+   A port's name is yours to choose: `nic0`, `lan1`, `wan`. What finds the NIC is its `mac` in a `[[port]]` section,
+   the NIC's own permanent address in lower case (see [`[[port]]`](reference/configuration.md#port)). Networks refer
+   to ports by name, so to map a NIC, put its MAC in a `[[port]]` and its name in a `[[network]]`'s `ports`. A port
+   that is in no network is taken down. The NIC takes its name **at the next boot** (a `.link` file keyed on the MAC),
+   not at the apply.
+3. **Check it.** `sudo swirlgate validate swirlgate.toml` judges the file (a file that is not valid TOML gets one line
+   with its line and column, and exit status 2). On the box, it also warns, with exit status 0, for each port whose
+   MAC no NIC of the machine has: a typo, or a config written for another machine. Checked on another machine, every
+   port gets that warning; it is not an error.
+4. **Apply it.** `sudo swirlgate apply swirlgate.toml`, then `sudo swirlgate confirm` from a second session
+   (the box's own screen, or the hypervisor's console) within 90 s or it rolls back; if the 90 seconds pass before you
+   confirm, apply again and confirm in time. `apply` compares the file's ports with the machine's wired NICs. When none of them matches (the file was made for
+   another machine) it refuses, prints the file's ports and the NICs it found, and changes nothing; `--allow-unmatched-ports`
+   goes on anyway. When some match and some do not, it prints one warning per missing port and applies (a spare for a NIC
+   that is not fitted yet is fine). A NIC that no port names gets no address from swirlgate. Run both from the box's own screen or the hypervisor's console: the rules and the
+   network files name the ports (`nic0`, ...), a NIC gets its name only at the next boot, so the session you applied
+   from is cut in the case that was tested ([Proxmox guide](guides/proxmox.md#installing-swirlgate-in-it)).
+
+   Apply from a copy outside `/etc/swirlgate`, as here: the confirm writes the config into
+   `/etc/swirlgate/swirlgate.toml`. Editing that file in place and applying it works too, and is a change like any
+   other: a rollback goes back to the last confirmed config and keeps your edit in `/var/lib/swirlgate/set-aside`
+   ([Apply and rollback](explanation/how-it-works.md)).
+5. **Reboot once, after `confirm` has returned.** `confirm` writes the naming `.link` files into the initramfs; the
+   reboot after it gives each NIC its port name and starts the network of the config. One reboot is all it takes; a
+   reboot before the confirm rolls the change back. After it, `ip -br link` shows the new names and
+   `sudo swirlgate ports` shows each port with its network, its zone and its link; a port that says `missing` has a
+   wrong MAC. Then `sudo swirlgate doctor`.
+6. **Open the console.** From a computer plugged into the LAN NIC (`nic1`; the only NIC on a one-NIC box),
+   open `https://192.168.2.1:8443` (the box's own screen shows the address and the certificate's fingerprint to compare),
+   and enter the setup code from `sudo swirlgate setup-code`: [First setup](first-setup.md) goes on from there.
+
+**What the doctor says on a plain Debian.** `sudo swirlgate doctor` there may show warnings that belong to the
+machine, not to swirlgate, depending on the image: `reboot` (an update waits for a reboot), `secure-boot` (the machine
+booted in legacy BIOS mode), `sudo` (a cloud image's passwordless sudo), `listen` (systemd-resolved answers LLMNR on
+port 5355) and `timezone` (UTC until you set a zone). Each names its fix, and none stops swirlgate from working.
+
 
 ## After the install
 
@@ -152,8 +173,11 @@ mode), `sudo` (a cloud image's passwordless sudo), `listen` (systemd-resolved an
   other warning names its fix ([Health checks](reference/doctor.md), [Hardening](explanation/hardening.md)).
 
 - System → Backup — point the nightly backup at a disk or share ([Backup](guides/backup.md)).
-- `sudo swirlgate rollback` puts the running **config** back the way it was before the last apply that is
-  still waiting for its confirmation (with nothing waiting it says so and changes nothing, exit code 2);
+- `sudo swirlgate rollback` puts the running **config** back to the last confirmed one: it undoes an apply that is
+  still waiting for its confirmation (exit code 0), and with nothing waiting it puts the confirmed text over
+  `/etc/swirlgate/swirlgate.toml` if you edited that file and did not apply it: it asks first (`--yes` answers for a
+  script), keeps the edit in `/var/lib/swirlgate/set-aside` and exits with 3; with nothing to undo it says so and changes
+  nothing, exit code 2;
   `sudo swirlgate rollback <n>` rolls the whole **operating system** back to a snapshot (a reboot
   finishes it). An install from the ISO puts `/` on btrfs so those snapshots exist — see
   [Snapshots](guides/snapshots.md).
@@ -244,7 +268,7 @@ account).
 
 `sudo swirlgate doctor` then says FAIL for `ssh` (*hardening not installed*) until SSH is hardened again:
 the purge deleted the marker that tells the package this box came from the installer, so the drop-in that turns
-passwords off is placed only once an account has an SSH key. Add the key (the setup wizard, or System → Security) and run
+passwords off is placed only once every account that can become root has an SSH key. Add the key (the setup wizard, or System → Security) and run
 `sudo apt install --reinstall swirlgate`.
 
 On a box that was not installed from the ISO, write the config as in

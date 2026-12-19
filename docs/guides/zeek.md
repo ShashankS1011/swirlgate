@@ -53,20 +53,35 @@ inside address that starts connections, what it did to **other inside hosts** in
 how many distinct hosts and ports it reached, how many connections, and how many of them failed (no
 answer, refused, or reset before the other side sent anything). Connections to the internet are not
 counted. The numbers go to `/var/lib/swirlgate/zeek-scans.json`, readable by root and the console only
-(the addresses are your household's), at most 50 addresses, the busiest first; the brain reads them with
+(the addresses are those of your own devices), at most 50 addresses, the busiest first; the brain reads them with
 the `scans` tool.
 
 A device that knocks on many hosts or ports and mostly gets no answer is a scan, which
 Suricata's rules do not see from inside: the brain raises `zeek.scan` for it (see
-[the signals](brain.md#the-signals)). Without Zeek the tool says *Zeek is not running on any network*.
+[the signals](brain-monitoring.md#the-signals)). Without Zeek the tool says *Zeek is not running on any network*.
 
 ## How it runs
 
 One Zeek cluster on the box: a manager, a proxy, a logger, and one capture worker per watched network.
 Its internal ports listen on `127.0.0.1` only. `swirlgate-zeek.service` runs it and installs the
-config swirlgate rendered before every start, so an apply that changes `[zeek]` restarts it.
+config swirlgate rendered before every start, so an apply that changes `[zeek]`, or a network Zeek watches,
+restarts it (Zeek cannot re-read its layout while it runs). Systemd allows three starts in five minutes; an
+apply clears that count before it restarts Zeek, so a few changes applied and rolled back in a row do not leave
+the unit failed. A Zeek that dies by itself still stops at the limit, and `swirlgate doctor` and the Status page
+show it as failed; a restart an apply cannot complete is reported by that apply.
+Zeek's own files under `/opt/zeek` (`etc/node.cfg`, `etc/networks.cfg` and `share/zeek/site/local.zeek`) are links
+to files swirlgate renders in `/run/swirlgate/zeek/`. While Zeek is installed but `[zeek]` is absent or off, those
+files hold a comment saying so and nothing else, and the service does not start; the links never point at nothing,
+so upgrading or reinstalling Zeek's packages works whether Zeek is on or not.
+A box whose Zeek packages an earlier update left half-configured is finished by hand once, before the next update:
+`sudo install -d /run/swirlgate/zeek && sudo touch /run/swirlgate/zeek/{node.cfg,networks.cfg,local.zeek} && sudo dpkg --configure -a`.
 zeekctl picks those control and broker ports itself, so `swirlgate doctor`'s `listen` check accepts any
 loopback socket owned by `zeek` while the add-on is installed; a `zeek` socket on any other address
 still warns.
+
+`swirlgate doctor` has a `zeek` check for a box with `[zeek]` on: it warns when the add-on is missing or its
+package is not fully installed, when `swirlgate-zeek.service` is not active (and says when systemd stopped
+because of the start limit, with the command that clears it), and when a cluster node is not running. It is a
+warning, never a failure. The Status page shows the same nodes.
 
 A worker per network costs memory: on a small box, watch the networks that matter.

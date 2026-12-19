@@ -4,7 +4,7 @@ An empty form string means "not set" (None). Everything a form cannot get wrong 
 overlaps another network, a port that already belongs to a network, a change that strands a route or an
 existing DHCP server) is caught by `config.validate` inside `edit`, which refuses the change and re-renders
 this page with status 400 and the message. The PPPoE password is stored at once by the root helper (stdin),
-not staged.
+not staged: the add and the edit form carry it (`SecretStep`) and so does the page's own password form.
 """
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ import sqlite3
 from fastapi import Depends, FastAPI, Form, Request
 from fastapi.responses import HTMLResponse
 
-from swirlgate import audit, config, users
+from swirlgate import audit, config, pppoe_secret, users
 from swirlgate.config import Config, Network, Sqm
-from swirlgate.web.pages import FormError, editor
+from swirlgate.web.pages import FormError, SecretStep, check_unchanged, editor
 
 
 def _blank(text: str) -> str | None:
@@ -66,6 +66,14 @@ def set_network(cfg: Config, name: str, ports: list[str], zone: str, fields: dic
         for key, value in fields.items():
             setattr(n, key, value)
     return n
+
+
+def password_step(proto: str, password: str) -> SecretStep:
+    """The PPPoE password typed in the add or the edit form; empty keeps what is stored. It goes to the helper's
+    stdin after the network is staged, as the page's own password form sends it."""
+    if password and proto != "pppoe":
+        raise FormError("a password belongs to a PPPoE network: choose pppoe as the way it gets its address")
+    return SecretStep("pppoe-password", (), password, pppoe_secret.check, ("pppoe.password", ""))
 
 
 def store_pppoe_password(stage, conn: sqlite3.Connection, who: str, password: str) -> str | None:
@@ -125,7 +133,7 @@ def register(app: FastAPI) -> None:
     def networks_add(request: Request, csrf: str = Form(""), name: str = Form(""), zone: str = Form(""),
                      port: str = Form(""), proto: str = Form("static"), address: str = Form(""),
                      gateway: str = Form(""), username: str = Form(""), mtu: str = Form(""),
-                     session: users.Session = Depends(admin),
+                     password: str = Form(""), session: users.Session = Depends(admin),
                      conn: sqlite3.Connection = Depends(get_conn)):
         def fn(cfg: Config):
             new_name = name.strip()
@@ -139,26 +147,32 @@ def register(app: FastAPI) -> None:
                 raise FormError("pick the port this network lives on")
             cfg.networks.append(Network(name=new_name, ports=[port.strip()], zone=zone.strip(),
                                         **net_fields(proto, address, gateway, username, mtu)))
+        try:
+            step = password_step(proto, password)
+        except FormError as e:
+            return networks_page(request, session, 400, str(e))
         return edit(request, session, conn, csrf, "networks.add", fn, "/networks",
-                    lambda e: networks_page(request, session, 400, e))
+                    lambda e: networks_page(request, session, 400, e), step)
 
 
     @app.post("/networks/{name}/edit", dependencies=[Depends(check_origin)])
-    def networks_edit(request: Request, name: str, csrf: str = Form(""), zone: str = Form(""),
+    def networks_edit(request: Request, name: str, csrf: str = Form(""), was: str = Form(""), zone: str = Form(""),
                       proto: str = Form("static"), address: str = Form(""), gateway: str = Form(""),
-                      username: str = Form(""), mtu: str = Form(""),
+                      username: str = Form(""), mtu: str = Form(""), password: str = Form(""),
                       session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         def fn(cfg: Config):
-            n = cfg.network(name)
-            if n is None:
-                raise FormError(f"no network named '{name}'")
+            n = check_unchanged(cfg.network(name), was)
             if cfg.zone(zone.strip()) is None:
                 raise FormError(f"no zone named '{zone.strip()}'")
             n.zone = zone.strip()
             for key, value in net_fields(proto, address, gateway, username, mtu).items():
                 setattr(n, key, value)
+        try:
+            step = password_step(proto, password)
+        except FormError as e:
+            return networks_page(request, session, 400, str(e))
         return edit(request, session, conn, csrf, "networks.edit", fn, "/networks",
-                    lambda e: networks_page(request, session, 400, e))
+                    lambda e: networks_page(request, session, 400, e), step)
 
     # Delete (its DHCP settings go with it; the zone stays)
 

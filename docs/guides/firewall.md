@@ -32,6 +32,20 @@ nothing). `input` is traffic to the box itself, `forward` traffic through it, `o
 Use `drop` towards the internet and `reject` inside, where a quick refusal saves a device waiting for
 a timeout.
 
+<div class="admonition warning" markdown>
+<p class="admonition-title"><strong>A guest network still sees device names</strong></p>
+
+The box's DNS answers the name of a device on any network to a client on any other network, and the address of
+a device back to its name. A zone that cannot reach your other networks can still ask what is on them. There is
+no setting to keep names inside their own network in this release: see
+[Device names are answered on every network](dns.md#device-names-are-answered-on-every-network).
+
+</div>
+
+In the console, **Firewall → Zones & forwarding** lists the zones (a zone's policies are edited in its row,
+**Add a zone** makes a new one). Changes are staged like any other and
+take effect with the next apply.
+
 ## Forwardings
 
 Nothing crosses from one zone to another until a `[[forwarding]]` allows it. Replies to an allowed
@@ -46,6 +60,11 @@ dest = "wan"     # lan may reach the internet
 src = "guest"
 dest = "wan"     # so may guest — and nothing else
 ```
+
+In the console, **Firewall → Zones & forwarding** has the forwardings as a table with one row per source zone
+and one column per destination: tick a box to open that path, untick it to close it. **Save forwardings**
+replaces the whole set at once. Traffic inside one zone is not in the table; it is the zone's own `forward`
+policy.
 
 ## Rules
 
@@ -63,6 +82,12 @@ target = "accept"
 
 Without `dest` the rule is about traffic to the box; with `dest` it is about traffic through it.
 `src_ip` and `dest_ip` narrow it to addresses.
+
+In the console (Firewall → Rules) the rule's name in the table opens the same form as **Add a rule**, filled
+in; **Save** replaces the rule where it stands, so its place in the list, which decides which rule answers
+first, does not change. The rule can be renamed. The change is staged like any other, and a value the add form
+would refuse is refused with the same message. If the rule was changed or removed in another tab after the form
+was opened, the save is refused and says so: open the rule again from the list.
 
 ### Time rules
 
@@ -94,6 +119,10 @@ dest_port = "443"
 ```
 
 `src` is the zone they arrive from, `wan` unless you say otherwise.
+
+In the console (Firewall → Port forwarding) the name in the table opens the add form, filled in; **Save**
+replaces the forwarding where it stands and may rename it. A save from a form that is out of date is refused,
+as for rules.
 
 ## DNS forcing
 
@@ -185,6 +214,51 @@ A running action **survives an apply and a reboot** until its time is up: the ap
 put it back with the time it has left. Nothing lasts longer than 24 hours; for something permanent
 use a quarantine or a block feed.
 
+The time left is counted on the box's own steady clock (its uptime), not on the date and time it shows. It is the clock
+the kernel's own timeouts run on, which stands still while the box is suspended, so the ledger and the kernel's set cannot
+drift apart over a suspend. At every
+look at the list (an add, a release, a look every minute while an action runs, one more when the box stops, which the
+shutdown itself triggers by stopping the unit that put the actions back at boot, and the hourly check) the seconds each action has left are written down, and later what has passed since is taken from the
+uptime of the same boot. A clock that is set wrong for a while and then corrected, in either direction, therefore ends
+nothing early and keeps nothing alive. At boot an action comes back with the time it had left at the last look, whatever the clock shows: after a
+clean shutdown nothing that had ended comes back, and after a power cut an action has the time the box was off, plus up
+to a minute since the last look, more than it would have had until the first look at which the clock is set. The count runs again from the moment the actions are put back (the first look of a boot is made then). The
+time the box was switched off counts too, once the clock can be believed: at the first look of the boot at which the clock
+has been set by a time source (the look every minute, or the one made as the box stops), the time since the last look before the shutdown that nothing
+counted is taken off each action that was running then, once, and an action whose time is used up ends. If the clock had
+not been set by a time source at that last look, or is not set in this boot (no uplink, so no time source is reachable), nothing is taken off and the
+action lasts longer, never shorter: by the whole time the box was down, a plain reboot's ten to twenty seconds
+included. The same holds when the clock of the last looks cannot be believed: a look counts
+only if a time source had set the clock at it and at the look before it in the same boot, and the clock moved like the
+box's steady clock between them (within 5 seconds). So a boot with a single look takes nothing off. Two looks that both
+showed a synchronised clock and disagree mean the clock was set by hand, or jumped with its host, while it still showed
+as synchronised: it is wrong from then on and agrees with itself, so none of that boot's looks is carried, whatever
+comes later, and the action lasts longer. A time source that corrects a wrong clock after boot (the earlier look was not
+synchronised) is the ordinary case and spoils nothing. A clock a time source has set to a wrong time is not defended against. An
+action whose end a look saw stays ended whatever the clock says. The look is filed under the action's number *and* its
+start time, so a record about an earlier action 1 (a database that was made again, an action taken back after nft
+refused it) is never read as another action 1. `swirlgate action list`, the Actions page, the brain's tools and
+`swirlgate doctor` read the running actions and the time they have left the same way the reload does, so a box that
+boots with its clock in the past does not list an ended action as running for years.
+Until a look has named an action, `swirlgate action list` writes its time as `up to 30m00s left`: the most it can have,
+not a count.
+When the box boots, the sets are empty and the kernel has nothing to say, so an action no look names is put back with
+what its own dates leave (its end on the date and time the box shows now, at most its length), and not at all when that
+date says it is over; an action a look names comes back with the time it had left then, as before. The next look takes the
+kernel's time from there. The time each look writes down keeps its fraction of a second, so the list does not run ahead
+of the kernel's own timeout over the minutes an action lasts.
+An action that the look's record does not name (the record was lost, is unreadable or belongs to another action)
+shows its whole length, never more: neither the date and time nor another row's date is believed about it, so a row dated in
+the future (made while the clock was set ahead, or the clock was set back since) changes nothing about any other row, and
+an action you start while the clock is wrong counts down from its own start like any other. No look ends it. The
+kernel is asked instead: the look every minute asks it when (and only when) such an action is running, the package's
+upgrade makes one look as soon as the new code is in place (an action an older version started has no record), and the
+hourly check asks it too. An element its set holds gives the action the time the kernel says it has left, and an action
+whose element the set no longer holds (or whose target a newer action owns) is over. `swirlgate doctor` does not excuse the
+missing address of such an action as "just started": it reports it. `swirlgate action release` lifts what the kernel's set still holds, whatever the
+ledger counts, unless a running action of the same target owns the element; it answers "already ended by itself" only
+when the set has let go as well.
+
 ![Firewall → Actions](../images/console/actions.png#gh-light-mode-only)
 ![Firewall → Actions](../images/console/actions-dark.png#gh-dark-mode-only)
 
@@ -199,13 +273,27 @@ shortcuts start one without typing: **Isolate 30 min** on a device in **Network 
 **Block 30 min** on an alert in **Add-ons → Suricata** (on the address that is not one of the box's
 own networks; no button when both are inside).
 
-**Protected targets.** An address or prefix in `[actions] protected` is never blocked by an action, and a MAC
-address in it is never isolated (list a device's address and its MAC to cover both), and neither are the box's own
-addresses and ports and loopback.
+**Protected targets.** Addresses, prefixes and MAC addresses in `[actions] protected` are never
+blocked or isolated by an action, and neither are the box's own addresses and ports and loopback.
 The list is configuration, so it is staged like any other edit (the form at the bottom of the
-Actions page, one value per line) and applied; a target inside a protected prefix is protected from a block too.
+Actions page, one value per line) and applied; a target inside a protected prefix is protected too.
 The page refuses a protected target with a message and has no way around it. An administrator who
-needs one anyway uses `--force` on the command line.
+needs one anyway uses `--force` on the command line. The list is read from the confirmed configuration and from
+a change that is applied and waits for its confirmation: a host you add is protected from the apply on, a host you
+remove stays protected until you confirm, and a rollback takes back what was only on trial.
+
+A host added to the list while an action against it is running is released at the next reload of the actions (a boot,
+or the hourly check), with *released by [actions] protected* in the ended list.
+
+A protected host is spared by either half of its identity. An address or prefix on the list also protects the
+device that holds it: an isolation of a MAC is refused when the firewall's own tables (the DHCP leases, the
+`[[host]]` entries and the neighbour table) tie that MAC to an address inside a protected address or prefix. A MAC on
+the list protects the addresses the same tables give it: a block of such an address, or of a prefix that covers
+it, is refused. When the list holds an address or prefix and the firewall knows no address at all for the MAC
+it is asked to isolate (no lease, no `[[host]]` entry, not in the neighbour table), it cannot show that the
+device is not a protected one and refuses: *no address of this device is known … nothing was started*.
+The brain is told the same sentence; isolate the device once the box has seen it on the network, or use
+`--force`. With only MACs on the list there is nothing to look up, and an unknown MAC is isolated.
 
 **The brain's own host.** With a [brain](brain.md) paired, its address (`[brain] address`) and its network
 card are never blocked or isolated by an action, not even with `--force`, and a `[[quarantine]]` or a MAC block
@@ -221,7 +309,7 @@ protected = ["192.0.2.10", "198.51.100.0/24", "02:00:00:00:00:01"]
 
 **Testers.** Beside it, `[actions] testers` names the hosts you allow to test the network (a
 scanner, a penetration-testing machine): addresses, MACs or prefixes of at most /24. A person can
-still act on them; the [brain](brain.md#testers-and-attacks-on-protected-hosts) reports their
+still act on them; the [brain](brain-defense.md#testers-and-attacks-on-protected-hosts) reports their
 alerts and never blocks or isolates them.
 
 From a shell on the box (as root, with no apply either):
@@ -284,7 +372,14 @@ did not do its job.
 At boot the running
 actions are back in their sets before the network brings up a bridge or a link (the ruleset and the
 ledger both load before `network-pre.target`), so an isolated device is never forwarded for a moment
-after a reboot.
+after a reboot. The box may boot with its clock far in the past (no battery, no time sync yet), so the ledger keeps
+the time each running action had left at the last look (see above): an action that had ended is never put back, and
+one that was still running comes back for the time it had left then, at most. On a boot that could not use the config
+in `/etc` (the [boot fallback](updates.md#a-config-from-an-earlier-release)) the ruleset is locked until the fallback
+config is activated, which loads the sets from the ledger in the same step: the running actions are in force there too. The first look of the boot is made right after that step, so
+`swirlgate action list` counts down from the start of that boot and agrees with the kernel's sets. When the box is
+locked (no config could be activated, nothing is enforced), `swirlgate action list` says so in its first line: the
+actions are not in force until the box is repaired, and the time shown is what will be put back.
 
 On a single-port network, something on the box itself that sends to an isolated device
 gets an error instead of silence: `ping` from the box prints *sendmsg: No buffer space available*
@@ -304,7 +399,7 @@ is the isolation working, not a full buffer. What it cannot do:
   answered ARP for another device's address (an impersonator) would otherwise keep the box sending that
   address's traffic to the isolated MAC, where it is dropped — the other device then looks cut off too. On a
   single-port network an impersonator that keeps answering can win that question again; on a bridge it cannot.
-  The same goes for the [brain](brain.md#the-brain-on-a-lan-link) on a `lan` link.
+  The same goes for the [brain](brain-link.md#the-brain-on-a-lan-link) on a `lan` link.
 
 - **Block an address** acts only on traffic through the box: an inside address blocked by an action
   still reaches the devices on the box's other bridged ports. To cut off a device inside, isolate its

@@ -3,9 +3,34 @@
    an example, so it is wrapped. #}
 {% block title %}{% trans %}Port forwards · swirlgate{% endtrans %}{% endblock %}
 {% block main %}
+{% macro redirect_fields(f) %}
+  <label>{% trans %}Name{% endtrans %} <input name="name" required maxlength="32" pattern="[A-Za-z0-9_.-]{1,32}" placeholder="web-tls" value="{{ f.name }}"></label>
+  <label>{% trans %}From zone{% endtrans %} <select name="src" required>
+    {% for z in zones %}<option value="{{ z.name }}"{% if z.name == f.src %} selected{% endif %}>{{ z.name }}</option>{% endfor %}
+  </select></label>
+  <label>{% trans %}Protocol{% endtrans %} <select name="proto">
+    <option value="tcp"{% if f.proto == "tcp" %} selected{% endif %}>tcp</option><option value="udp"{% if f.proto == "udp" %} selected{% endif %}>udp</option>
+  </select></label>
+  <label>{% trans %}Arriving on port{% endtrans %} <input name="src_dport" required placeholder="8443 or 27000-27010" value="{{ f.src_dport }}"></label>
+  <label>{% trans %}Destination address{% endtrans %} <input name="dest_ip" required placeholder="192.168.10.5" value="{{ f.dest_ip }}"></label>
+  <label>{% trans %}Destination port{% endtrans %} <input name="dest_port" placeholder="{% trans %}same as above{% endtrans %}" value="{{ f.dest_port }}"></label>
+{% endmacro %}
 <h1>{% trans %}Port forwarding{% endtrans %}</h1>
 <p class="muted">{% trans %}A port forwarding sends traffic that arrives from a zone for one port (or a range) to a machine inside another network. The destination address must be inside a network swirlgate knows. Changes are staged; nothing happens until you apply them on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
+
+{% if form %}
+<section class="panel wide">
+<h2>{% trans name=editing %}Edit port forwarding {{ name }}{% endtrans %}</h2>
+<form method="post" action="/firewall/redirects/{{ editing }}/edit" class="narrow">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="was" value="{{ form.was }}">
+  {{ redirect_fields(form) }}
+  <button>{% trans %}Save{% endtrans %}</button>
+  <a href="/firewall/redirects">{% trans %}Cancel{% endtrans %}</a>
+</form>
+</section>
+{% endif %}
 
 <div class="table-wrap"><table>
   <thead><tr><th>{% trans %}Name{% endtrans %}</th><th>{% trans %}From zone{% endtrans %}</th><th>{% trans %}Proto{% endtrans %}</th><th>{% trans %}Arriving on{% endtrans %}</th><th>{% trans %}Goes to{% endtrans %}</th>
@@ -13,7 +38,7 @@
   <tbody>
   {% for r in redirects %}
   <tr>
-    <td>{{ r.name }}</td>
+    <td>{% if me.is_admin %}<a href="/firewall/redirects?edit={{ r.name | urlencode }}">{{ r.name }}</a>{% else %}{{ r.name }}{% endif %}</td>
     <td>{{ r.src }}</td>
     <td>{{ r.proto }}</td>
     <td><code>{{ r.src_dport }}</code></td>
@@ -33,20 +58,11 @@
 </table></div>
 
 {% if me.is_admin %}
-<details{% if error %} open{% endif %}>
+<details{% if error and not form %} open{% endif %}>
 <summary>{% trans %}Add a port forwarding{% endtrans %}</summary>
 <form method="post" action="/firewall/redirects/add" class="narrow">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label>{% trans %}Name{% endtrans %} <input name="name" required maxlength="32" pattern="[A-Za-z0-9_.-]{1,32}" placeholder="web-tls"></label>
-  <label>{% trans %}From zone{% endtrans %} <select name="src" required>
-    {% for z in zones %}<option value="{{ z.name }}">{{ z.name }}</option>{% endfor %}
-  </select></label>
-  <label>{% trans %}Protocol{% endtrans %} <select name="proto">
-    <option value="tcp">tcp</option><option value="udp">udp</option>
-  </select></label>
-  <label>{% trans %}Arriving on port{% endtrans %} <input name="src_dport" required placeholder="8443 or 27000-27010"></label>
-  <label>{% trans %}Destination address{% endtrans %} <input name="dest_ip" required placeholder="192.168.10.5"></label>
-  <label>{% trans %}Destination port{% endtrans %} <input name="dest_port" placeholder="{% trans %}same as above{% endtrans %}"></label>
+  {{ redirect_fields({"name": "", "src": "", "proto": "tcp", "src_dport": "", "dest_ip": "", "dest_port": ""}) }}
   <button>{% trans %}Add port forwarding{% endtrans %}</button>
 </form>
 </details>

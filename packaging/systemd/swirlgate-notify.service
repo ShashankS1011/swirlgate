@@ -1,7 +1,9 @@
 [Unit]
 Description=swirlgate: send the queued notifications ([[notify]] channels)
-After=network-online.target
-Wants=network-online.target
+# Not the target that waits for the uplink: it holds a send back as long as the WAN is down, and a destination on
+# the LAN is reachable without it. A send that finds no route yet is tried again (swirlgate/notify.py); a message
+# that fails stays in the spool.
+After=network.target
 
 [Service]
 Type=oneshot

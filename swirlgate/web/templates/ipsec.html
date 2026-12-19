@@ -1,13 +1,25 @@
 {% extends "base.html" %}
 {% block title %}{% trans %}IPsec · swirlgate{% endtrans %}{% endblock %}
 {% block main %}
+{% macro tunnel_fields(f) %}
+    <label>{% trans %}Zone{% endtrans %} <select name="zone" required>{% for z in zones %}<option{% if z == f.zone %} selected{% endif %}>{{ z }}</option>{% endfor %}</select></label>
+    <label>{% trans %}Remote{% endtrans %} <input name="remote" placeholder="203.0.113.9" required value="{{ f.remote }}" title="{% trans %}the peer: an IPv4 address or a host name{% endtrans %}"></label>
+    <label>{% trans %}Local subnets{% endtrans %} <input name="local_subnets" placeholder="192.168.40.0/24" required value="{{ f.local_subnets }}" title="{% trans %}what this side offers into the tunnel; comma-separated{% endtrans %}"></label>
+    <label>{% trans %}Remote subnets{% endtrans %} <input name="remote_subnets" placeholder="10.20.0.0/24" required value="{{ f.remote_subnets }}" title="{% trans %}what is behind the peer; comma-separated{% endtrans %}"></label>
+    <label>{% trans %}Proposals{% endtrans %} <select name="proposals">
+      {% for p in proposals %}<option{% if p == f.proposals %} selected{% endif %}>{{ p }}</option>{% endfor %}
+    </select></label>
+    <label class="check"><input type="checkbox" name="initiate"{% if f.initiate %} checked{% endif %}> {% trans %}This box dials{% endtrans %}</label>
+    <label>{% trans %}Local id{% endtrans %} <input name="local_id" value="{{ f.local_id }}" placeholder="{% trans %}optional; default: this box's address{% endtrans %}"></label>
+    <label>{% trans %}Remote id{% endtrans %} <input name="remote_id" value="{{ f.remote_id }}" placeholder="{% trans %}optional; default: remote{% endtrans %}"></label>
+{% endmacro %}
 <h1>{% trans %}IPsec site-to-site{% endtrans %}</h1>
 
 {% if not installed %}
 <p>{% trans %}strongSwan is an add-on, and it is not on this box yet. <a href="/addons">Install the IPsec add-on first</a>; its tunnels appear here once it is installed.{% endtrans %}</p>
 {% else %}
-<p class="muted">{% trans %}Routed tunnels to another gateway. Each tunnel is an interface in a zone, like a <a href="/wireguard">WireGuard</a> one: what its peers may reach is set on the <a href="/firewall">Firewall</a> page. Changes are staged until you apply them on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
-<p class="help">{% trans %}Each tunnel's pre-shared key is <strong>not</strong> in the config: it lives in a root-only file on this box, is never in the history or a backup, and is never shown back — except once, for a key you generate here, because the other end needs it. A tunnel with no key is skipped at apply and says so.{% endtrans %}</p>
+<p class="muted">{% trans %}Tunnels to another gateway. Each tunnel is an interface in a zone, like a <a href="/wireguard">WireGuard</a> one: what its peers may reach is set on the <a href="/firewall">Firewall</a> page. Active once applied on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
+<p class="help">{% trans %}A tunnel's pre-shared key is <strong>not</strong> in the config, the history or a backup: it is kept in a root-only file on this box and never shown back. The one exception: a key you generate here is shown once, because the other end needs it. A tunnel with no key is skipped at apply.{% endtrans %}</p>
 {% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
 {% if notice %}<p class="ok">{{ gettext(notice) }}</p>{% endif %}
 
@@ -20,18 +32,33 @@
 </div>
 {% endif %}
 
+{% if form %}
+<section class="panel wide">
+  <h2>{% trans name=editing %}Edit tunnel {{ name }}{% endtrans %}</h2>
+  <form method="post" action="/ipsec/{{ editing }}/edit" class="narrow">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="was" value="{{ form.was }}">
+    {{ tunnel_fields(form) }}
+    <label>{% trans %}New pre-shared key (optional){% endtrans %} <input type="password" name="key" autocomplete="new-password" maxlength="256"></label>
+    <button>{% trans %}Save{% endtrans %}</button>
+    <a href="/ipsec">{% trans %}Cancel{% endtrans %}</a>
+  </form>
+  <p class="help">{% trans %}The name cannot be changed. Leave the new key empty to keep the stored one. A new key replaces it as soon as you press Save; a discard or a rollback does not bring the old one back. A running tunnel changes when you apply.{% endtrans %}</p>
+</section>
+{% endif %}
+
 <div class="table-wrap"><table>
   <thead><tr><th>{% trans %}Name{% endtrans %}</th><th>{% trans %}Zone{% endtrans %}</th><th>{% trans %}Remote{% endtrans %}</th><th>{% trans %}Local → remote subnets{% endtrans %}</th><th>{% trans %}Proposals{% endtrans %}</th><th>{% trans %}Dials{% endtrans %}</th><th>{% trans %}Key{% endtrans %}</th><th>{% trans %}State{% endtrans %}</th><th>{% trans %}Since{% endtrans %}</th><th>{% trans %}Traffic (rx / tx){% endtrans %}</th>{% if me.is_admin %}<th></th>{% endif %}</tr></thead>
   <tbody>
   {% for r in tunnels %}
   <tr>
-    <td>{{ r.t.name }}</td>
+    <td>{% if me.is_admin %}<a href="/ipsec?edit={{ r.t.name | urlencode }}">{{ r.t.name }}</a>{% else %}{{ r.t.name }}{% endif %}</td>
     <td>{{ r.t.zone }}</td>
     <td>{{ r.t.remote }}</td>
     <td><code>{{ r.t.local_subnets | join(", ") }}</code> → <code>{{ r.t.remote_subnets | join(", ") }}</code></td>
     <td>{{ r.t.proposals }}</td>
     <td>{% if r.t.initiate %}{% trans %}this box{% endtrans %}{% else %}{% trans %}the peer{% endtrans %}{% endif %}</td>
-    <td>{% if r.live and r.live.psk %}<span class="ok">{% trans %}set{% endtrans %}</span>{% else %}<span class="warn">{% trans %}missing{% endtrans %}</span>{% endif %}</td>
+    <td>{% if r.live and r.live.psk %}<span class="ok">{% trans %}set{% endtrans %}</span>{% elif not r.live and r.t.name in state.get("stored", []) %}<span class="ok">{% trans %}stored{% endtrans %}</span>{% else %}<span class="warn">{% trans %}missing{% endtrans %}</span>{% endif %}</td>
     <td>{% if r.live and r.live.state == "up" %}<span class="ok">{% trans %}up{% endtrans %}</span>
         {% elif r.live and r.live.state == "connecting" %}<span class="warn">{% trans %}connecting{% endtrans %}</span>
         {% else %}<span class="muted">{% trans %}down{% endtrans %}</span>{% endif %}</td>
@@ -40,7 +67,7 @@
     {% if me.is_admin %}<td>
       <form method="post" action="/ipsec/{{ r.t.name }}/psk" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <input type="password" name="key" placeholder="{% trans %}the pre-shared key{% endtrans %}" autocomplete="off">
+        <input type="password" name="key" placeholder="{% trans %}the pre-shared key{% endtrans %}" autocomplete="new-password">
         <button class="small">{% trans %}Set key{% endtrans %}</button>
         <button class="small" name="generate" value="1">{% trans %}Generate{% endtrans %}</button>
       </form>
@@ -52,7 +79,7 @@
   {% endfor %}
   </tbody>
 </table></div>
-<p class="help">{% trans %}A key set or generated here is stored at once, but a running tunnel is not touched: <strong>apply to (re)load it</strong> from the <a href="/changes">Changes</a> page.{% endtrans %}</p>
+<p class="help">{% trans %}A key set or generated here is stored at once, but a running tunnel keeps its old key: <strong>apply</strong> on the <a href="/changes">Changes</a> page to load it.{% endtrans %}</p>
 
 {% if me.is_admin %}
 <details>
@@ -61,19 +88,12 @@
   <form method="post" action="/ipsec/add" class="narrow">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>{% trans %}Name{% endtrans %} <input name="name" placeholder="office" required pattern="[a-z][a-z0-9-]{0,9}" title="{% trans %}lowercase letters, digits and '-', up to 10 (the interface is xfrm-<name>){% endtrans %}"></label>
-    <label>{% trans %}Zone{% endtrans %} <select name="zone" required>{% for z in zones %}<option>{{ z }}</option>{% endfor %}</select></label>
-    <label>{% trans %}Remote{% endtrans %} <input name="remote" placeholder="203.0.113.9" required title="{% trans %}the peer: an IPv4 address or a host name{% endtrans %}"></label>
-    <label>{% trans %}Local subnets{% endtrans %} <input name="local_subnets" placeholder="192.168.40.0/24" required title="{% trans %}what this side offers into the tunnel; comma-separated{% endtrans %}"></label>
-    <label>{% trans %}Remote subnets{% endtrans %} <input name="remote_subnets" placeholder="10.20.0.0/24" required title="{% trans %}what is behind the peer; comma-separated{% endtrans %}"></label>
-    <label>{% trans %}Proposals{% endtrans %} <select name="proposals">
-      {% for p in proposals %}<option{% if p == "modern" %} selected{% endif %}>{{ p }}</option>{% endfor %}
-    </select></label>
-    <label class="check"><input type="checkbox" name="initiate" checked> {% trans %}This box dials{% endtrans %}</label>
-    <label>{% trans %}Local id{% endtrans %} <input name="local_id" placeholder="{% trans %}optional; default: this box's address{% endtrans %}"></label>
-    <label>{% trans %}Remote id{% endtrans %} <input name="remote_id" placeholder="{% trans %}optional; default: remote{% endtrans %}"></label>
+    {{ tunnel_fields({"zone": "", "remote": "", "local_subnets": "", "remote_subnets": "", "proposals": "modern", "initiate": true, "local_id": "", "remote_id": ""}) }}
+    <label>{% trans %}Pre-shared key (optional){% endtrans %} <input type="password" name="key" autocomplete="new-password" maxlength="256"></label>
+    <label class="check"><input type="checkbox" name="generate" value="1"> {% trans %}Make a key for me and show it once{% endtrans %}</label>
     <button>{% trans %}Add tunnel{% endtrans %}</button>
   </form>
-  <p class="help">{% trans %}Give the tunnel its own zone, so its traffic is allowed exactly where you want on the <a href="/firewall">Firewall</a> page. The key is not asked here: the tunnel shows <em>missing</em> until you set one, and it is skipped at apply until then.{% endtrans %}</p>
+  <p class="help">{% trans %}Give the tunnel its own zone; where its traffic may go is set on the <a href="/firewall">Firewall</a> page. A key typed or generated here is stored on this box as soon as you send this form (root only; never in the config, its history or a backup listing, and never shown back). The tunnel itself waits for Apply; if the change is not applied or is rolled back, the key is removed. A tunnel without a key shows <em>missing</em> and is skipped at apply.{% endtrans %}</p>
   {% else %}
   <p class="muted">{% trans %}Add a zone on the <a href="/firewall">Firewall</a> page first: a tunnel belongs to one.{% endtrans %}</p>
   {% endif %}

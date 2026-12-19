@@ -140,3 +140,12 @@ def test_doh_module_is_registered_before_dhcp():
     from swirlgate.modules import all_modules
     names = [m.name for m in all_modules()]
     assert "doh" in names and names.index("doh") < names.index("dhcp")
+
+
+def test_the_install_clears_a_failure_of_the_units_it_masks():
+    """Debian's dnscrypt-proxy units start with their own package, before swirlgate's install script masks them; one
+    that failed by then would stay listed as failed, masked, until the next boot."""
+    text = (Path(__file__).resolve().parent.parent / "packaging/debian/postinst").read_text()
+    units = "dnscrypt-proxy.service dnscrypt-proxy.socket dnscrypt-proxy-resolvconf.service"
+    mask, clear = text.index(f"systemctl mask {units}"), text.index(f"systemctl reset-failed {units}")
+    assert mask < text.index("systemctl stop dnscrypt-proxy.socket dnscrypt-proxy.service") < clear

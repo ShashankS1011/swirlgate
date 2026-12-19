@@ -66,11 +66,15 @@ def client_key(cid) -> str | None:
 WATCH_EVERY = 15        # how often the round's thread polls while a model call runs
 STEP_KEEP = 8           # ... at most this many bands kept
 STEP_KEEP_S = 2 * 3600  # ... each for this long after it, plus its width
+FUTURE_EVIDENCE_S = 120  # evidence stamped later than the firewall's own clock by more than this is not new
 BAND_MAX_S = 15 * 60    # a band is at most this wide; a larger step is kept by arrival (`Book.big`)
 BIG_KEEP_S = 24 * 3600  # ... such a step is kept this long
 KEPT_MAX_S = 15 * 60    # a kept urgent older than this is dropped, not sent late
+OWED_ACT_S = defense.MODEL_RETRY_MAX_S   # a verdict the link's drop cut short is acted on at most this long after it
+CEILING_PROBE_S = 600   # a raise a ceiling held is asked again blind (no `may_enter`) at most this often per incident
 RULE_WAIT_S = 45        # ... and how long the incident under triage waits for its own verdict before its rule acts
 REPORTS_BY_MODEL = 3    # final reports the model writes per hand-over; the rest come from the record
+LOOK_WAIT_S = 300       # an incident due this long is looked at with the first, whatever its rank (`_look_rank`)
 REPORT_STALE_S = 900    # ... and one that waited this long for the worker is written from the record
 
 
@@ -252,6 +256,11 @@ class _Told:
         # so a reader takes only the record of its own call (defense.put_back_of).
         self.put_back: defense.PutBack | None = None
         self.seq = 0
+        # The messages the firewall took through this channel, as (severity, title), in order: what a look that a
+        # dropped link cut short must not say again. `skip` is the same list from the look before the drop: a message
+        # of the same severity and title is not sent a second time (each entry once).
+        self.went: list[tuple[str, str]] = []
+        self.skip: list[tuple[str, str]] = []
 
     def call(self, tool: str, args: dict | None = None):
         if tool == "notify":
@@ -263,6 +272,15 @@ class _Told:
             if permit.notify == "warn" and severity == "urgent":
                 log.event("notify_held", incident=self.inc.id, why=permit.status)
                 return {"queued": False, "not_sent": "held by a person's decision"}
+            key = (severity, (args or {}).get("title")) if isinstance(args, dict) else None
+            if key in self.skip:
+                self.skip.remove(key)
+                log.event("notify_already_sent", incident=self.inc.id, severity=severity)
+                return {"queued": True, "already_sent": True}
+            out = self._channel.call(tool, args) if args is not None else self._channel.call(tool)
+            if key is not None:
+                self.went.append(key)
+            return out
         if tool != "mode_set" or not isinstance(args, dict) or self._rechecking:
             return self._channel.call(tool, args) if args is not None else self._channel.call(tool)
         self.seq += 1
@@ -425,8 +443,11 @@ class Pipeline:
         self._mode_info: dict | None = None             # the last confirmed mode_get answer
         self._unsure_said: set[str] = set()             # incidents whose evidence time was undecidable
         self._last_round: float | None = None
+        self._future_held = False                       # the last poll's future-dated evidence was read again
         self._not_isolated_held: list = []              # "NOT isolated" urgents kept to the round's end
         self._held_seen: dict = {}                      # incident id -> the evidence a held look already saw
+        self._due_since: dict[str, float] = {}          # incident id -> when it first was due and not yet looked at
+        self._shown: dict[str, dict] = {}               # incident id -> the shape of the signals its model was shown
         self._owner_seen = None                         # the owner's lists the last round had
         self._before_round: dict[str, set[int]] = {}    # the actions before the round's first rules
         # A verdict whose own action was left undone after it raised the mode: its message, held while the second
@@ -448,11 +469,48 @@ class Pipeline:
             if inc is not None and not inc.reported and abs(inc.opened_at - opened) < 1e-3:
                 inc.reported, self.dirty = True, True
                 log.event("incident_report_already_written", incident=iid)
+        self._second_looking: set[str] = set()           # incidents inside their second look (it asks the model)
+        self._rule_resumed: set[str] = set()             # incidents whose rule's look goes on to the model
+        self._cause_of: dict[str, str] = {}              # the cause of an incident's last no-verdict look
         self.cut = cutnotice.CutNotice()                # a cut alert picture is told once
 
     def _fw(self, agent_time: float) -> float:
         """An agent-clock moment on the firewall's clock, with this round's offset."""
         return self.fwclock.fw(agent_time)
+
+    def _not_from_the_future(self, found: list, now: float) -> list:
+        """The signals whose evidence is dated after the firewall's own clock (`FUTURE_EVIDENCE_S` of slack): that is
+        no alert of the last minutes but one from a clock that was ahead, read again because this one was set back.
+        New evidence never is. Only judged while the firewall's clock is measured steadily and freshly
+        (`FwClock.reading`); a signal with no time stays."""
+        fw_now = self.fwclock.reading(now)
+        if fw_now is None:
+            return found
+        return [s for s in found if not isinstance(s.at, (int, float)) or isinstance(s.at, bool)
+                or s.at <= fw_now + FUTURE_EVIDENCE_S]
+
+    def _evaluate(self, prev, cur, now: float) -> list:
+        """The signals of this poll, less those dated after the firewall's own clock. A poll that shows such a signal
+        is first taken as not yet read: the baseline the signals are made against goes back to what it was, and the
+        next round reads the same evidence again, by when the heartbeat after a step of the firewall's clock has said
+        so and real evidence is no longer taken for old (the guard looks at a measure that is fresh and agrees, but a
+        step can come between the measure and the alert). Only a signal that is still in the future then is dropped for
+        good, and the baseline moves on."""
+        guarded = self.fwclock.reading(now) is not None
+        saved = copy.deepcopy(self.state.__dict__) if guarded and not self._future_held else None
+        found = signals.evaluate(prev, cur, self.state)             # firewall times as given
+        kept = self._not_from_the_future(found, now) if guarded else found
+        if len(kept) == len(found):
+            self._future_held = False
+            return found
+        if saved is not None:
+            self.state.__dict__.clear()
+            self.state.__dict__.update(saved)
+            self._future_held = True
+            log.event("evidence_held_one_round", dropped=len(found) - len(kept))
+            return []
+        log.event("evidence_from_the_future", dropped=len(found) - len(kept))
+        return kept
 
     def _usable_model(self):
         m = self.model_state
@@ -523,7 +581,7 @@ class Pipeline:
             measure = self.fw_offset()                      # the last heartbeat's measure
             if measure != self._last_beat:                  # the same (stale) measure is added once
                 self._last_beat = measure
-                self.fwclock.add(measure)
+                self.fwclock.add(measure, at=now)
         before = self.fwclock.offset
         self.fwclock.begin_round()                          # one offset for the whole round
         self._step_seen(now, before, self.fwclock.offset)
@@ -535,7 +593,8 @@ class Pipeline:
             self._resume_reports(channel, mode, now)
         if self.own_refused is not None:
             self.state.own_refused = [(float(a), None if b is None else float(b)) for a, b in self.own_refused()]
-        found = signals.evaluate(prev, cur, self.state)    # firewall times as the firewall gave them
+        self.state.th = getattr(self.model_state, "thresholds", None) or signals.DEFAULT_THRESHOLDS
+        found = self._evaluate(prev, cur, now)
         try:
             self.cut.on_poll(channel, cur, now)
         except Exception as e:                          # noqa: BLE001 — a message about the picture never stops the round
@@ -544,6 +603,7 @@ class Pipeline:
             self.book.seed(self.seq())                  # ids continue from what the firewall holds
         due = self.book.add(found, now, self._fw(now))
         changed = self._reports_done() or bool(found)
+        self._repeat_reports(channel)
         # Decide with the firewall's mode, not the round's, whenever the two disagree with the defense the agent holds
         # (a person lowered the mode, or the heartbeat is older than the agent's own raise): only the firewall's answer may
         # end the agent's defense.
@@ -575,7 +635,12 @@ class Pipeline:
         if again:
             changed = True
             due = due + [inc for inc in again if inc not in due]
+        again = self._owed_due(now)                         # a verdict a dropped link cut short
+        if again:
+            changed = True
+            due = due + [inc for inc in again if inc not in due]
         self.seen_in_defense = set()
+        due = self._in_look_order(due, now)
         try:
             self._before_round = {}
             self._send_unsent()                         # what a dropped channel kept back
@@ -633,7 +698,7 @@ class Pipeline:
             if rule is not None and isinstance(rule.get("rearmed"), list) and len(rule["rearmed"]) == 3:
                 rule["at"], rule["seen"], rule["agent"] = rule.pop("rearmed")
                 pending = rule
-            codes = (calibration.ATTACK_CODES if rule.get("rule") == "protected" else defense.FALLBACK_CODES) \
+            codes = (calibration.ATTACK_CODES if rule.get("rule") == "protected" else defense.fallback_codes_of(inc)) \
                 if rule is not None else None
             if not incidents.judge_new(inc, pending["at"], pending["seen"], codes):
                 continue                                # old evidence only: nothing
@@ -719,12 +784,19 @@ class Pipeline:
         `mode_get`, the permit, the tool list)."""
         cause = pending.get("cause")
         if cause == "not_granted":                     # the tool list alone (in defense too)
-            return "isolate_device" in defense.listed_names(channel)
+            return "isolate_device" in defense.listed_to_act(channel)
         if cause == "ceiling":
             if not self._confirmed:
                 self._mode_now(channel, mode)
             info = self._mode_info if isinstance(self._mode_info, dict) else {}
-            return info.get("mode") == "defense" or info.get("may_enter") == "defense"
+            if info.get("mode") == "defense" or info.get("may_enter") == "defense":
+                return True
+            if info.get("may_enter") is not None:
+                return False                # the firewall says its ceiling: a lower one is a ceiling that stays
+            # A firewall that does not say its ceiling: the raise is asked again on newer evidence, at most once in
+            # CEILING_PROBE_S after the last attempt (every attempt, refused again or not, dates `agent`); the
+            # firewall refuses it cheaply while the ceiling is still low
+            return now - float(pending.get("agent") or 0) >= CEILING_PROBE_S
         if cause == "hold":
             return permit.raise_defense and permit.act
         if cause == "release":
@@ -778,7 +850,7 @@ class Pipeline:
                 continue
             if incidents.judge_new(inc, until, until, calibration.ATTACK_CODES):
                 inc.protected_rule = False
-            if incidents.judge_new(inc, until, until, defense.FALLBACK_CODES):
+            if incidents.judge_new(inc, until, until, defense.fallback_codes_of(inc)):
                 inc.fallback = False
             inc.triaged_score, inc.defense_score = None, None
             inc.rearm_kind = "removal"
@@ -1071,7 +1143,6 @@ class Pipeline:
         if after != before and self._first_measure:
             log.event("firewall_offset_first", offset_s=after)          # a start: no step
         elif after != before:
-            size = abs(after - before)
             # The step's moment on the lower clock to its moment on the higher one: a backward step's old stamps and new
             # stamps overlap exactly there (its size); the rounds around it add how late it was seen.
             sensed = self._sensed_at if self._pending and self._sensed_at is not None else now
@@ -1318,7 +1389,7 @@ class Pipeline:
                 continue
             if incidents.judge_new(inc, at, seen, calibration.ATTACK_CODES):
                 inc.protected_rule = False
-            if incidents.judge_new(inc, at, seen, defense.FALLBACK_CODES):
+            if incidents.judge_new(inc, at, seen, defense.fallback_codes_of(inc)):
                 inc.fallback = False
             inc.triaged_score, inc.defense_score = None, None
             when = defense.when_text(at)
@@ -1336,7 +1407,6 @@ class Pipeline:
         usual, and so is every incident when no person changed the mode since its evidence. True: skipped."""
         if not self._person_held(inc):
             return False
-        at = self.book.person_mode_at
         inc.defense_score = inc.score                   # looked at in defense: not asked again at this score
         self.seen_in_defense.add(inc.id)
         if inc.tester or inc.protected_src:            # nothing would be done for it anyway; no message
@@ -1373,7 +1443,6 @@ class Pipeline:
             return False                                # not granted in this mode: nothing to compare with
         rows = [r for r in (out.get("live") or []) + (out.get("recent") or []) if isinstance(r, dict)] \
             if isinstance(out, dict) else []
-        live = [r for r in (out.get("live") or []) if isinstance(r, dict)] if isinstance(out, dict) else []
         fw_now = self._fw(now)
         changed = False
         for inc, entries, ref in cands:
@@ -1385,8 +1454,6 @@ class Pipeline:
             def mine(r):
                 t = defense.norm_target(r.get("target"))
                 return t in names or (not any_mac and r.get("kind") == "isolate_device")
-            if defense.held_isolate(channel, inc, out) is not None:
-                continue                                # truly held now (an isolation of its MAC): nothing to tell
             times, own = [], False
             for r in rows:
                 if not mine(r):
@@ -1401,6 +1468,10 @@ class Pipeline:
                 own = own or (named and bool(ok))
             if not times:
                 continue
+            # Read only now: it costs a lease and a neighbour read on the firewall, and an incident without a change
+            # offers nothing whether it is held or not.
+            if defense.held_isolate(channel, inc, out) is not None:
+                continue                                # truly held now (an isolation of its MAC): nothing to tell
             inc.offered_change, changed = float(max(times)), True
             entry = entries[-1]
             if str(entry.get("why") or "").startswith(defense.NO_MAC_WHY):
@@ -1684,8 +1755,38 @@ class Pipeline:
         due = (inc.triaged_score, inc.defense_score, inc.told)
         acted, self.defense.covered_now, self.defense.quiet = len(inc.acted), False, False
         defense.REFUSED_HELD.pop(inc.id, None)
-        with self._held(inc, mode, channel):
-            out = self._look(channel, inc, mode, now)
+        self.defense.rule_device.pop(inc.id, None)
+        latch = {"fallback": inc.fallback, "protected_rule": inc.protected_rule, "triaged_score": inc.triaged_score,
+                 "told": inc.told, "failures": inc.failures, "failed_at": inc.failed_at,
+                 "first_failed_at": inc.first_failed_at}
+        had = len(inc.acted)
+        cut = inc.verdict_owed if inc.id not in self._second_looking else None
+        prior: list = []
+        if cut is not None and cut.get("cut"):
+            prior = [tuple(x) for x in cut.get("sent") or []]   # what the look before the drop already said
+            channel.skip = list(prior)
+            if cut["answer"] is None:
+                latch, had = dict(cut["latch"]), cut["n"]       # a look begun again keeps the marks from before the first
+        try:
+            with self._held(inc, mode, channel):
+                out = self._look(channel, inc, mode, now)
+        except ChannelDown:
+            sent = (prior + list(channel.went))[-incidents.OWED_SENT_MAX:]
+            if inc.verdict_owed is not None:
+                inc.verdict_owed["cut"] = True          # the drop cut it short: owed from here on, also across a restart
+                inc.verdict_owed.pop("sent", None)
+                if sent:
+                    inc.verdict_owed["sent"] = [list(k) for k in sent]
+            elif len(inc.acted) > had or any(getattr(inc, k) != v for k, v in latch.items()):
+                # No verdict yet: a rule's effects, or the marks that say the incident was looked at, were already
+                # written. What the rule did is told, and what it did not do is done, when the link is back.
+                inc.verdict_owed = incidents.owed_of({"answer": None, "at": self._seen_at(now), "n": had, "cut": True,
+                                                      "latch": latch, "sent": sent,
+                                                      "cause": self._cause_of.get(inc.id),
+                                                      "device": self.defense.rule_device.get(inc.id)})
+            self._save_book()
+            raise
+        inc.verdict_owed = None                         # the look ended: what the verdict asked for was done or said
         if self.defense.covered_now and len(inc.acted) == acted \
                 and not [e for e in self.defense.undone if defense.person_should(e) or defense.mode_gated(e)]:
             # (`told`, the no-verdict notice's once-per-incident, stays: else a held device below defense would get that
@@ -1707,7 +1808,7 @@ class Pipeline:
         seen = self._held_seen.get(inc.id)
         if seen is not None and seen[0] == inc.evidence_at:
             return True                                 # nothing newer than the held look: nothing new to judge
-        if "actions" not in defense.listed_names(channel):
+        if "actions" not in defense.listed_to_act(channel):
             return False
         try:
             ledger = channel.call("actions")
@@ -1744,10 +1845,26 @@ class Pipeline:
         self._judge(channel, inc)
         if self._refused(channel, inc, now):
             return mode
-        if self._held_look(channel, inc, now):
+        owed = inc.verdict_owed if inc.verdict_owed is not None and inc.verdict_owed.get("cut") \
+            and inc.id not in self._second_looking else None      # (a second look asks the model: the record is the first's)
+        if owed is not None and owed["answer"] is None:
+            ended = self._resume_rule(channel, inc, owed, mode, now)
+            if ended is not None:
+                return ended
+            owed = None
+        if owed is not None:
+            self._adopt_lost(channel, inc, owed, now)
+            moved = self._moved_on(channel, inc, owed)
+            if moved is not None or (self._owed_lapsed(inc, owed, now) and self._had_work(owed, mode)):
+                return self._tell_lapsed(channel, inc, owed, mode, now, moved)
+        elif inc.id in self._rule_resumed:
+            self._rule_resumed.discard(inc.id)          # held by the rule's own isolation: the model is still asked
+        elif self._held_look(channel, inc, now):
             return mode
         model = self._usable_model()
-        if model is not None and not self.guard.allow(now):
+        if owed is not None:
+            pass                                        # carried out from the record: no model, no guard
+        elif model is not None and not self.guard.allow(now):
             self.book.mark_triaged(inc.id, None, now)
             before = len(inc.acted)
             mode, _ = self._rules(channel, inc, mode, now, verdicts.OVER_LIMIT)     # no verdict is no verdict
@@ -1756,18 +1873,26 @@ class Pipeline:
             acted = len(inc.acted) > before or bool(self.defense.undone)
             verdicts.over_limit(channel, inc, self.guard.busy_notice(now), acted=acted)
             return mode
-        if model is None:
+        if model is None and owed is None:
             configured = getattr(self.model_state, "model", None) is not None
             return self._no_verdict(channel, inc, mode, now, verdicts.NO_PROBE if configured else verdicts.NO_MODEL_SET,
                                     called=False)
         owner = calibration.owner_of(self.model_state)              # protected hosts, declared testers
-        same = self._same_client(channel, inc, now)
-        before = self._before_round.pop(inc.id) if inc.id in self._before_round else {id(a) for a in inc.acted}
-        mode = self._protected_rule_at_once(channel, inc, mode, now, owner)
-        self._round_mode = mode
         relook = inc.id in self._relooking
         self._relooking.discard(inc.id)
-        out, seen_score, grew = self._triage_watched(channel, inc, model, mode, owner, same)
+        if owed is not None:
+            # The verdict was given before the link dropped: what it asked for is carried out now, from the record
+            same, seen_score, grew = None, inc.triaged_score, False
+            before = {id(a) for a in inc.acted[:owed["n"]]}
+            self._before_round.pop(inc.id, None)
+            out = loop.Outcome(True, answer=owed["answer"])
+            self._round_mode = mode
+        else:
+            same = self._same_client(channel, inc, now)
+            before = self._before_round.pop(inc.id) if inc.id in self._before_round else {id(a) for a in inc.acted}
+            mode = self._protected_rule_at_once(channel, inc, mode, now, owner)
+            self._round_mode = mode
+            out, seen_score, grew = self._triage_watched(channel, inc, model, mode, owner, same)
         # What a rule did while the model was answering (its reads are older than that).
         meanwhile = [a for a in inc.acted if id(a) not in before and a["by"] in ("rule", "calibration")]
         ruled_first = list(meanwhile)          # the rule's own urgent already went out for these
@@ -1776,6 +1901,8 @@ class Pipeline:
         # message per look).
         ruled_first += [a for a in inc.acted if a["by"] in ("rule", "calibration") and not a.get("looked")
                         and not a.get("rearmed") and not a.get("released") and a not in ruled_first]
+        if owed is not None and owed.get("ruled"):
+            ruled_first = ruled_first or [True]  # the rule's own urgent went before the drop
         for a in inc.acted:
             a["looked"] = True                  # a verdict followed it
         mode = self._round_mode or mode                             # a rule may have raised it meanwhile
@@ -1792,9 +1919,19 @@ class Pipeline:
         if not out.ok:
             log.event("triage_failed", why=out.why)
             return self._no_verdict(channel, inc, mode, now, verdicts.cause_of(out.why))
-        self.book.mark_triaged(inc.id, out.answer, now)            # the verdict is stored before anything is done
-        # Triaged at the score the model saw; signals that came during the call count towards the next triage.
-        inc.triaged_score = min(inc.triaged_score, seen_score)
+        if owed is None:
+            self.book.mark_triaged(inc.id, out.answer, now)        # the verdict is stored before anything is done
+            inc.judged = self._shown.pop(inc.id, {})               # what it was given its verdict on
+            # Triaged at the score the model saw; signals that came during the call count towards the next triage.
+            inc.triaged_score = min(inc.triaged_score, seen_score)
+            # Owed until the look ends: a link that drops from here on leaves this record for the next round to carry
+            # out, as the verdict is stored and the incident is not looked at again for the same evidence.
+            try:
+                device = self._tie_mac(channel, inc)    # who holds the address now: the drop may change that
+            except ChannelDown:
+                device = None
+            inc.verdict_owed = incidents.owed_of({"answer": out.answer, "at": self._seen_at(now), "n": len(inc.acted),
+                                                  "ruled": bool(ruled_first), "device": device})
         grew_line = None
         if grew:
             # Its evidence grew (or a release, a person's change or a removal re-armed it) while the model answered on an
@@ -1886,6 +2023,9 @@ class Pipeline:
             answer = {**answer, "severity": "warn"}
         if grew_line:
             lines = lines + [grew_line]
+        if owed is not None:
+            lines = lines + [f"The link to the firewall dropped while this verdict was being carried out: it was carried "
+                             f"out {max(1, round((now - owed['at']) / 60))} min later, when the link was back."]
         mine = [e for e in self.defense.undone if not e.get("rule") and not defense.covered_or_spared(e)]
         if mode == "defense" and not (raised and mine):
             self.seen_in_defense.add(inc.id)                       # looked at in defense (unless something is left)
@@ -1965,9 +2105,17 @@ class Pipeline:
         if any(defense.norm_mac(e.get("target")) for e in undone):
             # A MAC a running isolation in the firewall's ledger holds (anyone's) is not "NOT isolated" either; the
             # other devices the verdict named are still told.
-            held |= {t for t in defense.running_targets(channel, defense.listed_names(channel), blocks=False)
+            held |= {t for t in defense.running_targets(channel, defense.listed_to_act(channel), blocks=False)
                      if defense.norm_mac(t)}
         undone = [e for e in undone if defense.norm_target(e.get("target")) not in held]
+        if undone and implied is not None and all(e.get("kind") == "isolate_device" and not e.get("rule")
+                                                 and str(e.get("why") or "").startswith(defense.NOT_SEEN)
+                                                 for e in undone):
+            # Every device the verdict named is one this incident never saw: the line that asks a person to isolate
+            # something is about the incident's own host (the model's targets stay in the suggested lines), never
+            # about a device the incident has nothing to do with.
+            undone = [{"kind": "isolate_device", "target": implied, "minutes": undone[0].get("minutes") or 30,
+                       "why": defense.NOT_SEEN_ANY}]
         old_evidence = self._old_evidence(inc) if mode != "defense" else None
         tell = not released_only
         if inc.rearm_kind == "expiry" and acted_now:
@@ -2002,29 +2150,45 @@ class Pipeline:
             # report's first line now).
             tell = False
 
+        spared = [e for e in self.defense.undone if defense.spared_kind(e) and not e.get("rule")]
+
         def send(mode=mode, lines=lines, undone=undone, implied=implied, tell=tell):
             return verdicts.with_verdict(channel, inc, answer, mode, lines, undone=undone, implied=implied,
                                          mode_refusal=refusal, old_evidence=old_evidence, tell=tell,
-                                         put_back_done=put_back is not None or fw_put_back is not None)
+                                         put_back_done=put_back is not None or fw_put_back is not None,
+                                         spared=spared)
         if raised and mine and self._second_look_due(inc, now) and self._usable_model() is not None:
             # The verdict raised the mode and its own action was still left undone (a target the agent could not tie to the
             # incident's device before the defense tools: "not a device this incident saw"). The second look under defense, which
             # entering defense owes it anyway, runs now, and its message is the only one: otherwise "NOT isolated" would go out
             # first and the second look would isolate the device a second later.
+            if not self._link_up(channel):
+                # What could not be tied was lost with the link, not undone for a reason of the verdict's own: the verdict
+                # is still owed in full (its actions, its message), from its own record and its own clock, and no look
+                # of any kind runs for it until the link is back.
+                raise ChannelDown("the link to the firewall dropped before the second look")
             log.event("second_look_at_once", incident=inc.id)
             self._held_verdict[inc.id] = (send, [self._meanwhile_line(a) for a in meanwhile] + carry)
+            record = inc.verdict_owed
+            self._second_looking.add(inc.id)
             try:
                 mode = self._one(channel, inc, "defense", now)
+            except ChannelDown:
+                self._held_verdict.pop(inc.id, None)           # its record (marked by the look) carries it out later
+                raise
             finally:
+                self._second_looking.discard(inc.id)
                 self.seen_in_defense.add(inc.id)
-                first = self._held_verdict.pop(inc.id, None)
-                if first is not None:                              # the second look gave no verdict: this one goes
-                    try:
-                        first[0]()
-                    except ChannelDown:
-                        # The channel dropped during the second look: the verdict's message goes at the next round, not never.
-                        self._unsent.append((first[0], now, inc.id))
-                        log.event("held_verdict_kept", incident=inc.id)
+            first = self._held_verdict.pop(inc.id, None)
+            if first is not None:                              # the second look gave no verdict: this one goes
+                try:
+                    first[0]()
+                except ChannelDown:
+                    # The channel dropped during the second look: the verdict is still owed, from its own record
+                    # (the look that just ended cleared whatever it found there).
+                    inc.verdict_owed = record
+                    log.event("held_verdict_kept", incident=inc.id)
+                    raise
             return mode
         if (mode != "defense" and answer.get("verdict") == "real" and answer.get("mode") == "defense"
                 and self._usable_model() is not None):
@@ -2033,8 +2197,192 @@ class Pipeline:
             hold = _HoldNotIsolated(channel, inc, self._not_isolated_held, now)
             return verdicts.with_verdict(hold, inc, answer, mode, lines, undone=undone, implied=implied,
                                          mode_refusal=refusal, old_evidence=old_evidence, tell=tell,
-                                         put_back_done=put_back is not None or fw_put_back is not None)
+                                         put_back_done=put_back is not None or fw_put_back is not None,
+                                         spared=spared)
         return send()
+
+    @staticmethod
+    def _link_up(channel) -> bool:
+        """Does the firewall answer now (its tool list, which every look reads first)?"""
+        try:
+            channel.tools()
+        except ChannelDown:
+            return False
+        return True
+
+    def _owed_due(self, now: float) -> list:
+        """The incidents whose verdict a dropped link cut short: looked at again (from the record, no model) until
+        what it asked for is done or said."""
+        return [i for i in self.book.incidents.values() if i.verdict_owed is not None and i.verdict_owed.get("cut")]
+
+    @staticmethod
+    def _owed_lapsed(inc, owed: dict, now: float) -> bool:
+        """Is the verdict too old to act on: more than OWED_ACT_S since it was given (a clock that jumped back counts
+        the same), or its incident has ended. Its evidence is then not the present's, and nothing is done for it."""
+        return abs(now - owed["at"]) > OWED_ACT_S or not inc.is_open(now)
+
+    def _moved_on(self, channel, inc, owed: dict) -> str | None:
+        """The MAC that holds the incident's address now when it is not the device the verdict was given about (the
+        address changed hands while the link was down): its evidence is the earlier device's, so nothing is done
+        against the new one. None: the same device, or either tie unknown."""
+        was = owed.get("device")
+        now_ = self._tie_mac(channel, inc) if was else None
+        return now_ if was and now_ and was != now_ else None
+
+    @staticmethod
+    def _had_work(owed: dict, mode: str) -> bool:
+        """Did the owed verdict ask for anything to be done (an action, a change of the mode)? One that did not has
+        nothing to lapse: its words go out as they are."""
+        answer = owed["answer"]
+        return bool(answer is not None and (defense.proposals(answer) or verdicts.wanted_mode(answer, mode)))
+
+    def _adopt_lost(self, channel, inc, owed: dict, now: float) -> None:
+        """An action of the owed look that reached the firewall although its answer was lost: found in the firewall's
+        ledger by the reason the agent gave it (the incident's id; for a verdict also its fixed phrase and a kind it
+        proposed) and recorded as done, so it is neither asked for again nor told as not done."""
+        answer = owed["answer"]
+        props = defense.proposals(answer) if answer is not None else []
+        if (answer is not None and not props) or "actions" not in defense.listed_to_act(channel):
+            return
+        try:
+            ledger = channel.call("actions")
+        except ToolRefused:
+            return
+        known = {a.get("id") for a in inc.acted}
+        for row in ledger.get("live") or [] if isinstance(ledger, dict) else []:
+            if not isinstance(row, dict) or row.get("id") in known or not isinstance(row.get("id"), int) \
+                    or isinstance(row.get("id"), bool) or not str(row.get("reason") or "").startswith(f"{inc.id}:") \
+                    or (defense.MODEL_REASON in str(row.get("reason"))) != (answer is not None):
+                continue
+            kind = row.get("kind")
+            mine = [p for p in props if p.kind == kind]
+            target = defense.norm_mac(row.get("target")) if kind == "isolate_device" else defense.norm_addr(row.get("target"))
+            if (answer is not None and not mine) or kind not in defense.ACT_KINDS or target is None:
+                continue
+            made, ends = row.get("created_at"), row.get("expires_at")
+            at = float(made) if isinstance(made, (int, float)) and not isinstance(made, bool) else \
+                float(self.defense.seen(now))
+            minutes = mine[0].minutes if mine else (
+                max(1, round((ends - made) / 60)) if all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                                                         for x in (made, ends)) else defense.rule_minutes(self.defense.ceiling))
+            by = "model" if answer is not None else "calibration" if inc.protected_rule else "rule"
+            inc.did({"id": row["id"], "kind": kind, "target": target, "minutes": minutes, "at": at, "by": by,
+                     "released": False})
+            inc.defense = True
+            inc.note(at, f"{defense.VERB[kind]} {target} for {minutes} min (action {row['id']}), found in the "
+                         "firewall's list after the answer was lost")
+            log.event("owed_action_adopted", incident=inc.id, action=row["id"])
+
+    def _resume_rule(self, channel, inc, owed: dict, mode: str, now: float) -> str | None:
+        """A look with no verdict whose rule the link's drop cut short. What the rule did is told when its own message
+        did not go (the mode it raised and the action it started stand); a rule that did nothing yet acts again,
+        its once-per-incident marks put back, on the incident's new look (None is returned: the look goes on as a
+        first one), or is told as not done when the evidence is too old by now. Returns the mode when the look ends here."""
+        self._adopt_lost(channel, inc, owed, now)       # (a drop here leaves the record for the next round)
+        inc.verdict_owed = None
+        did = [a for a in inc.acted[owed["n"]:] if a["by"] in ("rule", "calibration")]
+        if did:
+            # The rule's own urgent is told once: not again when it went before the drop.
+            if not any(sev == "urgent" for sev, _ in owed.get("sent") or []):
+                self._tell_rule_done(channel, inc, did, now)
+            mode = self._mode_now(channel, mode)
+            if self._usable_model() is None:
+                return self._tell_no_model_owed(channel, inc, owed, mode, now)
+            # The look the drop cut short went on to the model after the rule: it does now. The rule's own isolation
+            # holds the device, which is no reason to skip the verdict the first look would have asked for.
+            self._rule_resumed.add(inc.id)
+            return None
+        moved = self._moved_on(channel, inc, owed)
+        if moved is not None or ((inc.fallback or inc.protected_rule) and self._owed_lapsed(inc, owed, now)):
+            return self._tell_lapsed(channel, inc, owed, mode, now, moved)     # its marks stay: it is not tried again
+        for key, value in owed["latch"].items():
+            setattr(inc, key, value)                    # the marks before the look: the rule acts again
+        return None
+
+    def _tell_no_model_owed(self, channel, inc, owed: dict, mode: str, now: float) -> str:
+        """The notice that no model looked, which the look the drop cut short would have sent after its rule's message:
+        sent now unless it went, or the incident was told already or ruled on before that look (then the look would not
+        have sent it), with the report that follows it."""
+        cause, latch = owed.get("cause"), owed.get("latch") or {}
+        if not cause or latch.get("told") or latch.get("fallback") or latch.get("protected_rule"):
+            return mode
+        title = verdicts._title(inc, f"no model verdict, {inc.host}")
+        if any(t == title for _, t in owed.get("sent") or []):
+            return mode
+        owner = calibration.owner_of(self.model_state)
+        found, _ = backstop.protected_hit(channel, inc, owner)
+        if not found and inc.protected_src and not inc.tester:
+            found = calibration.protected_targets(inc, owner)
+        permit = self.permit(inc, now)
+        inc.told = True
+        return verdicts.without_model(channel, inc, mode, notify=True, cause=cause, protected=found,
+                                      owner=owner, held=permit.why if permit.status == "person" else None)
+
+    def _tell_rule_done(self, channel, inc, did: list, now: float) -> None:
+        """The rule acted and the link dropped before its own message went: one message, in fixed words, of what was
+        done."""
+        done = "; ".join(f"{defense.VERB.get(a['kind'], a['kind'])} {a['target']} for {a['minutes']} min"
+                         + (f" (action {a['id']})" if a.get("id") else "") for a in did)
+        text = (f"Rule {defense.rule_name(inc)} acted for {inc.host}: {done}. The link to the firewall dropped while it "
+                f"was acting, so this message came when the link was back. {verdicts._signals_text(inc)}. "
+                f"Score {inc.score}. {defense.RELEASE_HINT}")
+        log.event("owed_rule_told", incident=inc.id)
+        if verdicts._notify(channel, "urgent", verdicts._title(inc, f"rule {defense.rule_name(inc)} acted, {inc.host}"),
+                            text, device=defense.norm_target(inc.host)):
+            inc.urgent_told = True
+
+    def _tell_lapsed(self, channel, inc, owed: dict, mode: str, now: float, moved: str | None = None) -> str:
+        """The verdict is too old to be acted on (or its incident ended) and the link dropped before it was: nothing is
+        done now, and the owner is told what was not, and why, as for any other action that is not carried out."""
+        answer = owed["answer"]
+        mode = self._mode_now(channel, mode)
+        age = max(1, round(abs(now - owed["at"]) / 60))
+        if answer is None:
+            return self._tell_rule_lapsed(channel, inc, owed, mode, now, age, moved)
+        why = (f"the link to the firewall dropped, and the verdict is {age} min old now" if inc.is_open(now) else
+               f"the link to the firewall dropped, and the incident ended since ({age} min after the verdict)")
+        if moved is not None:
+            why = (f"the link to the firewall dropped, and {moved} holds the address {inc.host} now, not the device "
+                   f"{owed.get('device')} the verdict was about")
+        running = defense.still_running(inc, now)
+        did = [a for a in inc.acted[owed["n"]:] if a["by"] == "model"]
+        lines = [f"Done: {defense.VERB.get(a['kind'], a['kind'])} {a['target']} for {a['minutes']} min"
+                 + (f" (action {a['id']})" if a.get("id") else "") for a in did]
+        undone = []
+        for p in defense.proposals(answer):
+            target = defense.norm_target(p.target) or "(not an address or a MAC)"
+            if target in running:
+                continue
+            entry = {"kind": p.kind, "target": target, "minutes": p.minutes, "why": why}
+            self.defense.not_doing(inc, entry)
+            undone.append(entry)
+        lines.append(f"This verdict was given {age} min ago; the link to the firewall dropped before its actions and "
+                     "message were done, and it was not acted on after it returned.")
+        log.event("owed_verdict_lapsed", incident=inc.id, age_s=round(now - owed["at"]), open=inc.is_open(now))
+        verdicts.with_verdict(channel, inc, {**answer, "mode": "stay"}, mode, lines, undone=undone)
+        return mode
+
+    def _tell_rule_lapsed(self, channel, inc, owed: dict, mode: str, now: float, age: int,
+                          moved: str | None = None) -> str:
+        """The rule's look was cut short and is too old to be redone: the owner is told that the host was not isolated,
+        and why."""
+        target = defense.norm_target(inc.host) or inc.host
+        why = (f"the link to the firewall dropped while the rule was acting, and its evidence is {age} min old now"
+               if inc.is_open(now) else
+               f"the link to the firewall dropped while the rule was acting, and the incident ended since "
+               f"({age} min ago)")
+        if moved is not None:
+            why = (f"the link to the firewall dropped while the rule was acting, and {moved} holds the address "
+                   f"{inc.host} now, not the device {owed.get('device')} the rule's evidence was about")
+        entry = {"kind": "isolate_device", "target": target, "minutes": defense.rule_minutes(self.defense.ceiling),
+                 "why": why}
+        self.defense.not_doing(inc, entry, rule=True)
+        head = defense.undone_headline(inc, entry, rule=True)
+        log.event("owed_rule_lapsed", incident=inc.id, age_s=round(now - owed["at"]))
+        if verdicts._notify(channel, "urgent", verdicts._title(inc, head),
+                            f"{head}. {verdicts._signals_text(inc)}. Score {inc.score}.", device=defense.norm_target(inc.host)):
+            inc.urgent_told = True
+        return mode
 
     def _send_unsent(self) -> None:
         """A held verdict message the channel's drop kept back, sent now, once."""
@@ -2150,14 +2498,14 @@ class Pipeline:
                 or not owner.protected or defense.norm_target(inc.host) is None
                 or not any(c in inc.codes for c in calibration.ATTACK_CODES) or self._framed_host(inc)):
             return mode
-        if "isolate_device" in defense.listed_names(channel) and not inc.rearmed:
+        if "isolate_device" in defense.listed_to_act(channel) and not inc.rearmed:
             # The model's verdict can act here: it gets RULE_WAIT_S. Not for a device a person released that attacks again: the
             # rule already judged this incident once; it acts at once, the model still looks.
             return mode
         setting = getattr(self.model_state, "fallback", None)
         setting = setting if setting in ("act", "notify") else "act"
         cause = (f"the mode is {mode}, where a model verdict cannot isolate, so the rule did not wait for it"
-                 if not inc.rearmed or "isolate_device" not in defense.listed_names(channel) else
+                 if not inc.rearmed or "isolate_device" not in defense.listed_to_act(channel) else
                  {"release": "a person had released this device and it attacked again",
                   "person": "it attacked again after the mode a person set",
                   "removal": "it attacked again after it was taken off the testers or protected hosts",
@@ -2194,6 +2542,9 @@ class Pipeline:
         """triage.run, with the round's thread watching meanwhile (see the module text). Returns the outcome, the score
         the model saw, and whether a release, a person's decision or a removal was lifted for the incident by new
         evidence during the call (the model answered on a copy from before that)."""
+        # What the model is shown, kept for the verdict (the incident may grow while it answers): a later repeat of this
+        # evidence is judged against it (incidents.Incident.judged)
+        self._shown[inc.id] = incidents.judged_of(inc.signals)
         if self.watch is None:
             return triage.run(inc, channel, model, mode, owner, self.defense.ceiling, same), inc.score, False
         box: list = []
@@ -2236,6 +2587,51 @@ class Pipeline:
         return bool(owner.protected) and defense.norm_target(inc.host) is not None \
             and any(c in inc.codes for c in calibration.ATTACK_CODES)
 
+    def _look_rank(self, inc, now: float) -> int:
+        """Which incidents the model looks at first (lower first). 0: one the model has not judged yet whose signals are
+        an attack (`calibration.ATTACK_CODES`), and any incident that has waited LOOK_WAIT_S; 1: any other that has no
+        verdict, and a look again at one whose verdict was real or unclear; 2: a look again at one whose stored verdict
+        was a false alarm or info. The rank only orders the looks of one round: nothing is skipped."""
+        since = self._due_since.get(inc.id)
+        if since is not None and now - since >= LOOK_WAIT_S:
+            return 0
+        v = inc.verdict if isinstance(inc.verdict, dict) else {}
+        if v.get("verdict") is None:
+            return 0 if any(c in inc.codes for c in calibration.ATTACK_CODES) else 1
+        return 2 if v.get("verdict") == "false_alarm" or v.get("severity") == "info" else 1
+
+    def _in_look_order(self, due: list, now: float) -> list:
+        """`due` in the order of `_look_rank`, the round's own order inside a rank. An incident that stays due keeps
+        its first time (`_due_since`), so a look again is held back by fresh attacks for LOOK_WAIT_S at most."""
+        ids = {i.id for i in due}
+        self._due_since = {k: v for k, v in self._due_since.items() if k in ids}
+        for inc in due:
+            self._due_since.setdefault(inc.id, now)
+        ranked = sorted(due, key=lambda i: self._look_rank(i, now))
+        if ranked != due:
+            log.event("look_order", first=ranked[0].id, was_first=due[0].id)
+        return ranked
+
+    def _repeat_reports(self, channel) -> None:
+        """The owner reads about a repeat: the closed incident's report, again, with the count, at its first repeat and
+        each time the count doubles (a steady repeat is not one report each). Fixed words only."""
+        for iid in self.book.repeated:
+            inc = self.book.incidents.get(iid)
+            if inc is None:
+                continue
+            self.dirty = True
+            log.event("incident_repeat", incident=iid, repeats=inc.repeats)
+            if inc.repeats & (inc.repeats - 1):         # 1, 2, 4, 8
+                continue
+            v = (inc.verdict or {}).get("verdict", "unclear")
+            reports.send(channel, {"kind": "incident", "severity": "info", "incident": inc.id,
+                                   "title": loop.shorten(f"Incident {inc.id}: repeated {inc.repeats} times, {inc.host}",
+                                                         verdicts.TITLE_MAX),
+                                   "body": f"The same evidence from {inc.host} came {inc.repeats} time"
+                                           f"{'s' if inc.repeats != 1 else ''} after this incident closed, last at "
+                                           f"{incident_report.stamp(inc.repeat_at)}. Nothing new was in it, so the model "
+                                           f"was not asked again: the verdict ({v}) stands."})
+
     def _interim(self, channel, current, waited: float, own: float | None = None) -> None:
         """While a model call runs: one poll, its signals into the book, and the rules for what they cover. The
         incidents found stay due: the model triages them in the next round (a verdict after a rule does not take the
@@ -2248,8 +2644,10 @@ class Pipeline:
         except (ChannelDown, ToolRefused) as e:
             log.event("watch_failed", error=str(e)[:100])
             return
-        found = signals.evaluate(prev, cur, self.state)    # firewall times as the firewall gave them
+        self.state.th = getattr(self.model_state, "thresholds", None) or signals.DEFAULT_THRESHOLDS
+        found = self._evaluate(prev, cur, cur.at)
         due = self.book.add(found, cur.at, self._fw(cur.at))
+        self._repeat_reports(channel)
         # A release and the device's new attack while a (hung) model call runs: the rules act now, not when the call
         # returns or times out.
         synced, again = self._releases(channel, cur.at)
@@ -2313,7 +2711,7 @@ class Pipeline:
 
     def _insurance(self, channel, inc, answer: dict, mode: str, now: float, owner, lines: list[str]):
         """The fallback rule on top of a model verdict that does nothing. When the incident holds ids.severe and
-        ids.spread for one inside host and the model said `real` or `unclear` without an action the brain carries
+        breadth (ids.spread or zeek.scan) for one inside host and the model said `real` or `unclear` without an action the brain carries
         out, the fallback rule (`[brain] fallback`) acts as it would without a model and says what the model said.
         A false alarm is the model's call."""
         if inc.fallback or answer.get("verdict") not in ("real", "unclear") or not defense.fallback_applies(inc):
@@ -2335,7 +2733,7 @@ class Pipeline:
         did = [a for a in inc.acted if id(a) not in had and a["by"] == "rule" and not a["released"]
                and now < a["at"] + a["minutes"] * 60]
         # Not "did not act": the rule may still have raised the mode to defense.
-        line = (f"The rule ids.severe+ids.spread {'acted' if did else 'isolated nothing'}; the model said {said}."
+        line = (f"The rule {defense.rule_name(inc)} {'acted' if did else 'isolated nothing'}; the model said {said}."
                 + ((" Mode raised to defense by the rule." if did else " It raised the mode to defense.")
                    if mode == "defense" and before != "defense" else "")
                 + (f" Done: isolate_device {did[-1]['target']} for {did[-1]['minutes']} min, by the rule. "
@@ -2357,6 +2755,7 @@ class Pipeline:
         made (the probe said it is down), so a retry is not counted and no new report is sent."""
         configured = getattr(self.model_state, "model", None) is not None
         retrying = inc.failures > 0
+        self._cause_of[inc.id] = cause
         self.book.mark_triaged(inc.id, None, self._seen_at(now), retry=configured, counted=called)
         ruled = inc.protected_rule or inc.fallback      # a rule already took it while the model was busy
         ruled = ruled or defense.tried_now(inc, now)    # or tried it, held by a passing cause
@@ -2371,16 +2770,18 @@ class Pipeline:
         # mode, the model off): its "NOT isolated …, a person should …" urgent already says no model looked.
         undone = (inc.protected_rule or inc.fallback or inc.rule_pending is not pending) and not ruled and \
             not defense.rule_took(inc)
+        permit = self.permit(inc, now)
+        held = permit.why if permit.status == "person" else None
         if self.defense.quiet or inc.id in defense.REFUSED_HELD:
             # A rule found the device held (read after its raise), or the firewall refused its message as held: nothing was
             # said, nothing is now, and the incident is not "told".
             return verdicts.without_model(channel, inc, mode, notify=False, cause=cause, protected=protected,
                                           report=called or not retrying or not configured,
-                                          owner=calibration.owner_of(self.model_state))
+                                          owner=calibration.owner_of(self.model_state), held=held)
         tell, inc.told = not inc.told and not ruled and not undone, True
         return verdicts.without_model(channel, inc, mode, notify=tell, cause=cause, protected=protected,
                                       report=called or not retrying or not configured,
-                                      owner=calibration.owner_of(self.model_state))
+                                      owner=calibration.owner_of(self.model_state), held=held)
 
     def _rules(self, channel, inc, mode: str, now: float, cause: str) -> tuple[str, list[str]]:
         """The rules that act without a verdict: the fallback (ids.severe + ids.spread), then the rule for attacks on
@@ -2410,7 +2811,7 @@ class Pipeline:
             if self._usable_model() is not None:
                 # And one whose verdict wanted an action the mode held back, whatever its score.
                 again = sorted((i for i in self.book.incidents.values() if self._second_look_due(i, now)),
-                               key=lambda i: i.opened_at)
+                               key=lambda i: (self._look_rank(i, now), i.opened_at))
                 for inc in again:
                     if self.permit(inc, now).status in ("tester", "protected"):
                         # Nothing can be done for a tester's or a protected source's incident in defense either: no second look.
@@ -2419,6 +2820,8 @@ class Pipeline:
                         continue
                     if self._held_by_person(channel, inc, now):
                         continue
+                    if inc.verdict_owed is not None and inc.verdict_owed.get("cut"):
+                        continue                    # its verdict is still owed: that is carried out first, from its record
                     mode = self._one(channel, inc, mode, now)
         mode = d.hold(channel, self.book, mode, now)
         left = d.last_mode == "defense" and mode != "defense"

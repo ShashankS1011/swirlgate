@@ -151,8 +151,10 @@ def test_the_helper_can_refuse(env):
     priv.ip_psk = (2, {"error": "no tunnel named 'office' in the running config: apply it first"})
     r = client.post("/ipsec/office/psk", data={"csrf": csrf, "key": KEY})
     assert r.status_code == 400 and "apply it first" in r.text and KEY not in r.text
+    # a name that is in neither the running nor the staged configuration is the helper's own refusal
     r = client.post("/ipsec/nothere/psk", data={"csrf": csrf, "key": KEY})
-    assert r.status_code == 400 and "apply it first" in r.text and KEY not in r.text
+    assert r.status_code == 400 and "no tunnel named" in r.text and "nothere" in r.text \
+        and "in the running or the staged config" in r.text and "apply it first" not in r.text and KEY not in r.text
 
 
 def test_the_other_end_block_swaps_the_two_ends(env):

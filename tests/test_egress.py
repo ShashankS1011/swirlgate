@@ -127,6 +127,16 @@ def test_main_exits_1_only_when_nft_refused_a_block(tmp_path, monkeypatch):
     assert egress.main(["bogus"], run=Nft()) == 2
 
 
+def test_a_clean_reload_command_makes_the_first_look_of_the_boot(monkeypatch):
+    from swirlgate import actions
+    looked = []
+    monkeypatch.setattr(actions, "look_after_refill", lambda: looked.append(1))
+    monkeypatch.setattr(egress, "reload", lambda **k: [])
+    assert egress.main(["reload"], run=None) == 0 and looked == [1]
+    monkeypatch.setattr(egress, "reload", lambda **k: ["nft refused the ruleset: x"])
+    assert egress.main(["reload"], run=None) == 1 and looked == [1]
+
+
 def test_loaded_reads_the_kernels_egress_chains():
     listing = {"nftables": [{"metainfo": {}}, {"chain": {"family": "netdev", "table": "swirlgate", "name": "egress_a1",
                                                          "dev": "a1"}},

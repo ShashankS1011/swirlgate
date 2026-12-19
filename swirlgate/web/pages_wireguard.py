@@ -15,12 +15,13 @@ import ipaddress
 import re
 import sqlite3
 
-from fastapi import Depends, FastAPI, Form, Request
+from fastapi import Depends, FastAPI, Form, Query, Request
 from fastapi.responses import HTMLResponse
 
 from swirlgate import users
 from swirlgate.config import Config, Wireguard, WireguardPeer
-from swirlgate.web.pages import FormError, editor
+from swirlgate.web.pages import (RECORD_GONE, STALE, FormError, apply_fields, check_unchanged, edit_form,
+                                 editor)
 
 
 def _list(text: str) -> list[str]:
@@ -37,6 +38,26 @@ def _opt_int(text: str, what: str) -> int | None:
         raise FormError(f"{what} must be a whole number") from None
 
 
+def interface_form(w: Wireguard) -> dict:
+    """An interface as its edit form shows it. The name is not a field: it is the key file's name and
+    what the peers point at, so it is not changed here."""
+    return {"name": w.name, "address": w.address, "zone": w.zone,
+            "listen_port": "" if w.listen_port is None else str(w.listen_port)}
+
+
+def peer_fields(name: str, public_key: str, allowed_ips: str, endpoint: str, keepalive: str) -> dict:
+    """A peer's fields as the add and the edit form write them; the preshared key is not among them
+    (a key is made on apply, an edit can only ask for one, see `peer_edit`)."""
+    return {"name": name.strip(), "public_key": public_key.strip(), "allowed_ips": _list(allowed_ips),
+            "endpoint": endpoint.strip() or None, "keepalive": _opt_int(keepalive, "keepalive")}
+
+
+def peer_form(p: WireguardPeer) -> dict:
+    return {"name": p.name, "public_key": p.public_key, "allowed_ips": ", ".join(p.allowed_ips),
+            "endpoint": p.endpoint or "", "keepalive": "" if p.keepalive is None else str(p.keepalive),
+            "preshared_key": p.preshared_key}
+
+
 def register(app: FastAPI) -> None:
     h = app.state.helpers
     stage = app.state.staging
@@ -49,8 +70,21 @@ def register(app: FastAPI) -> None:
             return {}
         return {i.get("name"): i for i in out.get("interfaces", []) if isinstance(i, dict)}
 
-    def wg_page(request: Request, session: users.Session, status_code: int = 200, error: str | None = None):
+    def wg_page(request: Request, session: users.Session, status_code: int = 200, error: str | None = None,
+                editing: list[str] | None = None, draft: dict | None = None):
+        """`editing` is ["wg0"] for an interface's form or ["wg0", "phone"] for a peer's."""
         cfg, _ = stage.load()
+        form = None
+        if editing and session.user.is_admin:
+            if len(editing) == 1:
+                form = edit_form(next((w for w in cfg.wireguard if w.name == editing[0]), None), draft, interface_form)
+            else:
+                form = edit_form(next((p for p in cfg.wireguard_peers
+                                       if [p.interface, p.name] == editing), None), draft, peer_form)
+            if form is None and error is None:
+                error, status_code = RECORD_GONE, 404
+        if form is None:
+            editing = None
         state = live()
         rows = []
         for wg in cfg.wireguard:
@@ -66,14 +100,17 @@ def register(app: FastAPI) -> None:
                           for p in cfg.wireguard_peers if p.interface == wg.name],
             })
         return page(request, "wireguard.html", session, status_code, rows=rows,
-                    zones=[z.name for z in cfg.zones], error=error)
+                    zones=[z.name for z in cfg.zones], error=error, editing=editing, form=form)
 
     def fail(request, session):
         return lambda e: wg_page(request, session, 400, e)
 
     @app.get("/wireguard", response_class=HTMLResponse)
-    def wg_view(request: Request, session: users.Session = Depends(current)):
-        return wg_page(request, session)
+    def wg_view(request: Request, interface: str | None = Query(None, alias="edit"),
+                peer: str | None = Query(None), session: users.Session = Depends(current)):
+        if interface is None:
+            return wg_page(request, session)
+        return wg_page(request, session, editing=[interface] if peer is None else [interface, peer])
 
     @app.post("/wireguard/add", dependencies=[Depends(check_origin)])
     def wg_add(request: Request, csrf: str = Form(""), name: str = Form(""), address: str = Form(""),
@@ -83,6 +120,21 @@ def register(app: FastAPI) -> None:
             cfg.wireguard.append(Wireguard(name=name.strip(), address=address.strip(), zone=zone.strip(),
                                            listen_port=_opt_int(listen_port, "listen port")))
         return edit(request, session, conn, csrf, "wireguard.add", fn, "/wireguard", fail(request, session))
+
+    @app.post("/wireguard/{old}/edit", dependencies=[Depends(check_origin)])
+    def wg_edit(request: Request, old: str, csrf: str = Form(""), was: str = Form(""), address: str = Form(""),
+                zone: str = Form(""), listen_port: str = Form(""),
+                session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
+        def fn(cfg: Config):
+            wg = check_unchanged(next((w for w in cfg.wireguard if w.name == old), None), was)
+            # The name stays: the private key file, the public key the peers hold and the peers' own
+            # rows are all keyed by it. The second (IPv6) address is not in the form and is kept.
+            apply_fields(wg, {"address": address.strip(), "zone": zone.strip(),
+                              "listen_port": _opt_int(listen_port, "listen port")})
+        typed = {"name": old, "address": address, "zone": zone, "listen_port": listen_port, "was": was}
+        return edit(request, session, conn, csrf, "wireguard.edit", fn, "/wireguard",
+                    lambda e: wg_page(request, session, 400, e, None if e in STALE else [old],
+                                      None if e in STALE else typed))
 
     @app.post("/wireguard/{name}/delete", dependencies=[Depends(check_origin)])
     def wg_delete(request: Request, name: str, csrf: str = Form(""),
@@ -103,13 +155,34 @@ def register(app: FastAPI) -> None:
         def fn(cfg: Config):
             if not any(w.name == name for w in cfg.wireguard):
                 raise FormError(f"no WireGuard interface named '{name}'")
-            if any(p.interface == name and p.name == peer.strip() for p in cfg.wireguard_peers):
-                raise FormError(f"'{name}' already has a peer named '{peer.strip()}'")
             cfg.wireguard_peers.append(WireguardPeer(
-                interface=name, name=peer.strip(), public_key=public_key.strip(),
-                allowed_ips=_list(allowed_ips), endpoint=endpoint.strip() or None,
-                keepalive=_opt_int(keepalive, "keepalive"), preshared_key=bool(preshared_key)))
+                interface=name, **peer_fields(peer, public_key, allowed_ips, endpoint, keepalive),
+                preshared_key=bool(preshared_key)))
         return edit(request, session, conn, csrf, "wireguard.peers.add", fn, "/wireguard", fail(request, session))
+
+    @app.post("/wireguard/{name}/peers/{old}/edit", dependencies=[Depends(check_origin)])
+    def peer_edit(request: Request, name: str, old: str, csrf: str = Form(""), was: str = Form(""),
+                  peer: str = Form(""), public_key: str = Form(""), allowed_ips: str = Form(""),
+                  endpoint: str = Form(""), keepalive: str = Form(""), preshared_key: str = Form(""),
+                  session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
+        def fn(cfg: Config):
+            p = check_unchanged(next((q for q in cfg.wireguard_peers if (q.interface, q.name) == (name, old)), None),
+                                was)
+            fields = peer_fields(peer, public_key, allowed_ips, endpoint, keepalive)
+            if p.preshared_key and fields["name"] != p.name:
+                # The key is stored under the peer's name: a new name would get a new key and leave
+                # the old one behind, and the device would stop connecting.
+                raise FormError("a peer with a preshared key keeps its name: remove it and add it again to rename it")
+            apply_fields(p, fields)
+            # A preshared key is never shown back and an edit never replaces or drops one; it can only
+            # ask for a key on a peer that has none.
+            if preshared_key and not p.preshared_key:
+                p.preshared_key = True
+        typed = {"name": peer, "public_key": public_key, "allowed_ips": allowed_ips, "endpoint": endpoint,
+                 "keepalive": keepalive, "preshared_key": bool(preshared_key), "was": was}
+        return edit(request, session, conn, csrf, "wireguard.peers.edit", fn, "/wireguard",
+                    lambda e: wg_page(request, session, 400, e, None if e in STALE else [name, old],
+                                      None if e in STALE else typed))
 
     @app.post("/wireguard/{name}/peers/{peer}/delete", dependencies=[Depends(check_origin)])
     def peer_delete(request: Request, name: str, peer: str, csrf: str = Form(""),

@@ -67,7 +67,7 @@
   {% elif upload.error %}<span class="error">{{ upload.error }}</span>
   {% elif not upload.configured %}<span class="muted">{% trans %}Staged, but not applied yet: nothing is running.{% endtrans %}</span>
   {% elif upload.state %}<span class="error">{% trans state=upload.state, substate=upload.substate %}Configured, but the uploader is {{ state }} ({{ substate }}).{% endtrans %}</span>{% else %}<span class="error">{% trans %}Configured, but the uploader is not installed.{% endtrans %}</span>{% endif %}</p>
-{% if upload.lines %}<pre>{{ upload.lines | join("\n") }}</pre>{% endif %}
+{% if journal and upload.lines %}<pre>{{ upload.lines | join("\n") }}</pre>{% endif %}
 {% if me.is_admin %}
 <form method="post" action="/export/journal" class="narrow">
   <input type="hidden" name="csrf" value="{{ csrf }}">

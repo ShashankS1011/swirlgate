@@ -174,11 +174,14 @@ def test_status_when_not_paired(box):
 
 def test_status_shows_the_pairing_the_service_and_the_heartbeat_but_never_the_token(box, firewall):
     pair(firewall, "--name", "brain-1")
-    paths.state_file().write_text(json.dumps({"last_ok": int(time.time()) - 20, "mode": "management",
+    now = 1_795_000_000
+    paths.state_file().write_text(json.dumps({"last_ok": now - 20, "mode": "management",
                                               "last_error": "the firewall did not answer (timed out)",
-                                              "last_error_at": int(time.time()) - 60}))
+                                              "last_error_at": now - 60}))
     term = FakeTerminal()
-    assert cli.main(["status"], term=term, ctl=FakeSystemctl()) == 0
+    with pytest.MonkeyPatch.context() as mp:                      # the clock of the status line only
+        mp.setattr(cli.time, "time", lambda: float(now))
+        assert cli.main(["status"], term=term, ctl=FakeSystemctl()) == 0
     out = term.said()
     assert firewall.url in out and "brain-1" in out and "active" in out
     assert "20 s ago" in out and "management" in out and "timed out" in out

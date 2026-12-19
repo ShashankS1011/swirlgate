@@ -9,6 +9,8 @@ import time
 
 import pytest
 
+from tests.conftest import name_rows
+
 from pathlib import Path
 
 from swirlgate import actions, db, doctor, egress, watch
@@ -60,6 +62,7 @@ def box(tmp_path, monkeypatch):
 def _isolate(conn, mac, created, minutes=30):
     conn.execute("INSERT INTO actions (kind, target, created_at, expires_at, actor, reason) VALUES "
                  "('isolate_device', ?, ?, ?, 'root', 't')", (mac, int(created), int(created) + minutes * 60))
+    name_rows(conn)
 
 
 def _hold_exclusive(state, conn=None):

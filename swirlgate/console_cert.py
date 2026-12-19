@@ -5,7 +5,7 @@ The console (uvicorn, which also answers the MCP endpoint) loads exactly two fil
 them, so the unit file never changes and a failure anywhere leaves the previous pair in place.
 
   self-signed   the pair made at install time. The first time another mode replaces it, it is kept as
-                selfsigned.crt/.key beside, and switching back restores it.
+                selfsigned.crt/.key in a directory only root can write (KEEP_DIR), and switching back restores it.
   acme          certbot (Debian's package and its DNS plugin) signs a CSR made from the console's **own,
                 unchanged private key** (`certbot certonly --csr`), proved by DNS-01 with the API token in
                 /etc/swirlgate/acme.secret. The certificate is renewed here, 30 days before it ends, with a
@@ -21,22 +21,30 @@ left, and `deploy`s the result: the pair is checked to belong together, compared
 only a different one is written. The console picks it up by a restart a few seconds later; its sessions
 are rows in its SQLite database, so nobody is signed out.
 
+The console's own directory is writable by the console's user, so root treats everything in it as hostile input
+(swirlgate/safefs.py): files there are read without following links and only if they are plain files, and a new pair
+is written to a file made exclusively in that same directory and renamed over the name (one directory, so the rename
+also works where the sandbox of the unit that runs `ensure` makes each writable path a mount of its own). What root trusts to restore from lives in KEEP_DIR.
+
 Everything takes a `root` prefix and a `run` callable, like swirlgate/apply.py, so tests use a temp tree."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import ssl
+import socket
 import subprocess
+import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
-from swirlgate import acme_secret, config, fsio
+from swirlgate import acme_secret, config, fsio, safefs
 
 Run = Callable[[list[str]], subprocess.CompletedProcess]
 
@@ -44,6 +52,7 @@ SETTINGS = Path("/run/swirlgate/console-tls.json")
 CONSOLE_DIR = "var/lib/swirlgate/console"
 STATE = "var/lib/swirlgate/console-cert.json"
 LOCK = "var/lib/swirlgate/console-cert.lock"
+KEEP_DIR = "var/lib/swirlgate/console-keys"  # root only: the install-time pair that root restores from
 ACME_DIR = "var/lib/swirlgate/acme"          # root only: the CSR and what certbot signed for it
 RENEW_DAYS = 30                              # a certificate with fewer days left is renewed
 PRIV = "/usr/sbin/swirlgate-priv"
@@ -78,6 +87,12 @@ def paths_of(root: Path | str = "/") -> tuple[Path, Path]:
 
 
 def _selfsigned_of(root: Path | str) -> tuple[Path, Path]:
+    d = _p(root, KEEP_DIR)
+    return d / "selfsigned.crt", d / "selfsigned.key"
+
+
+def _unsafe_selfsigned_of(root: Path | str) -> tuple[Path, Path]:
+    """Where earlier versions kept the saved pair: in the console's own directory, which its user can write."""
     d = _p(root, CONSOLE_DIR)
     return d / "selfsigned.crt", d / "selfsigned.key"
 
@@ -192,7 +207,9 @@ def status(root: Path | str, run: Run, now: float | None = None) -> dict:
     if mode == "acme":
         out["missing"] = missing_packages(run, st["provider"])
     if mode == "file":
-        out["own_key"] = _same_public_key(Path(root) / str(st["key"]).lstrip("/"), console_key(root), run)
+        own = console_key(root)
+        out["own_key"] = (_same_public_key(Path(root) / str(st["key"]).lstrip("/"), own, run)
+                          if safefs.is_plain(own) else None)
     return out
 
 
@@ -222,9 +239,136 @@ def _own(tmp: Path) -> None:
 
 def console_key(root: Path | str) -> Path:
     """The console's own private key, the one it was installed with: the saved install-time key once another
-    mode has replaced the pair, else the one being served. It is never replaced by anything certbot makes."""
+    mode has replaced the pair. It is never replaced by anything certbot makes. Before a pair is saved it is the
+    served key, a file the console's user controls: callers that act on it (deploy, renew) save the pair first."""
     ss_crt, ss_key = _selfsigned_of(root)
     return ss_key if ss_key.exists() and ss_crt.exists() else paths_of(root)[1]
+
+
+class _Dirs:
+    """The two directories every step works in, opened once: the console's (shared with its user) and the
+    root-only one that keeps the install-time pair. Every later step names files relative to these descriptors."""
+
+    def __init__(self, root: Path | str):
+        cdir = _p(root, CONSOLE_DIR)
+        cdir.mkdir(parents=True, exist_ok=True)
+        _own(cdir)
+        self.console_path, self.keep_path = cdir, _p(root, KEEP_DIR)
+        self.keep = safefs.open_root_dir(self.keep_path)
+        try:
+            self.console = safefs.open_dir(cdir)
+        except BaseException:
+            os.close(self.keep)
+            raise
+
+    def close(self) -> None:
+        os.close(self.keep)
+        os.close(self.console)
+
+    def __enter__(self) -> "_Dirs":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def served(self, name: str) -> bytes | None:
+        """A file of the console's directory, or None when it is missing or not a plain file."""
+        try:
+            return safefs.read_bytes(self.console, name)
+        except (OSError, safefs.Unsafe):
+            return None
+
+    def kept(self, name: str) -> bytes | None:
+        try:
+            return safefs.read_bytes(self.keep, name, owners=frozenset({os.geteuid()}))
+        except (OSError, safefs.Unsafe):
+            return None
+
+    def serve(self, name: str, data: bytes, mode: int) -> None:
+        safefs.install(self.console, name, data, mode, safefs.service_ids())
+
+    def keep_file(self, name: str, data: bytes, mode: int) -> None:
+        safefs.install(self.keep, name, data, mode)
+
+
+@contextlib.contextmanager
+def _scratch(d: _Dirs) -> Iterator[str]:
+    """A private (0700, root) directory for a tool that wants file names: inside the root-only directory when that is
+    writable, else the process's own temporary directory (a read-only view of the root-only directory must not stop
+    the console from getting a certificate). Removed afterwards."""
+    try:
+        tmp = tempfile.mkdtemp(prefix="new-", dir=d.keep_path)
+    except OSError:
+        tmp = tempfile.mkdtemp(prefix="new-")
+    try:
+        yield tmp
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pair_problem(crt: bytes, key: bytes, where: str) -> str | None:
+    """None when the bytes are a certificate and the key that belongs to it; else what is wrong. No file on any
+    disk: the libraries take memory files."""
+    try:
+        with safefs.memory_file(crt) as c, safefs.memory_file(key) as k:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(c, k)
+    except (ssl.SSLError, OSError, ValueError) as e:
+        return f"{where} are not a matching certificate and key ({getattr(e, 'reason', None) or e})"
+    return None
+
+
+def _kept_pair(d: _Dirs) -> tuple[bytes, bytes] | None:
+    """The saved install-time pair when both files are there and match, else None."""
+    crt, key = d.kept("selfsigned.crt"), d.kept("selfsigned.key")
+    if crt is None or key is None or _pair_problem(crt, key, "selfsigned") is not None:
+        return None
+    return crt, key
+
+
+def _cn_of(subject: str) -> str:
+    m = re.search(r"CN\s*=\s*([^,/]+)", subject)
+    return m.group(1).strip() if m else ""
+
+
+def _migrate(d: _Dirs, run: Run, host: str | None = None) -> None:
+    """Earlier versions kept the install-time pair in the console's own directory, where its user can replace it.
+    It moves to the root-only directory when it is what it claims to be: plain files with one name each, a matching
+    pair, a self-signed certificate for this box's own name. Anything else stays where it is and is not used (the
+    console then gets a new pair if it ever needs one restored)."""
+    if _kept_pair(d) is not None:
+        return
+    crt, key = d.served("selfsigned.crt"), d.served("selfsigned.key")
+    if crt is None or key is None or _pair_problem(crt, key, "selfsigned") is not None:
+        return
+    judge = f"judge-{os.urandom(6).hex()}.crt"
+    d.keep_file(judge, crt, 0o600)
+    try:
+        info = cert_info(d.keep_path / judge, run)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(judge, dir_fd=d.keep)
+    name = (host or socket.gethostname()).lower()
+    if (info is None or not info["self_signed"]
+            or not (name_matches(name, info["names"]) or _cn_of(info["subject"]).lower() == name)):
+        return
+    d.keep_file("selfsigned.key", key, 0o600)
+    d.keep_file("selfsigned.crt", crt, 0o644)
+    for n in ("selfsigned.key", "selfsigned.crt"):
+        with contextlib.suppress(OSError):
+            os.unlink(n, dir_fd=d.console)
+
+
+def _save_installed(d: _Dirs) -> None:
+    """The first time another mode replaces the pair that is served, that pair is kept (root-only) so that switching
+    back needs no new key. Only a pair that matches is kept."""
+    if _kept_pair(d) is not None:
+        return
+    crt, key = d.served("tls.crt"), d.served("tls.key")
+    if crt is None or key is None or _pair_problem(crt, key, "tls") is not None:
+        return
+    d.keep_file("selfsigned.key", key, 0o600)
+    d.keep_file("selfsigned.crt", crt, 0o644)
 
 
 def _source(root: Path | str, st: dict | None) -> tuple[Path, Path] | None:
@@ -240,6 +384,17 @@ def deploy(root: Path | str, run: Run, st: dict | None = None) -> dict:
     """Put the certificate of the applied mode in front of the console when it differs from what is
     served. {"changed": bool, "error": str | None}. A pair that does not check out is left where it is."""
     st = settings(root) if st is None else st
+    try:
+        with _Dirs(root) as d:
+            return _deploy(root, run, st, d)
+    except OSError as e:
+        return {"changed": False, "error": f"cannot write the console's certificate: {e.strerror or e}"}
+
+
+def _deploy(root: Path | str, run: Run, st: dict | None, d: _Dirs) -> dict:
+    _migrate(d, run)
+    if st is not None:
+        _save_installed(d)
     src = _source(root, st)
     if src is None:
         return {"changed": False, "error": None}      # self-signed and nothing was ever replaced; or no cert yet
@@ -253,21 +408,13 @@ def deploy(root: Path | str, run: Run, st: dict | None = None) -> dict:
         new_crt, new_key = cert.read_bytes(), key.read_bytes()
     except OSError as e:
         return {"changed": False, "error": f"cannot read the certificate: {e.strerror or e}"}
-    tls_crt, tls_key = paths_of(root)
+    have_crt, have_key = d.served("tls.crt"), d.served("tls.key")
+    if have_crt == new_crt and have_key == new_key:
+        return {"changed": False, "error": None}
+    key_changed = have_key is not None and have_key != new_key
     try:
-        if tls_crt.read_bytes() == new_crt and tls_key.read_bytes() == new_key:
-            return {"changed": False, "error": None}
-    except OSError:
-        pass
-    try:
-        key_changed = tls_key.exists() and tls_key.read_bytes() != new_key
-        ss_crt, ss_key = _selfsigned_of(root)
-        if st is not None and not ss_crt.exists() and tls_crt.exists() and tls_key.exists():
-            # the install-time pair, kept once so that switching back needs no new key
-            fsio.atomic_write(ss_key, tls_key.read_bytes(), mode=0o600, prepare=_own)
-            fsio.atomic_write(ss_crt, tls_crt.read_bytes(), mode=0o644, prepare=_own)
-        fsio.atomic_write(tls_key, new_key, mode=0o600, prepare=_own)
-        fsio.atomic_write(tls_crt, new_crt, mode=0o644, prepare=_own)
+        d.serve("tls.key", new_key, 0o600)
+        d.serve("tls.crt", new_crt, 0o644)
     except OSError as e:
         return {"changed": False, "error": f"cannot write the console's certificate: {e.strerror or e}"}
     if key_changed:
@@ -357,10 +504,16 @@ def _renew(root: Path | str, run: Run) -> dict:
     if acme_secret.provider_of(root) != st["provider"]:
         return _fail(root, "the stored token is for another provider than "
                                      f"{st['provider']}: store the token again", st)
+    try:
+        with _Dirs(root) as d:
+            _migrate(d, run)
+            _save_installed(d)
+    except OSError as e:
+        return _fail(root, f"cannot prepare the console's key: {e.strerror or e}", st)
     key = console_key(root)
     out = _p(root, ACME_DIR)
     fullchain = out / "fullchain.pem"
-    if not key.exists():
+    if not key.exists() or not safefs.is_plain(key):
         return _fail(root, f"the console's private key {key} is missing", st)
     have = (read_state(root).get("issued_for") == _wanted(st) and fullchain.exists()
             and check_pair(fullchain, key) is None)          # for this name and CA, and made for this very key
@@ -405,3 +558,130 @@ def _renew(root: Path | str, run: Run) -> dict:
         action = "deployed"                 # a certificate kept here that the console was not serving yet
     _record(root, ok=True, action=action, error=None, mode="acme", issued_for=_wanted(st))
     return {"ok": True, "action": action, "error": None}
+
+
+REMADE = "regenerated_at"           # state key: when ensure() made the pair again, and (below) how and whether the key is new
+REMADE_KEY = "regenerated_key"
+REMADE_HOW = "regenerated_how"
+REMADE_WHY = "regenerated_why"
+PAIR_AGAIN = ("a paired brain pins the console's old key and will refuse this one: pair it again "
+              "(`sudo swirlgate brain unpair` here, then `sudo swirlagent unpair` and `sudo swirlagent pair` on the brain)")
+
+
+ENSURE_FAILED = "ensure_failed"     # state key: {"at", "error"} while the last `ensure` could not make a usable pair
+
+
+def served_problem(root: Path | str) -> str | None:
+    """Why the console could not start on the files it is given right now (read the way `ensure` reads them), or
+    None. Also None on a box that has no console directory at all."""
+    if not _p(root, CONSOLE_DIR).is_dir():
+        return None
+    try:
+        d = safefs.open_dir(_p(root, CONSOLE_DIR))
+    except OSError as e:
+        return f"{_p(root, CONSOLE_DIR)} cannot be used: {e.strerror or e}"
+    try:
+        crt_p, key_p = paths_of(root)
+        try:
+            crt, key = safefs.read_bytes(d, "tls.crt"), safefs.read_bytes(d, "tls.key")
+        except (OSError, safefs.Unsafe):
+            return f"{crt_p} or {key_p} does not exist or is not a plain file"
+        return _pair_problem(crt, key, f"{crt_p} and {key_p}")
+    finally:
+        os.close(d)
+
+
+def _note_failure(root: Path | str, error: str | None) -> None:
+    """Remember (or forget, with None) that `ensure` could not make a pair, for the doctor."""
+    try:
+        state = read_state(root)
+        if error is None:
+            if ENSURE_FAILED not in state:
+                return
+            state.pop(ENSURE_FAILED)
+        else:
+            state[ENSURE_FAILED] = {"at": int(time.time()), "error": error[:500]}
+        fsio.atomic_write(_p(root, STATE), json.dumps(state, sort_keys=True), mode=0o644)
+    except OSError:
+        pass
+
+
+def ensure(root: Path | str, run: Run, host: str | None = None, now: float | None = None) -> dict:
+    """Make sure the console has a certificate and key to start with, run before every start of the console.
+
+    Nothing happens while the two files are a matching pair, whoever made them (the install, Let's Encrypt, a file
+    of the admin's). When they are not (both gone, one gone, a link or other special file, or a pair that does not
+    match) the console could not start and nothing else would make them again: the install-time pair that deploy()
+    keeps comes back when it is intact (the same key, so a paired brain still trusts it), else a new self-signed pair
+    is made the way the install makes it. {"made": None | "restored" | "new", "key_changed": bool, "why": str | None}.
+
+    This runs as root against a directory the console's user can write: the files there are read without following
+    links, and the new pair is written in a root-only directory and renamed into place."""
+    with _Dirs(root) as d:
+        crt_p, key_p = paths_of(root)
+        crt, key = d.served("tls.crt"), d.served("tls.key")
+        if crt is None:
+            why = f"the certificate file {crt_p} does not exist or is not a plain file"
+        elif key is None:
+            why = f"the key file {key_p} does not exist or is not a plain file"
+        else:
+            why = _pair_problem(crt, key, f"{crt_p} and {key_p}")
+        if why is None:
+            return {"made": None, "key_changed": False, "why": None}
+        t = int(time.time() if now is None else now)
+        with contextlib.suppress(OSError):
+            _migrate(d, run, host)          # the saved pair may sit where this process cannot write; it can still be read
+        kept = _kept_pair(d)
+        if kept is not None:
+            new_crt, new_key = kept
+            how = "restored"
+        else:
+            name = host or socket.gethostname()
+            with _scratch(d) as tmp:
+                r = run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                         "-days", "3650", "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}",
+                         "-keyout", f"{tmp}/k.pem", "-out", f"{tmp}/c.pem"])
+                if r.returncode != 0:
+                    raise CertError("cannot make a certificate: " + ((r.stderr or r.stdout or "").strip()[-200:] or "openssl failed"))
+                new_crt, new_key, how = Path(f"{tmp}/c.pem").read_bytes(), Path(f"{tmp}/k.pem").read_bytes(), "new"
+        d.serve("tls.key", new_key, 0o600)
+        d.serve("tls.crt", new_crt, 0o644)
+    key_changed = how == "new"
+    fields = {REMADE: t, REMADE_HOW: how, REMADE_WHY: why, REMADE_KEY: key_changed}
+    if key_changed:
+        fields["key_changed_at"] = t
+    try:
+        fsio.atomic_write(_p(root, STATE), json.dumps(read_state(root) | fields, sort_keys=True), mode=0o644)
+    except OSError:
+        pass
+    return {"made": how, "key_changed": key_changed, "why": why}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python3 -m swirlgate.console_cert ensure`: what the console unit runs, as root, before it starts. It never
+    stops the console from starting: a failure is printed and the exit status stays 0."""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv != ["ensure"]:
+        print("usage: python3 -m swirlgate.console_cert ensure", file=sys.stderr)
+        return 2
+    run: Run = lambda a: subprocess.run(a, capture_output=True, text=True, timeout=60)
+    try:
+        out = ensure("/", run)
+    except (CertError, OSError, subprocess.SubprocessError) as e:
+        print(f"swirlgate: the console's certificate files are missing or unusable and could not be made again: {e}",
+              file=sys.stderr)
+        _note_failure("/", str(e))
+        return 0
+    _note_failure("/", None)
+    if out["made"] == "new":
+        print(f"swirlgate: the console's certificate files were unusable ({out['why']}); a new self-signed "
+              f"certificate and key were made. Browsers will ask to trust it again, and {PAIR_AGAIN}.")
+    elif out["made"] == "restored":
+        print(f"swirlgate: the console's certificate files were unusable ({out['why']}); the self-signed pair made "
+              "at install, which has the same key, is served again until the configured certificate is deployed "
+              "(sudo swirlgate-priv cert-renew).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

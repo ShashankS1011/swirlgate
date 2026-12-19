@@ -348,19 +348,60 @@ def test_older_firewall_the_refusal_is_the_ceiling():
     assert [a["mac"] for a in ch.told("isolate_device")] == [MAC]
 
 
-@pytest.mark.xfail(strict=True, reason="a known gap: with a firewall that does not say may_enter, "
-                   "the condition for `ceiling` is true only when the mode is defense")
-def test_older_firewall_the_ceiling_raised_and_newer_evidence():
+def _blind(raised):
+    """A firewall that does not say `may_enter`: its refusal of the first raise is what the agent learns."""
     ms = owner_ms(None)
     ch = Ceiling("management", "brain:test", NOW - 5000)
     ch.old = True
     p = Pipeline(ms, book=incidents.Book(), save=False)
     p.book.add([severe(SRC, D - 5, targets=(DST,), count=8)], D - 3)
     rnd(p, ch, D)
-    ch.ceiling = "defense"
-    for k in range(4):
-        attack(p, ch, D + 60 + 20 * k, k)
+    if raised:
+        ch.ceiling = "defense"
+    return p, ch
+
+
+def test_older_firewall_the_ceiling_raised_and_newer_evidence():
+    """Without `may_enter` a raised ceiling is noticed on newer evidence ten minutes after the refused attempt."""
+    p, ch = _blind(True)
+    for k, t in enumerate((D + 60, D + 300, D + 590)):
+        attack(p, ch, t, k)
+        assert ch.told("isolate_device") == [], t       # inside the ten minutes: no second call
+    attack(p, ch, D + 620, 3)
     assert [a["mac"] for a in ch.told("isolate_device")] == [MAC]
+
+
+def test_older_firewall_a_ceiling_that_stays_is_asked_once_in_ten_minutes():
+    """A steady attacker for an hour under a ceiling the firewall does not state: one raise per ten minutes at most,
+    one urgent, no isolate."""
+    p, ch = _blind(False)
+    n = len([a for a in sets(ch) if a["mode"] == "defense"])
+    for k in range(180):
+        attack(p, ch, D + 20 * (k + 1), k)
+    raises = len([a for a in sets(ch) if a["mode"] == "defense"]) - n
+    assert 1 <= raises <= 6 and ch.told("isolate_device") == []
+    assert len([n for n in urgents(ch) if "NOT isolated" in n["title"]]) == 1 and len(urgents(ch)) == 1
+
+
+def test_older_firewall_the_ten_minutes_survive_a_restart(tmp_path):
+    """The attempt's time is in the book, so a restart neither asks at once nor forgets the wait."""
+    p, ch = _blind(True)
+    path = tmp_path / "incidents.json"
+    p.book.save(path)
+    p2 = Pipeline(p.model_state, book=incidents.Book.load(path), save=False)
+    attack(p2, ch, D + 100, 0)
+    assert ch.told("isolate_device") == []
+    attack(p2, ch, D + 640, 1)
+    assert [a["mac"] for a in ch.told("isolate_device")] == [MAC]
+
+
+def test_a_firewall_that_says_its_ceiling_is_never_asked_blind():
+    """With `may_enter` in the answer a ceiling that stays makes no call, however long it lasts."""
+    p, ch = _refused_then("none")
+    ch.ceiling = "management"
+    for k in range(40):
+        attack(p, ch, D + 60 + 120 * k, k)
+    assert sets(ch) == [] and ch.told("isolate_device") == []
 
 
 def test_not_granted_in_defense_is_no_storm(quiet):
@@ -572,3 +613,9 @@ def test_a_book_without_retries_loads(tmp_path):
     (tmp_path / "old.json").write_text(json.dumps(data))
     book = incidents.Book.load(tmp_path / "old.json")
     assert book.retries == {} and len(book.incidents) == 1
+
+
+def test_a_wait_the_firewall_names_beyond_its_own_window_is_clamped_to_the_window():
+    from swirlagent import defense
+    text = "the brain may start 20 actions an hour and has started 53: the next is possible in 524802 min"
+    assert defense.passing_wait("limit", text) == defense.LIMIT_STOP_S

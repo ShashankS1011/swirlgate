@@ -10,7 +10,7 @@ dependencies. Hardening is shipped by the package and checked by `swirlgate doct
 | What | Where | Notes |
 |---|---|---|
 | Kernel/network sysctls | `/usr/lib/sysctl.d/90-swirlgate.conf` | network and kernel sysctls; forwarding is networkd's, per interface |
-| SSH: keys only, no root, no forwarding | `/etc/ssh/sshd_config.d/10-swirlgate.conf` | placed only when an admin has a key or the box came from the installer |
+| SSH: keys only, no root, no forwarding, no package version in the banner | `/etc/ssh/sshd_config.d/10-swirlgate.conf` | placed only when every account that can become root has a key, or the box came from the installer |
 | Daily security updates, never an automatic reboot | `unattended-upgrades` + `/etc/apt/apt.conf.d/52swirlgate-unattended-upgrades` | Debian's default origins (security + point releases) |
 | Firewall input policy drop, management zone only | swirlgate's own nftables | the installer's factory config makes the LAN port (`nic1`) the only reachable one |
 | Anti-spoofing on every network | swirlgate's own nftables, `antispoof` per network (default on) | strict reverse path, IPv4 and IPv6: [Anti-spoofing](../guides/firewall.md#anti-spoofing) |
@@ -18,7 +18,7 @@ dependencies. Hardening is shipped by the package and checked by `swirlgate doct
 
 **Kernel/network sysctls.** The file sets no redirects and no source routing, a loose rp_filter, martians logged, and kptr, dmesg, BPF, kexec and ptrace locked. Forwarding is networkd's, per interface.
 
-**SSH.** The postinst places the file only when an admin has a key or the box came from the installer (`/etc/swirlgate/appliance`). That way nobody gets locked out.
+**SSH.** The postinst places the file only when every account that can become root (a member of the group `sudo`, `admin` or `wheel`, other than `root`) has an SSH key, in its own `~/.ssh/authorized_keys` or among the keys the console writes for it, or when the box came from the installer (`/etc/swirlgate/appliance`), or when the file is already there. One administrator's key is not enough: a second one who still signs in with a password would be locked out at the next login. A box with no such account is left alone, and the postinst says which accounts lack a key. That way nobody gets locked out. `DebianBanner no` keeps the package version out of the greeting every client sees on port 22: it says `SSH-2.0-OpenSSH_9.2` and no more.
 
 ## In place: root helper and sandboxes
 
@@ -27,18 +27,22 @@ dependencies. Hardening is shipped by the package and checked by `swirlgate doct
 | Root helper over a socket, no sudo | `swirlgate-priv.socket` → `swirlgate-priv@.service` → `swirlgate-priv serve` | every request is checked again; each one is its own root unit; sudo is not a dependency |
 | Read-only verbs in a sandbox | `swirlgate-priv-ro.socket` → `swirlgate-priv-ro@.service` → `swirlgate-priv serve-ro` | status pages, logs and counters; root, but with the filesystem read-only |
 | Console sandbox | `swirlgate-web.service` | `systemd-analyze security`: 1.4 (measured on a test box) |
+| Console connections per address | firewall input chain, `swirlgate-web.service` | at most 64 open connections to port 8443 from one address, the rest are reset; `LimitNOFILE=16384` |
+| A request has to arrive | `swirlgate.web.serve` (how the unit starts uvicorn) | no request head within 20 s, or a body that stops for 30 s: the connection is closed |
+| Memory after a crowd | `swirlgate.web.serve` | every 30 s: a console that grew by 32 MiB runs a full collection and returns its free pages to the system (`malloc_trim`) |
+| A ceiling on the console's memory | `swirlgate-web.service` | `MemoryMax=512M`: an open connection costs about 55 kB, so several thousand held at once (more than a hundred addresses with 64 each) reach it. On a box with swap (an ISO install has it) the console's memory above the ceiling goes to swap and the console keeps answering (measured with 9,536 held connections); with no swap the kernel ends the console alone, the held connections go with it, and it is started again 5 s later (measured). Firewall, DNS and DHCP are not touched either way |
 | Check | `swirlgate doctor` | the `sudo` check flags a leftover `/etc/sudoers.d/swirlgate` |
 
 **Root helper over a socket, no sudo.** The code is in `swirlgate/privsock.py`, and every verb is one row of `swirlgate/verbs.py`. The socket is root:swirlgate 0660. For each request the helper checks:
 
 - the caller again (`SO_PEERCRED`: root or `swirlgate`);
-- the verb (the verbs table's `console` rows: `boot`, `addon-keys`, `ai-upgrade`, `serve` stay root-only);
+- the verb (the verbs table's `console` rows; the others, such as `boot`, `addon-keys` and `ai-upgrade`, stay root-only. `serve` and `serve-ro` are the sockets' own entry points, not verbs);
 - the shape (one NAME for add-on verbs; `journal`, the Status → Logs read, takes exactly three words each from a closed list; `suricata-source-secret NAME` is root-only and never a console verb);
 - the size.
 
 Then it runs `swirlgate-priv <verb>` as sudo did. Each request is its own root unit, not a child of the console.
 
-`/etc/sudoers.d/swirlgate` is removed on upgrade (`dpkg-maintscript-helper rm_conffile`), and sudo is not a dependency. `swirlgate priv VERB [NAME]` is the same path for admins and the tests.
+`/etc/sudoers.d/swirlgate` is removed on upgrade (`dpkg-maintscript-helper rm_conffile`), and sudo is not a dependency. `swirlgate priv VERB [NAME]` is the same path for admins and the tests. A verb that takes a secret reads it from standard input (`printf '%s\n' VALUE | sudo swirlgate priv notify-secret NAME`), never from the arguments. No input at all is refused and changes nothing; an empty line removes a stored secret only for the verbs that say they do (the notification channel's secret, the ACME token and the brain's model key), and is refused by the others. A secret verb stores for a record that is in the running configuration or in the console's staged copy, so that the form which adds a record can carry its secret; `secrets-sweep` (no argument) removes what was stored for a record that then never reached the running configuration ([A secret typed with its record](how-it-works.md#a-secret-typed-with-its-record)).
 
 **Read-only verbs in a sandbox.** These are the status pages, logs and counters (`read_only` in `swirlgate/verbs.py`). They parse data an attacker on the wire can shape: Suricata's alerts, Zeek's and dnsmasq's logs, CrowdSec's decisions. They run as root, since they read root's and the add-ons' files and list nftables, WireGuard and btrfs. The filesystem is read-only (`ProtectSystem=strict`), and only these places are writable:
 
@@ -61,6 +65,26 @@ There are no new privileges, and kernel tunables, modules, logs and clock are pr
 - `MemoryDenyWriteExecute`.
 
 `systemd-analyze security`: 1.4 (measured on a test box).
+
+**What runs as the `swirlgate` user, and what that user can do.** The console, the notification sender (`swirlgate-notify.service`), the brain watcher (`swirlgate-brain-watch.service`) and the brain wake request (`swirlgate-brain-wake.service`) run as `swirlgate`. Code that runs as that user, whether a bug in the console, a hostile page the console renders wrongly or anything else that gets there, can do what an administrator of the console can do, and more than the console's own pages offer:
+
+- it can write the staged configuration (`/var/lib/swirlgate/console/staged.toml`, which the console owns) and ask the root helper to `apply` it. The helper checks the file like any config, but whatever passes the checks is applied: a firewall rule, a quarantine, a port forward, an SSH key for a login (`[[ssh_key]]`). The confirm window is the only brake, and a person can let it run out;
+- it can ask for every other console verb: confirm and roll back, the backup download (every secret on the box, see below), the reboot, the add-on installs, the secrets of the notification channels and the brain's model key, timed actions (`action-add`, `action-release`) and the brain's pairing;
+- it can read what its group may read: `swirlgate.toml`, the console's database (accounts' password hashes, sessions, the audit log) and `/etc/swirlgate/notify`.
+
+It cannot ask the helper for a verb that is not a `console` row of `swirlgate/verbs.py` (`boot`, `addon-keys`, `ai-upgrade`, `wg-psk`, `suricata-source-secret` and the rest stay root-only), and it cannot pass `force` to a timed action: the socket takes `force` only from root, so the owner's protected list (`[actions] protected`) holds against it. The helper cannot tell a request that a person made in the console from one a program made as the same user, so nothing else in the table above is limited by *who* asked, only by *which user* asked.
+
+The sandboxes bound the damage of a bug, not the user: the console unit has no capabilities, a read-only file system but for its own state directory, and only network sockets, so an exploited console cannot write `/etc` or load a module directly, and the way to root is the helper's verbs. The notification sender, the brain watcher and the brain wake request have a read-only file system too, each with its own writable paths, and the add-on summary unit (which runs as root, once a minute, over logs an attacker on the wire can shape) has the read-only file system of the helper's read-only requests, writable only under `/var/lib/swirlgate`, `/run/swirlgate` and CrowdSec's database. What none of them prevents is the use of the socket: the helper is how the console changes the box.
+
+**What root does in that user's directory.** `/var/lib/swirlgate/console` belongs to the `swirlgate` user, so whatever root finds there is input from that user: a link to a root-only file, a hard link, a file swapped in between two steps. Every root step that reads or writes there follows these rules (`swirlgate/safefs.py`):
+
+- a directory is opened once without following links and checked on the open descriptor; the files in it are opened without following links and accepted only as plain files with one name, owned by root or by that user;
+- a new file is made exclusively in the directory it ends in (a name nobody else can have made, no link followed), written, flushed and renamed over its name inside that one directory, which replaces a link standing at the name instead of following it;
+- what root restores from, the install-time certificate pair, is kept in `/var/lib/swirlgate/console-keys` (root only), not in the console's directory;
+- the staged configuration is the one file root is meant to read there: it is read as text from a plain file of that user's own, and a link in its place is refused, so a parse error can never quote a line of another file;
+- the console's database is read (by `swirlgate doctor`, the backup and the quarantine check) only when it is a plain file.
+
+Treat the `swirlgate` user like the administrator account of the console: do not run anything else as it, do not give it a shell or a key, and keep the console on a management network only.
 
 The VM test suite checks this (`tests/vm/bench.sh priv`: who may connect, refused verbs and arguments, no sudo, read-only /etc and /run
 in the console's namespace, no caps, exposure under 3.0, apply/rollback through the socket with the
@@ -105,6 +129,56 @@ The unit tests check each of these (`tests/test_backup_download.py`).
 The VM test suite checks this (`tests/vm/bench.sh sshkeys`: a key applied logs in as a real user, doctor and the console's verb agree,
 removing the section locks it out again).
 
+## In place: accepted warnings
+
+A warning that is a known state of this box (a passwordless sudo rule on a development machine, a port left open on
+purpose) can be accepted, so that neither the console nor `swirlgate doctor` presents it as something to act on, and it
+is not hidden.
+
+| What | Where | Notes |
+|---|---|---|
+| The list | `/var/lib/swirlgate/accepted-warnings.json` | root's, 0640; not the configuration. Check, finding key, who, when, why, and the text accepted |
+| In the console | System → Security | **Accept** (with a reason) on a warning, **Withdraw** on an accepted one; admins only; the root verbs `doctor-accept` and `doctor-withdraw` |
+| On the box | `sudo swirlgate doctor accept CHECK [--reason TEXT]`, `sudo swirlgate doctor withdraw CHECK` | the same refusals and audit rows as the console |
+| Audit | `doctor.accept`, `doctor.withdraw`, `doctor.accept.lapsed` | the check's name and the reason; the actor is the signed-in name, or `root` |
+
+**Text from the console.** The root helper cuts the names and reasons it takes from the console (the actor of an audit row, the person who accepted a warning) to printable characters and a fixed length, so a compromised console cannot put escape sequences into the audit log or onto the terminal of whoever runs `swirlgate doctor`; the doctor prints stored names through the cleaner the brain's reports use. An acceptance must name the finding it accepts: the console and `swirlgate doctor accept` send the key of the warning they just read, and a request without one is refused.
+
+**The same warning.** A warning is the same warning when its check and its *finding key* are the same. The key is what
+the check found, not how it says so: the sudoers entries of `sudo`, the unexpected sockets of `listen`; a check that
+does not state one is identified by a digest of its detail line. The advice (the fix) is never part of it. When the
+finding changes (another rule, another port), the key changes and the warning is a warning again, with nothing to
+undo. The hourly watch drops an acceptance whose finding is gone (the check is ok, or finds something else), so a
+finding that returns later has to be accepted again; a check that was skipped says nothing and keeps its acceptance.
+
+**What can be accepted.** Only a warning that is on screen now. A failing check never can: the root verb and the
+command refuse it, and a list that names one is read as if it did not. A check that is ok or skipped has nothing to
+accept.
+
+**What it changes.** `swirlgate doctor` prints `ACCEPT` instead of `WARN`, with who accepted it and when, and without
+the advice; the Security page says *Accepted* in grey with the same. The check's **level stays `warn`** in
+`swirlgate doctor --json` and in the answer of the `doctor` MCP tool, which gain two fields, `key` and `accepted`
+(`null`, or `by`, `at` and `reason`): everything that reads levels, the brain included, sees the same warning it saw
+before and can read the acceptance next to it. The exit code of `swirlgate doctor` is 1 when a check fails and 0
+otherwise, whether or not a warning is accepted. Nothing here changes what the hourly watch tells: it tells failures,
+and no failure can be accepted.
+
+Nothing changes on an upgrade: there is no list until the first acceptance, and `doctor` prints what it
+printed, with the two new JSON fields.
+
+## In place: what a client learns before it signs in
+
+| What | Where | How |
+|---|---|---|
+| The documentation needs a sign-in | console, `/docs/...` | any signed-in user, a viewer too; anyone else is sent to the sign-in and, after it, to the page they asked for. `[console] docs_public = true` takes the sign-in away again |
+| No version on the sign-in and setup pages | console footer | the version shows only to a signed-in user |
+| `/healthz` says `{"ok":true}` | console | no version; the console's upgrade page does not read it |
+| No `server: uvicorn` header | `swirlgate-web.service` | `--no-server-header` |
+| No package version in the SSH greeting | `10-swirlgate.conf` | `DebianBanner no`; `swirlgate doctor` checks it |
+| One address cannot fill sshd's waiting room | `10-swirlgate.conf` | `PerSourceMaxStartups 5`: sshd drops new connections from everyone at ten that have not signed in, so one address gets five. Many addresses together can still fill it (`MaxStartups 10:30:100`, sshd's default): with twenty LAN addresses holding five connections each, most new SSH sign-ins are refused for as long as they hold them, 30 s a time (`LoginGraceTime 30`). Sessions that are signed in and the console are not affected |
+
+**The documentation.** The pages under `/docs` are the same text as [swirlgate.org/docs](https://swirlgate.org/docs/), but the release notes among them name the exact version, so a stranger who can reach the console could look up the known problems of that version. A request without a session is answered with a redirect to `/login` and nothing from the documentation; the sign-in then lands on the page that was asked for (only a path under `/docs` is accepted there, never another address). A session is the only key: an MCP token and the brain's token open their own routes and nothing here. Before the first account exists nobody can sign in, so the setup and sign-in pages link to the public copy. The pages' own scripts and styles keep their hash-based policy (`tools/docs_csp.py`). An owner who wants the manual readable from any machine that reaches the console sets `docs_public = true` under `[console]` ([Configuration](../reference/configuration.md)).
+
 ## In place: the request-body guard
 
 | What | Where | How |
@@ -133,7 +207,7 @@ rebinding). The client gets an empty answer marked "Blocked" (EDE 15).
 | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | drops it |
 | `169.254.0.0/16`, `fe80::/10` (link-local) | drops it |
 | `fd00::/8` (the private IPv6 range in use), the documentation ranges, `255.255.255.255` | drops it |
-| `127.0.0.0/8` and `0.0.0.0` | **lets it through** (`rebind-localhost-ok`): filtering resolvers answer a blocked name this way |
+| `127.0.0.0/8` and `0.0.0.0` | **lets it through** (`rebind-localhost-ok`; `[dns] rebind_localhost_ok = false` drops it, [DNS](../guides/dns.md#rebind-protection-and-loopback-answers)): filtering resolvers answer a blocked name this way |
 | `100.64.0.0/10` (carrier NAT, some VPNs), `198.18.0.0/15`, multicast, `fc00::/8` | **lets it through**: dnsmasq's list is fixed and does not hold them |
 
 What this means: a name that answers `127.0.0.1` points a browser at the computer it runs on, not at the box
@@ -146,12 +220,48 @@ domain) goes in `[dns] rebind_domains`.
 The resolver also tells its version to whoever asks from a network it serves (`version.bind`). The box runs
 Debian's dnsmasq at Debian's version, which is public, so this is left as it is.
 
+## The `Host` header
+
+A web page on the internet can make a browser ask your console under the page's own name, once that name
+points at the box's address (DNS rebinding); the browser then takes the console for part of the page's site. The
+resolver's rebinding filter ([above](#dns-answers-what-the-box-filters-and-what-it-does-not)) is the first layer
+against it. The second is in the console itself: a request whose `Host` is not one of the box's own
+names is refused with `421 Misdirected Request` before any page, the sign-in, the documentation, the static
+files, `/healthz`, `/mcp` and the brain's routes see it. The refusal names nothing about the box.
+
+The console answers to:
+
+| `Host` | Why |
+|---|---|
+| any IP address, IPv6 in brackets (`192.0.2.1:8443`, `[2001:db8::1]:8443`) | A browser sends an address only when that is what was typed, and a rebinding page can only reach the box under a name. Taking every address also means that a changed address, a second interface, a VPN address or a change on trial never locks you out |
+| `localhost` and `*.localhost` | The box itself |
+| the box's host name, and the same with `.local` | `[system] hostname` (running or staged) and the name the kernel has |
+| `[console] name` | The certificate's name |
+| a `[[dns_record]]` name, and everything below it when `subdomains = true` | Names you gave the box's own DNS |
+| a domain in `[dns] rebind_domains`, and everything below it | The domains you told the resolver may answer a private address |
+| a name in `[console] allowed_hosts` | A reverse proxy's name or an alias, for a name that is none of the above |
+
+The names come from the running config and the staged one, so a name you are adding works before you apply it and
+a name you are removing keeps working until the change is confirmed (a rollback returns to the running config). A
+config that cannot be read keeps the last names it could. A request with no `Host` at all (HTTP/1.0) is answered;
+one with a malformed `Host` is refused.
+
+What the check does not do: it is no sign-in and no replacement for one, and it does not tell a name you chose
+from a name someone else chose for an address of yours. It stops a name of an attacker's making.
+
+**If you are locked out by name.** Open the console by its address (`https://192.0.2.1:8443`), which is always
+answered, or add the name to `allowed_hosts` and apply from a shell (`swirlgate apply`). A refused name is written
+to the journal once (`journalctl -u swirlgate-web | grep refused`). For a box you cannot reach by address either,
+root can turn the check off: `sudo systemctl edit swirlgate-web`, add `[Service]` and
+`Environment=SWIRLGATE_CONSOLE_ANY_HOST=1`, then `sudo systemctl restart swirlgate-web`; remove the drop-in to
+turn it back on.
+
 ## Testing
 
 Before 0.0.60 a release candidate was attacked from inside its own LAN, the side of the box that trusts most.
 The attacking device was on the box's list of testers (`[actions] testers`), so nothing blocked or isolated it
-while it worked. Three language models ran the attack in parallel for about two hours, each with its own tools
-and its own plan. This was the maintainer's own test, not an independent audit, and it covered the LAN side
+while it worked. Three language models ran the attack in parallel for about two hours, as workers under one
+shared planner. This was the maintainer's own test, not an independent audit, and it covered the LAN side
 only. The brain's link and the installer were not attacked.
 
 The WAN side was checked on its own: a connection attempt to each of the 65,535 TCP ports of a release
@@ -166,9 +276,11 @@ Three findings came out:
 |---|---|
 | A NUL in a request path (`%00`) made the console answer 500 and log a traceback | Fixed in 0.0.60: the request-body guard answers 400 before any route sees the path (above) |
 | The resolver lets upstream answers in `127.0.0.0/8` and `0.0.0.0` through, and tells its version | Left as it is, with the reasons, in [DNS answers](#dns-answers-what-the-box-filters-and-what-it-does-not) |
-| The console does not check the `Host` header of a request | Open. The resolver's rebinding filter is the layer in front of it |
+| The console does not check the `Host` header of a request | Fixed: the console refuses a request under a name that is not the box's own ([The `Host` header](#the-host-header)) |
 
-**The `Host` header.** A request under a foreign name carries no session, and every changing request needs the CSRF token and a matching `Origin`. A check of `Host` itself is planned for a later version.
+**The `Host` header.** Fixed: [The `Host` header](#the-host-header).
+
+Before 0.0.61 the console also showed its exact version to anyone, on every page, in its health answer and in the documentation it served without a sign-in. What a client learns before it signs in is now the table under [In place: what a client learns before it signs in](#in-place-what-a-client-learns-before-it-signs-in).
 
 A problem you find goes through the private report described in the repository's `SECURITY.md`, not to a
 public issue.

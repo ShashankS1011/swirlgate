@@ -23,7 +23,7 @@ def test_brain_section_needs_the_addon(ai_addon):
     cfg, errors = config.loads(EXAMPLE.read_text() + LINK)
     assert errors == [] and ai.config_errors(cfg) == []
     ai_addon.on = False
-    assert [str(e) for e in ai.config_errors(cfg)] == ["brain: needs the AI add-on: install it on the Add-ons page first"]
+    assert [str(e) for e in ai.config_errors(cfg)] == [f"brain: {ai.NEEDS_ADDON}"]
     assert ai.config_errors(config.loads(EXAMPLE.read_text())[0]) == []       # no [brain], nothing to say
     # config.validate itself stays out of it: it also runs at boot, before /var/lib/swirlgate is mounted
     assert config.loads(EXAMPLE.read_text() + LINK)[1] == []

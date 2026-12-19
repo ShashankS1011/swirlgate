@@ -5,89 +5,23 @@ The console (user `swirlgate`) reaches this program only through the root helper
 `swirlgate-priv <verb>`), and it accepts a fixed set of verbs with no free arguments. `apply` reads the console's staged config from a fixed path; that file
 is untrusted input and goes through the same validation as anything else.
 
-  swirlgate-priv apply      try /var/lib/swirlgate/console/staged.toml (arms the rollback timer)
-  swirlgate-priv confirm    keep the change that is waiting
-  swirlgate-priv rollback   put the running config back
-  swirlgate-priv rollback-due  the timer's rollback: only a pending change past its deadline
-  swirlgate-priv boot       early boot: render /etc/swirlgate/swirlgate.toml into /run
-  swirlgate-priv boot-state after /var/lib/swirlgate is mounted: drop an unconfirmed change, sync the initramfs
-  swirlgate-priv reactivate (postinst) the confirmed config, rendered by the new code; nothing while one is pending
-  swirlgate-priv logs-tune  journald, mount options and add-on log caps from /run/swirlgate/logs.json
-  swirlgate-priv logs-trim  keep each add-on's logs under its cap (the timer, every 10 min)
-  swirlgate-priv addon-summary  Suricata's, Zeek's and CrowdSec's counters for the Status page (the timer, every minute)
-  swirlgate-priv state      print state.json
-  swirlgate-priv addons                  every add-on and whether it is installed
-  swirlgate-priv addon-install NAME      install an add-on from swirlgate's own registry (NAME only)
-  swirlgate-priv addon-remove NAME
-  swirlgate-priv brain-proxy-install     squid for a direct-link brain's update proxy (no argument; Debian's unit masked first)
-  swirlgate-priv suricata-alerts         the newest Suricata alerts (fixed fields only)
-  swirlgate-priv suricata-window MINUTES HOST   the window's Suricata alerts as counted rows (HOST: any)
-  swirlgate-priv addon-keys              refresh vendor repository keys (same fingerprint only)
-  swirlgate-priv ai-upgrade              (postinst) once per box: the AI add-on stays on if MCP or the brain is in use
-  swirlgate-priv zeek-status             Zeek node states and current log sizes
-  swirlgate-priv zeek-scans              per local origin, the last 10 minutes of connections to local hosts (counts, addresses)
-  swirlgate-priv crowdsec-status         CrowdSec: its decisions, alert counts, sources, bouncers, CAPI state
-  swirlgate-priv crowdsec-capi-check     crowdsec-status, asking the Central API again (at most once a minute)
-  swirlgate-priv crowdsec-unban IP       lift every CrowdSec decision for one address (validated first)
-  swirlgate-priv crowdsec-enroll         enroll this box in the CrowdSec Console with the key on STDIN
-  swirlgate-priv crowdsec-reload         reload crowdsec after the Console accepted the instance
-  swirlgate-priv pppoe-password          store the PPPoE password read from STDIN (never an argument)
-  swirlgate-priv pppoe-status            password stored?, ppp device up, address and peer
-  swirlgate-priv cert-status             the console's certificate: mode, name, issuer, expiry, last renewal (never the token)
-  swirlgate-priv acme-secret PROVIDER    store the DNS API token for ACME read from STDIN (an empty line removes it)
-  swirlgate-priv cert-renew              get or renew the console's certificate now and put it in front of the console
-  swirlgate-priv cert-activate           put the applied certificate in front of the console now if it differs
-  swirlgate-priv notify-secret NAME      store a notification channel's secret read from STDIN (an empty line removes it)
-  swirlgate-priv notify-status           each [[notify]] channel: last success, last error, counts, secret set?
-  swirlgate-priv notify-test NAME        queue one test message for that channel and start the sender
-  swirlgate-priv brain-model-key         store the brain's model API key read from STDIN (an empty line removes it)
-  swirlgate-priv suricata-source-secret NAME   store a rule source's secret code read from STDIN (NAME on argv, the code never)
-  swirlgate-priv ntp-status              chrony: synchronised?, stratum, offset, sources
-  swirlgate-priv doh-status              the DoH proxy: unit up, and is a real query answered
-  swirlgate-priv dns-queries MINUTES     the DNS queries dnsmasq logged ([dns] log_queries), per client
-  swirlgate-priv ssh-failures            failed SSH logins from inside addresses since the journal cursor on STDIN (none: the last 10 min)
-  swirlgate-priv journal BOOT PRIORITY SOURCE   the journal for Status → Logs (BOOT this|previous, PRIORITY warning|info|all, SOURCE swirlgate|uplink|kernel|all)
-  swirlgate-priv blockfeed-status        each [[block_feed]], and [geoip]: entries, last success, last error
-  swirlgate-priv blockfeed-update        fetch every feed (and the GeoIP file) now and refill the sets
-  swirlgate-priv actions-status          timed actions: the live ones with seconds left, and the last 50 ended
-  swirlgate-priv action-add              start a timed action (one JSON object on STDIN; validated again here)
-  swirlgate-priv action-release ID       end a timed action now (the actor on STDIN)
-  swirlgate-priv ipv6-status             global IPv6 addresses per interface and the IPv6 default route
-  swirlgate-priv neighbours              the ARP and NDP entries: interface, address, MAC, state
-  swirlgate-priv neighbour-probe ADDR    one ARP/NDP probe of an address on a network the box is on, then its entries
-  swirlgate-priv counters                the traffic counters (bytes per network, per device MAC)
-  swirlgate-priv netflow-status          each pmacctd: packets received and dropped by the kernel
-  swirlgate-priv journal-status          the journal uploader: state, restarts, its last lines
-  swirlgate-priv wg-status               WireGuard public keys and peer state (never a private key)
-  swirlgate-priv openvpn-status          OpenVPN: running, client certificates, who is connected (no key)
-  swirlgate-priv openvpn-profile NAME    OpenVPN: one client's inline .ovpn — its private key inside (admin download)
-  swirlgate-priv backup-download         the box's state as one base64 tar.gz line, built in memory (the console's download)
-  swirlgate-priv ipsec-status            IPsec: strongSwan active?, each tunnel's state and traffic (never a key)
-  swirlgate-priv ipsec-psk NAME          IPsec: store a tunnel's pre-shared key read from STDIN (NAME on argv, the key never)
-  swirlgate-priv wg-psk IFACE PEER       print that peer's preshared key (root only; not a console verb)
-  swirlgate-priv blocklist-update        run the blocklist job now (the daily unit) and print its state
-  swirlgate-priv doctor                  swirlgate doctor's checks as one JSON line (the Security page)
-  swirlgate-priv snapshots-status        the btrfs root, snapper's snapshots and the space on the device
-  swirlgate-priv updates-status          pending updates, the nightly run, the reboot marker, is apt busy
-  swirlgate-priv services-status         swirlgate's own units and the add-ons that are on: state, since when, restarts
-  swirlgate-priv updates-refresh         apt-get update now (refused while apt is busy)
-  swirlgate-priv updates-run             start the whole-system upgrade in a transient unit
-  swirlgate-priv reboot                  systemctl reboot, refused while apt is busy (admin, audited)
-  swirlgate-priv poweroff                systemctl poweroff, refused while apt is busy (admin, audited)
-  swirlgate-priv snapshots-rollback N    stage a rollback to snapshot N (rename; reboot finishes it)
-  swirlgate-priv snapshots-rollback-cancel   undo a staged rollback
-  swirlgate-priv snapshots-drop-old-root NAME   delete one @rootfs.before-* (NAME from the listing)
-  swirlgate-priv serve                   answer one console request on fd 0 (swirlgate-priv@.service only)
-  swirlgate-priv serve-ro                the same for a read-only verb (swirlgate-priv-ro@.service, sandboxed)
+The verbs, one line each:
+
+{verbs}
 Exit 0 on success; 2 = refused (nothing changed); 1 = applied but some reloads failed.
 """
 import json
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from swirlgate import apply, config, verbs
+from swirlgate import apply, config, safefs, textclean, verbs
+
+# The verb lines come from the table (swirlgate/verbs.py), which also decides what the helper accepts.
+USAGE = (__doc__ or "").replace("{verbs}", verbs.usage()).strip()
+__doc__ = USAGE
 
 STAGED = Path("/var/lib/swirlgate/console/staged.toml")
 MAX_CONFIG = 256 * 1024
@@ -100,10 +34,97 @@ ROLLBACK_VERBS = {"snapshots-rollback": "system.rollback",
                   "snapshots-drop-old-root": "system.drop_old_root"}
 
 
-def _audit(action: str, detail: str, actor: str) -> bool:
+def _stdin(verb: str, limit: int = 1024, line: bool = False, tty: bool = True) -> str:
+    """Standard input for `verb`, the only place the helper reads it. A verb the table (swirlgate/verbs.py)
+    does not mark as reading stdin may not ask: that table is what `swirlgate priv` hands the caller's input on
+    by, so a read it does not know of would be lost on the admin's path. `tty=False`: a terminal gives
+    nothing instead of waiting for the end of input. `line`: one line only."""
+    if not verbs.VERBS[verb].stdin:
+        raise RuntimeError(f"{verb} reads stdin but swirlgate/verbs.py does not say so")
+    if not tty and sys.stdin.isatty():
+        return ""
+    return sys.stdin.readline(limit) if line else sys.stdin.read(limit)
+
+
+def _actor(verb: str) -> str:
+    """Who asked, as the caller put it on stdin; `root` for a shell that put nothing."""
+    return textclean.clean(_stdin(verb, 256, line=True, tty=False), 64) or "root"
+
+
+def _secret(verb: str) -> str | None:
+    """The one line a secret verb reads from stdin, without its newline; None after the refusal was printed.
+    No input at all is refused, as is an empty line for a verb that cannot clear: a caller whose input was
+    lost on the way must never end with the stored secret gone or replaced by nothing. An empty line is the
+    way to remove one only where the table says the verb clears."""
+    text = _stdin(verb)
+    line = text[:-1] if text.endswith("\n") else text
+    if text == "":
+        why = f"{verb} reads the secret from stdin and got no input"
+        if verbs.VERBS[verb].clears:
+            why += "; to remove the stored one send an empty line"
+    elif line == "" and not verbs.VERBS[verb].clears:
+        why = f"{verb} was given an empty value; it cannot be stored"
+    else:
+        return line
+    print(json.dumps({"error": why + " (nothing was changed)"}))
+    return None
+
+
+def _holder(paths: apply.Paths, staged: Path, has) -> "config.Config | None":
+    """The configuration a secret may be stored against: the running one if `has(cfg)` finds the record in it,
+    else the console's staged copy if that does, else None. A record that is only staged takes its secret at
+    once (the form that adds it carries the secret) and is listed as pending (swirlgate/pending_secrets.py)."""
+    from swirlgate import pending_secrets
+    running = pending_secrets.load(paths.running)
+    if running is not None and has(running):
+        return running
+    stage = pending_secrets.load(staged)
+    return stage if stage is not None and has(stage) else None
+
+
+def _note(paths: apply.Paths, staged: Path, kind: str, name: str) -> None:
+    """After a secret was stored: remember it as pending when its record is in the staged copy and not yet in the
+    running configuration. A secret stored with no staged record behind it (from a shell, ahead of the change)
+    is the owner's own doing and is never swept."""
+    from swirlgate import pending_secrets
+    if (kind, name) in pending_secrets.records(pending_secrets.load(staged)):
+        pending_secrets.note(paths.root, kind, name, pending_secrets.load(paths.running))
+
+
+def _accept(verb: str, paths: apply.Paths) -> int:
+    """Accept, or take back, a doctor warning. One JSON object on stdin (check, key and reason for an accept, and the
+    actor of both: the console's signed-in user). The audit row is written here, as for the rollback verbs."""
+    from swirlgate import accepted, doctor
+    try:
+        req = json.loads(_stdin(verb, 4096))
+        if not isinstance(req, dict) or not isinstance(req.get("check"), str):
+            raise ValueError
+    except ValueError:
+        print(json.dumps({"error": f"{verb} reads one JSON object on stdin with a check name"}))
+        return 2
+    actor = textclean.clean(req.get("actor"), 64) or "root"
+
+    def row(action: str, detail: str) -> bool:
+        return _audit(action, detail, actor, limit=500)
+
+    try:
+        if verb == "doctor-accept":
+            out = accepted.accept(paths.root, doctor.run_all(), req["check"], str(req.get("key") or ""),
+                                  str(req.get("reason") or ""), actor, audit=row)
+        else:
+            out = accepted.withdraw(paths.root, req["check"], actor, audit=row)
+    except (accepted.AcceptError, OSError) as e:
+        print(json.dumps({"error": str(e)}))
+        return 2
+    print(json.dumps(out))
+    return 0
+
+
+def _audit(action: str, detail: str, actor: str, limit: int = 200) -> bool:
     """One line in the console's audit log. The database is the console user's, so the helper writes
     it through sqlite3 (which runs as the file's owner either way) and lets db.connect run the
-    migrations first. False = it could not be written, which the caller reports rather than hides."""
+    migrations first. False = it could not be written, which the caller reports rather than hides. `limit` is
+    how much of the detail is kept."""
     import sqlite3
     import time
     from swirlgate import db
@@ -111,7 +132,7 @@ def _audit(action: str, detail: str, actor: str) -> bool:
         conn = db.connect()
         try:
             conn.execute("INSERT INTO audit (at, actor, action, detail) VALUES (?, ?, ?, ?)",
-                         (int(time.time()), actor[:64], action, detail[:200]))
+                         (int(time.time()), actor[:64], action, detail[:limit]))
         finally:
             conn.close()
         return True
@@ -134,11 +155,12 @@ def _rollback(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) ->
     and the console passes its signed-in username down on stdin so the line says who clicked."""
     from swirlgate import snapshots
 
-    actor = (sys.stdin.readline().strip() if not sys.stdin.isatty() else "")[:64] or "root"
+    actor = _actor(verb)
     try:
         if verb == "snapshots-rollback":
             out = snapshots.stage(run, argv[1], root=paths.root)
-            detail = f"#{out['number']} ({out['snapshot_date'] or '?'}) old root {out['old_root']}"
+            detail = f"#{out['number']} ({out['snapshot_date'] or '?'}) old root {out['old_root']}" + (
+                f" (warning: {out['warning']})" if out.get("warning") else "")
         elif verb == "snapshots-rollback-cancel":
             out = snapshots.cancel(run, root=paths.root)
             number = out.get("cancelled")
@@ -156,32 +178,47 @@ def _rollback(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) ->
     return 0
 
 
-def _notify(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> int:
+def _notify(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run, staged: Path = STAGED) -> int:
     """The notification verbs, all against the applied configuration. The secret arrives on stdin and is
     never printed back."""
-    from swirlgate import config, notify, notify_secret
+    from swirlgate import config, notify, notify_secret, pending_secrets
     try:
         cfg, _ = config.loads(paths.running.read_text())
     except (OSError, ValueError):
         print(json.dumps({"error": "no applied configuration"}))
         return 2
     if verb == "notify-status":
+        # A channel that is only staged shows too: its secret may be stored already (the add form takes it).
+        import dataclasses
+        mine = {c.name for c in cfg.notify}
+        queued = pending_secrets.load(staged)
+        if queued is not None:
+            cfg = dataclasses.replace(cfg, notify=[*cfg.notify, *(c for c in queued.notify if c.name not in mine)])
         print(json.dumps(notify.status(cfg, state=paths.real(notify.STATE_PATH), spool=paths.real(notify.SPOOL_DIR),
                                        secrets_dir=paths.real(notify.SECRET_DIR))))
         return 0
     name = argv[1]
-    if name not in {c.name for c in cfg.notify}:
-        print(json.dumps({"error": f"no notification channel {name!r} in the applied configuration"}))
-        return 2
     if verb == "notify-secret":
-        text = sys.stdin.read(1024)
-        line = text[:-1] if text.endswith("\n") else text
+        # The running configuration's channels, and the staged copy's: the add form stores the secret with the channel.
+        holder = _holder(paths, staged, lambda c: name in {n.name for n in c.notify})
+        if holder is None:
+            print(json.dumps({"error": f"no notification channel {name!r} in the applied or the staged configuration"}))
+            return 2
+        line = _secret("notify-secret")
+        if line is None:
+            return 2
         try:
-            print(json.dumps(notify_secret.set_secret(paths.root, cfg, name, line)))
+            out = notify_secret.set_secret(paths.root, holder, name, line)
         except notify_secret.SecretError as e:
             print(json.dumps({"error": str(e)}))
             return 2
+        if out["set"]:
+            _note(paths, staged, "notify", name)
+        print(json.dumps(out))
         return 0
+    if name not in {c.name for c in cfg.notify}:
+        print(json.dumps({"error": f"no notification channel {name!r} in the applied configuration"}))
+        return 2
     queued = notify.emit("system", "info", "Swirlgate test", "This is a test message sent from the console.",
                          only=name, spool=paths.real(notify.SPOOL_DIR), state=paths.real(notify.STATE_PATH))
     if not queued:
@@ -192,7 +229,7 @@ def _notify(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> i
     return 0
 
 
-def _cert(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> int:
+def _cert(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run, staged: Path = STAGED) -> int:
     """The console's certificate. The API token arrives on stdin, is never printed back, and the
     answers never carry it (console_cert redacts it from certbot's output too)."""
     from swirlgate import acme_secret, console_cert
@@ -200,8 +237,9 @@ def _cert(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> int
         print(json.dumps(console_cert.status(paths.root, run)))
         return 0
     if verb == "acme-secret":
-        text = sys.stdin.read(1024)
-        line = text[:-1] if text.endswith("\n") else text
+        line = _secret("acme-secret")
+        if line is None:
+            return 2
         try:
             if line == "":
                 if argv[1] not in config.ACME_PROVIDERS:
@@ -209,6 +247,7 @@ def _cert(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> int
                 print(json.dumps({"set": False, "removed": acme_secret.remove(paths.root)}))
             else:
                 acme_secret.write(paths.root, argv[1], line)
+                _note(paths, staged, "acme", argv[1])
                 print(json.dumps({"set": True, "provider": argv[1]}))
         except (acme_secret.SecretError, OSError) as e:
             print(json.dumps({"error": str(e)}))     # SecretError's messages never carry the token
@@ -225,8 +264,8 @@ def _cert(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> int
 
 def _actions(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> int:
     """Timed actions. The helper trusts nothing it is handed: the request's shape is checked here
-    and actions.add validates the action again against the running config. Who may pass `force` is the
-    caller's decision (the CLI's --force; the console never does). The audit line is written here, with
+    and actions.add validates the action again against the running config. `force` comes only from root's
+    command line (`swirlgate action --force`): the socket refuses it from the console's user (privsock.serve). The audit line is written here, with
     the actor the caller put in the request."""
     from swirlgate import actions, config, db, notify
     nft = actions.nft_run if run is apply.system_run else run      # a test's runner takes `input` too
@@ -258,14 +297,14 @@ def _actions(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> 
             if verb == "action-release":
                 if not argv[1].isdigit():
                     return refuse("an action id is a number")
-                actor = (sys.stdin.readline().strip() if not sys.stdin.isatty() else "")[:64] or "root"
+                actor = _actor("action-release")
                 a = actions.release(conn, int(argv[1]), actor=actor, run=nft, now=now, bridged=bridged, netdev=netdev)
                 out = {"action": a.as_dict(now)}
                 audit("action.release", a, out)
                 print(json.dumps(out))
                 return 0
             try:
-                req = json.loads(sys.stdin.read(4096))
+                req = json.loads(_stdin("action-add", 4096))
             except ValueError:
                 return refuse("the request is not one JSON object")
             types = {"kind": str, "target": str, "minutes": int, "reason": str, "actor": str, "force": bool}
@@ -281,8 +320,9 @@ def _actions(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> 
             if errors:
                 return refuse("the running config has errors; run swirlgate validate")
             a = actions.add(conn, cfg, req["kind"], req["target"], req.get("minutes", actions.DEFAULT_MINUTES),
-                            actor=req.get("actor") or "root", reason=req.get("reason", ""), run=nft,
-                            force=req.get("force", False), now=now, root=paths.root, bridged=bridged, netdev=netdev)
+                            actor=textclean.clean(req.get("actor"), 64) or "root", reason=req.get("reason", ""), run=nft,
+                            force=req.get("force", False), now=now, root=paths.root, bridged=bridged, netdev=netdev,
+                            on_trial=_config_on_trial(paths))
         except actions.ActionError as e:
             return refuse(str(e))
         out = {"action": a.as_dict(now)}
@@ -293,6 +333,31 @@ def _actions(verb: str, argv: list[str], paths: apply.Paths, run: apply.Run) -> 
         conn.close()
 
 
+def _config_on_trial(paths: apply.Paths):
+    """The config of a change that is applied and waits for its confirmation, or None. A timed action reads
+    `[actions] protected` from it as well as from the running config, so a device the owner has just protected is
+    not isolated in the window before the confirm."""
+    from swirlgate import config
+    try:
+        if apply.read_state(paths).get("state") != "pending" or not paths.pending.exists():
+            return None
+        cfg, errors = config.loads(paths.pending.read_text())
+    except (OSError, ValueError):
+        return None
+    return None if errors else cfg
+
+
+def _configs_that_may_run(paths: apply.Paths) -> tuple[tuple[str, Path], ...]:
+    """The configurations besides the running and the staged one that can come to run: the change on trial (a confirm
+    makes it the running one) and the config a boot fell back to (what a rollback restores while /etc cannot be
+    read)."""
+    out = [("on trial", paths.pending)]
+    used = (apply.read_state(paths).get("boot_fallback") or {}).get("used")
+    if isinstance(used, str) and apply.HISTORY_NAME.match(used):
+        out.append(("boot fallback", paths.history / used))
+    return tuple(out)
+
+
 def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: apply.Run = apply.system_run,
          staged: Path = STAGED) -> int:
     argv = sys.argv[1:] if argv is None else argv
@@ -301,18 +366,27 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         return privsock.serve_stdin(read_only=argv == ["serve-ro"])
     paths = paths or apply.Paths()
     if verbs.check_args(argv) is None:
-        print(__doc__.strip(), file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
     verb = argv[0]
     if verb in ("actions-status", "action-add", "action-release"):
         return _actions(verb, argv, paths, run)
+    if verb == "secrets-sweep":
+        # After the console discarded its staged copy (and after a staged record was deleted): the secrets stored
+        # for a record that is now in no configuration go. One audit row each, none for a secret that stays.
+        from swirlgate import pending_secrets
+        print(json.dumps({"removed": pending_secrets.sweep(paths, _secret_audit, staged)}))
+        return 0
     if verb == "doctor":
         # read-only: what `swirlgate doctor` prints, as data. A failing check is data too (exit 0).
         from dataclasses import asdict
 
-        from swirlgate import doctor
-        print(json.dumps({"checks": [asdict(c) for c in doctor.run_all()]}))
+        from swirlgate import accepted, doctor
+        # Every check carries its finding key; a warning the owner accepted carries who/when/why. The level is unchanged.
+        print(json.dumps({"checks": [asdict(c) for c in accepted.mark(doctor.run_all(), accepted.load(paths.root))]}))
         return 0
+    if verb in ("doctor-accept", "doctor-withdraw"):
+        return _accept(verb, paths)
     if verb == "snapshots-status":
         # read-only: the layout, the snapshot list and the space, as the console reads them
         from swirlgate import snapshots
@@ -323,6 +397,10 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         # A part that failed is one line in `errors`, so the page still renders: exit 0 either way.
         from swirlgate import updates
         print(json.dumps(updates.status(run, paths.root)))
+        return 0
+    if verb == "updates-running":
+        from swirlgate import updates
+        print(json.dumps(updates.running(run)))
         return 0
     if verb in ("updates-refresh", "updates-run"):
         # Both refuse while apt is busy and say why; neither takes a package name: an upgrade
@@ -394,7 +472,7 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         print(json.dumps(zeek_status.status(run)))
         return 0
     if verb == "zeek-scans":
-        # The minute timer's window of inside connections per local origin (household data: 0640).
+        # The minute timer's window of inside connections per local origin (activity data: 0640).
         from swirlgate import addon_summary
         print(json.dumps(addon_summary.read_scans(paths.real(addon_summary.SCANS))))
         return 0
@@ -426,8 +504,9 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         # and the answer never repeats it.
         from swirlgate import crowdsec_console
         from swirlgate.addons import crowdsec_status
-        text = sys.stdin.read(1024)
-        key = text[:-1] if text.endswith("\n") else text
+        key = _secret("crowdsec-enroll")
+        if key is None:
+            return 2
         out = crowdsec_console.enroll(paths.root, key, run,
                                       marker=paths.real(crowdsec_console.MARKER),
                                       state_file=paths.real(crowdsec_console.STATE),
@@ -442,36 +521,45 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         return 0 if out.get("reloaded") else 2
     if verb == "brain-model-key":
         from swirlgate import brain_model, config
-        text = sys.stdin.read(1024)
-        line = text[:-1] if text.endswith("\n") else text
+        line = _secret("brain-model-key")
+        if line is None:
+            return 2
+        # The model of the running configuration, or of the staged copy: the form that stages the model takes its key.
+        holder = _holder(paths, staged, lambda c: c.brain is not None and c.brain.model is not None)
         try:
-            cfg, _ = config.loads(paths.running.read_text())
-            print(json.dumps(brain_model.set_key(paths.root, cfg, line)))
+            out = brain_model.set_key(paths.root, holder or config.loads(paths.running.read_text())[0], line)
         except OSError:
             print(json.dumps({"error": "no applied configuration"}))
             return 2
         except brain_model.SecretError as e:
             print(json.dumps({"error": str(e)}))
             return 2
+        if out["set"]:
+            _note(paths, staged, "brain-model", "")
+        print(json.dumps(out))
         return 0
     if verb in ("cert-status", "acme-secret", "cert-renew", "cert-activate"):
-        return _cert(verb, argv, paths, run)
+        return _cert(verb, argv, paths, run, staged)
     if verb == "pppoe-password":
         from swirlgate import pppoe_secret
-        text = sys.stdin.read(1024)
-        password = text[:-1] if text.endswith("\n") else text
+        password = _secret("pppoe-password")
+        if password is None:
+            return 2
         try:
-            print(json.dumps(pppoe_secret.set_and_restart(paths.root, password, run)))
+            out = pppoe_secret.set_and_restart(paths.root, password, run)
         except pppoe_secret.SecretError as e:
             print(json.dumps({"error": str(e)}))
             return 2
+        _note(paths, staged, "pppoe", "")
+        print(json.dumps(out))
         return 0
     if verb == "suricata-source-secret":
         # The source name is the argument, the code comes from STDIN (never argv, never printed
         # back), the way the PPPoE password and the Console key arrive.
         from swirlgate import suricata_sources
-        text = sys.stdin.read(1024)
-        code = text[:-1] if text.endswith("\n") else text
+        code = _secret("suricata-source-secret")
+        if code is None:
+            return 2
         try:
             print(json.dumps(suricata_sources.set_secret(paths.root, argv[1], code)))
         except suricata_sources.SecretError as e:
@@ -479,7 +567,7 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
             return 2
         return 0
     if verb in ("notify-status", "notify-secret", "notify-test"):
-        return _notify(verb, argv, paths, run)
+        return _notify(verb, argv, paths, run, staged)
     if verb == "pppoe-status":
         from swirlgate import config, pppoe_secret
         device = None
@@ -502,7 +590,7 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         # sshd's failures from inside addresses, for the brain's login.failures (inside filter first).
         from swirlgate import config, ssh_failures
         # The cursor on stdin (empty: none yet), never as an argument the socket would have to accept.
-        cursor = ssh_failures.main_input(sys.stdin.read(1024) if not sys.stdin.isatty() else "")
+        cursor = ssh_failures.main_input(_stdin("ssh-failures", tty=False))
         if cursor is False:
             print(json.dumps({"error": "cursor: one journal cursor on stdin, or nothing"}))
             return 2
@@ -594,7 +682,13 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         return 0
     if verb == "ipsec-status":
         from swirlgate.addons import ipsec_status
-        print(json.dumps(ipsec_status.status(paths.root, paths.running, run)))
+        out = ipsec_status.status(paths.root, paths.running, run)
+        # A tunnel that is only staged has no live state, but its key may be stored already (the add form takes it):
+        # the names, never a key.
+        from swirlgate import ipsec_psk, pending_secrets
+        queued = pending_secrets.load(staged)
+        out["stored"] = sorted(t.name for t in queued.ipsec if ipsec_psk.path(t.name, paths.root).is_file()) if queued else []
+        print(json.dumps(out))
         return 0
     if verb == "openvpn-profile":
         # The console's download. The key leaves the box here, so the page asks only for an
@@ -644,22 +738,23 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         # The console's "Set key". The key arrives on STDIN like the PPPoE password and the
         # CrowdSec Console key (never argv: not in `ps`, not in the sudo log) and ipsec_psk.write
         # runs its own checks (length, plain alphabet). The answer says set or refused, never the key.
-        # The name is checked against the RUNNING config: a key for a tunnel that was never applied
-        # would sit in /etc/swirlgate/ipsec with nothing to attach it to.
+        # The name is checked against the running config and the staged copy: the form that adds a tunnel
+        # takes its key, and a key for a tunnel that never gets applied is removed again (pending_secrets).
         from swirlgate import config, ipsec_psk
-        text = sys.stdin.read(1024)
-        key = text[:-1] if text.endswith("\n") else text
+        key = _secret("ipsec-psk")
+        if key is None:
+            return 2
         try:
             ipsec_psk.check_name(argv[1])          # argv holds only a tunnel name, never a key
         except ipsec_psk.PskError:
             print(json.dumps({"error": "a tunnel name as in [[ipsec]] (a-z, 0-9, '-', at most 10)"}))
             return 2
         try:
-            cfg, _ = config.loads(paths.running.read_text())
-            if not any(t.name == argv[1] for t in cfg.ipsec):
-                print(json.dumps({"error": f"no tunnel named '{argv[1]}' in the running config: apply it first"}))
+            if _holder(paths, staged, lambda c: any(t.name == argv[1] for t in c.ipsec)) is None:
+                print(json.dumps({"error": f"no tunnel named '{argv[1]}' in the running or the staged config"}))
                 return 2
             ipsec_psk.write(paths.root, argv[1], key)      # 0600, its own checks, nothing printed
+            _note(paths, staged, "ipsec", argv[1])
         except (ipsec_psk.PskError, OSError, ValueError) as e:
             print(json.dumps({"error": str(e)}))           # ipsec_psk's messages never carry the key
             return 2
@@ -712,10 +807,26 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
             return 2
         print(json.dumps(out))
         return 0
-    if verb in ("addons", "addon-install", "addon-remove"):
+    if verb in ("addons", "addon-install", "addon-remove", "addon-data", "addon-remove-data"):
         from swirlgate.addons import REGISTRY, install
         try:
-            if verb == "addons":
+            if verb == "addon-data":
+                out = install.data_plan(argv[1], paths.root, paths.running, staged, *_configs_that_may_run(paths))
+            elif verb == "addon-remove-data":
+                actor = _actor("addon-remove-data")
+                # The data of an add-on that a configuration still names is not deleted. Today's removal rules
+                # (the AI add-on in use) come first and are the same ones `remove` applies.
+                if install.get(argv[1]).builtin:
+                    raise install.AddonError(f"the {install.get(argv[1]).title} add-on has no data of its own to delete")
+                blocked = install.data_blocked(argv[1], paths.running, staged, *_configs_that_may_run(paths))
+                if blocked:
+                    raise install.AddonError(blocked)
+                out = install.remove(argv[1], run, paths.root, delete=True)
+                detail = f"{argv[1]}: deleted " + (", ".join(out["deleted"]) or "nothing") + (
+                    "; left " + ", ".join(x["path"] for x in out["left"]) if out["left"] else "")
+                if not _audit("addon.remove_data", detail, actor, limit=500):
+                    out["audit"] = "the audit line could not be written"
+            elif verb == "addons":
                 out = {"addons": [install.status(n, run, paths.root) | {"title": a.title, "summary": a.summary,
                                                                         "page": a.page or f"/{n}"}
                                   for n, a in REGISTRY.items()]}
@@ -730,9 +841,19 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         return 0
     try:
         if verb == "apply":
-            if not staged.is_file() or staged.stat().st_size > MAX_CONFIG:
-                raise apply.ApplyError(f"{staged} is missing or larger than {MAX_CONFIG} bytes")
-            out = apply.apply(staged.read_text(), paths, run)
+            # The file is in the console user's directory: read as data from a plain file of its own, never through
+            # a link (a parse error that quotes a line would otherwise show a root-only file to that user).
+            try:
+                text = safefs.read_path(staged, limit=MAX_CONFIG).decode()
+            except (OSError, UnicodeDecodeError):
+                raise apply.ApplyError(f"{staged} is missing, not a plain file, not text or larger than {MAX_CONFIG} bytes") from None
+            try:
+                base = _stdin("apply", 128, line=True, tty=False).strip()
+            except OSError:                  # no standard input at all: nothing says what the copy was made from
+                base = ""
+            if base and not re.fullmatch(r"[0-9a-f]{64}", base):
+                raise apply.ApplyError("the fingerprint of the configuration the change was made from is not one")
+            out = apply.apply(text, paths, run, base=base or None)
         elif verb == "confirm":
             out = apply.confirm(paths, run, audit=_secret_audit)
         elif verb == "rollback":
@@ -740,15 +861,31 @@ def main(argv: list[str] | None = None, paths: apply.Paths | None = None, run: a
         elif verb == "rollback-due":
             out = apply.rollback(paths, run, only_if_due=True, audit=_secret_audit)
         elif verb == "boot":
-            out = {"failures": apply.boot(paths, run=run)}
+            notes: list[str] = []
+            out = {"failures": apply.boot(paths, run=run, notes=notes)}
+            if notes:
+                out["notes"] = notes
         elif verb == "reactivate":
             out = apply.reactivate(paths, run, audit=_secret_audit)
         elif verb == "boot-state":
             out = {"state": "idle", "failures": apply.boot_state(paths, run)}
+        elif verb == "boot-fallback-rest":
+            out = {"failures": apply.finish_fallback(paths, run)}
         else:
             out = apply.read_state(paths)
+    except apply.RunningMoved as e:
+        print(json.dumps({"error": str(e), "moved": True}))
+        return 2
+    except apply.NoPortMatches as e:
+        print(json.dumps({"error": str(e), "unmatched": {"ports": e.ports, "nics": e.nics}}))
+        return 2
     except apply.ApplyError as e:
         print(json.dumps({"error": str(e)}))
+        return 2
+    except (OSError, ValueError, RuntimeError) as e:
+        # a failure of the box (a full disk, a file that vanished) is an answer, not a traceback: the verbs that
+        # keep their own state in order (boot-state) have done so already
+        print(json.dumps({"error": f"{type(e).__name__}: {e}"}))
         return 2
     print(json.dumps(out))
     return 1 if out.get("failures") else 0

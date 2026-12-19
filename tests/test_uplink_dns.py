@@ -158,10 +158,10 @@ def test_ppp_up_without_servers_writes_an_empty_file(tmp_path):
 
 # --- doctor ------------------------------------------------------------------------------------------
 
-def _doctor(tmp_path: Path, extra: str):
+def _doctor(tmp_path: Path, extra: str, doh_log: str = ""):
     hardened_tree(tmp_path)
     put(tmp_path, doctor.CONFIG_FILE, MINIMAL + extra)
-    return by_name(doctor.run_all(tmp_path, runner(), is_root=True))["dns-servers"]
+    return by_name(doctor.run_all(tmp_path, runner(doh_log=doh_log), is_root=True))["dns-servers"]
 
 
 def test_doctor_no_dhcp_no_forwarder(tmp_path):
@@ -181,6 +181,51 @@ def test_doctor_ok_with_learnt_servers(tmp_path):
 
 def test_doctor_ok_with_upstream(tmp_path):
     c = _doctor(tmp_path, '[dhcp.home]\n[dns]\nupstream = ["100.64.0.1"]\n')
+    assert c.level == "ok" and "100.64.0.1" in c.detail
+
+
+# --- doctor, DoH ---------------------------------------------------------------------------------------
+
+DOH = '[dhcp.home]\n[dns]\ndoh_fallback = "%s"\nupstream = ["198.51.100.53"]\n' \
+      '[[dns.doh]]\nname = "a"\nurl = "https://doh-a.example/dns-query"\nip = "192.0.2.1"\n' \
+      '[[dns.doh]]\nname = "b"\nurl = "https://doh-b.example/dns-query"\nip = "192.0.2.2"\n'
+START = "Starting swirlgate-doh.service - DoH proxy...\n"
+WAIT = "[NOTICE] dnscrypt-proxy is waiting for at least one server to be reachable\n"
+
+
+def test_doctor_warns_when_the_doh_proxy_reaches_no_server_and_says_what_it_means(tmp_path):
+    c = _doctor(tmp_path, DOH % "none", START + WAIT)
+    assert c.level == "warn" and "none of its 2" in c.detail
+    assert "no name resolves" in c.fix and "block DoH" in c.fix and "another server" in c.fix
+
+
+def test_doctor_names_the_path_in_use_when_doh_is_down_and_a_fallback_is_set(tmp_path):
+    c = _doctor(tmp_path, DOH % "plain", START + WAIT)
+    assert c.level == "warn" and "unencrypted" in c.fix and "no name resolves" not in c.fix
+
+
+def test_doctor_stays_ok_and_counts_when_some_doh_servers_are_reachable(tmp_path):
+    c = _doctor(tmp_path, DOH % "none", START + WAIT + "[NOTICE] dnscrypt-proxy is ready - live servers: 1\n")
+    assert c.level == "ok" and "1 of 2" in c.detail
+
+
+def test_doctor_stays_ok_when_all_doh_servers_are_reachable(tmp_path):
+    c = _doctor(tmp_path, DOH % "none", START + "[NOTICE] dnscrypt-proxy is ready - live servers: 2\n")
+    assert c.level == "ok" and "2 of 2" in c.detail
+
+
+def test_a_restart_of_the_doh_unit_forgets_the_earlier_failure(tmp_path):
+    c = _doctor(tmp_path, DOH % "none", START + WAIT + "Stopped swirlgate-doh.service\n" + START)
+    assert c.level == "ok" and c.detail == "DoH: 2 server(s)"        # nothing said yet: the old answer
+
+
+def test_doctor_with_an_unreadable_doh_log_keeps_the_old_answer(tmp_path):
+    c = _doctor(tmp_path, DOH % "none", "")
+    assert c.level == "ok" and c.detail == "DoH: 2 server(s)"
+
+
+def test_doctor_does_not_look_at_the_doh_log_when_doh_is_off(tmp_path):
+    c = _doctor(tmp_path, '[dhcp.home]\n[dns]\nupstream = ["100.64.0.1"]\n', START + WAIT)
     assert c.level == "ok" and "100.64.0.1" in c.detail
 
 

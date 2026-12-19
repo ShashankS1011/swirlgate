@@ -1,11 +1,51 @@
 {% extends "base.html" %}
-{# Stays English: zone names, policy values (accept, reject, drop), protocols (tcp, udp, icmp, any), weekday codes,
+{# Stays English: zone names, policy values (accept, reject, drop), protocols (tcp, udp, icmp, any),
    everything inside <code> and placeholder examples. #}
 {% block title %}{% trans %}Rules · swirlgate{% endtrans %}{% endblock %}
 {% block main %}
+{% macro rule_fields(f) %}
+  <label>{% trans %}Name{% endtrans %} <input name="name" required maxlength="32" pattern="[A-Za-z0-9_.-]{1,32}" placeholder="iot-to-web" value="{{ f.name }}"></label>
+  <label>{% trans %}Source zone{% endtrans %} <select name="src" required>
+    {% for z in zones %}<option value="{{ z.name }}"{% if z.name == f.src %} selected{% endif %}>{{ z.name }}</option>{% endfor %}
+  </select></label>
+  <label>{% trans %}Destination zone{% endtrans %} <select name="dest">
+    <option value="">— {% trans %}this box{% endtrans %} —</option>
+    {% for z in zones %}<option value="{{ z.name }}"{% if z.name == f.dest %} selected{% endif %}>{{ z.name }}</option>{% endfor %}
+  </select></label>
+  <label>{% trans %}Protocol{% endtrans %} <select name="proto">
+    {% for p in rule_protos %}<option value="{{ p }}"{% if p == f.proto %} selected{% endif %}>{{ p }}</option>{% endfor %}
+  </select></label>
+  <label>{% trans %}Source address{% endtrans %} <input name="src_ip" placeholder="10.8.0.0/24" value="{{ f.src_ip }}"></label>
+  <label>{% trans %}Destination address{% endtrans %} <input name="dest_ip" placeholder="192.168.10.6" value="{{ f.dest_ip }}"></label>
+  <label>{% trans %}Destination ports{% endtrans %} <input name="dest_port" placeholder="80,443 or 8000-8100" value="{{ f.dest_port }}"></label>
+  <label>{% trans %}Target{% endtrans %} <select name="target">
+    {% for p in policies %}<option value="{{ p }}"{% if p == f.target %} selected{% endif %}>{{ p }}</option>{% endfor %}
+  </select></label>
+  <label>{% trans %}Start time{% endtrans %} <input type="time" name="start_time" value="{{ f.start_time }}"></label>
+  <label>{% trans %}Stop time{% endtrans %} <input type="time" name="stop_time" value="{{ f.stop_time }}"></label>
+  <span class="days">{% trans %}Days{% endtrans %}
+    {% for d in weekdays %}<label class="check">
+      <input type="checkbox" name="weekdays" value="{{ d }}"{% if d in f.weekdays %} checked{% endif %}>{{ gettext(d) }}</label>{% endfor %}
+  </span>
+  <p class="muted">{% trans %}With no time and no day ticked the rule always applies. A window needs both a start and a stop time. It may pass midnight (e.g. 22:00-06:00).{% endtrans %}</p>
+{% endmacro %}
 <h1>{% trans %}Rules{% endtrans %}</h1>
 <p class="muted">{% trans %}A rule is checked before the forward policy of a zone. No destination means traffic to this box itself. Empty fields mean "any". Changes are staged; nothing happens until you apply them on the <a href="/changes">Changes</a> page.{% endtrans %}</p>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
+
+{% if form %}
+<section class="panel wide">
+<h2>{% trans name=editing %}Edit rule {{ name }}{% endtrans %}</h2>
+<form method="post" action="/firewall/rules/{{ editing }}/edit" class="narrow">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="was" value="{{ form.was }}">
+  {{ rule_fields(form) }}
+  <button>{% trans %}Save{% endtrans %}</button>
+  <a href="/firewall/rules">{% trans %}Cancel{% endtrans %}</a>
+</form>
+<p class="help">{% trans %}The rule keeps its place in the list. The change is staged like any other.{% endtrans %}</p>
+</section>
+{% endif %}
 
 <div class="table-wrap"><table>
   <thead><tr><th>{% trans %}Rule{% endtrans %}</th><th>{% trans %}Source{% endtrans %}</th><th>{% trans %}Destination{% endtrans %}</th><th>{% trans %}Proto{% endtrans %}</th><th>{% trans %}Source address{% endtrans %}</th>
@@ -13,14 +53,14 @@
   <tbody>
   {% for r in rules %}
   <tr>
-    <td>{{ r.name }}</td>
+    <td>{% if me.is_admin %}<a href="/firewall/rules?edit={{ r.name | urlencode }}">{{ r.name }}</a>{% else %}{{ r.name }}{% endif %}</td>
     <td>{{ r.src }}</td>
     <td>{% if r.dest %}{{ r.dest }}{% else %}{% trans %}this box{% endtrans %}{% endif %}</td>
     <td>{{ r.proto or "any" }}</td>
     <td><code>{{ r.src_ip or "any" }}</code></td>
     <td><code>{{ r.dest_ip or "any" }}</code></td>
     <td><code>{{ r.dest_port or "any" }}</code></td>
-    <td>{% if windows[r.name] %}<code>{{ windows[r.name] }}</code>{% else %}<span class="muted">{% trans %}always{% endtrans %}</span>{% endif %}</td>
+    <td>{% if windows[r.name] %}{% set shown = namespace(w=windows[r.name]) %}{% for d in weekdays %}{% set shown.w = shown.w | replace(d, gettext(d)) %}{% endfor %}<code>{{ shown.w }}</code>{% else %}<span class="muted">{% trans %}always{% endtrans %}</span>{% endif %}</td>
     <td>{{ r.target }}</td>
     {% if me.is_admin %}
     <td>
@@ -37,34 +77,11 @@
 </table></div>
 
 {% if me.is_admin %}
-<details{% if error %} open{% endif %}>
+<details{% if error and not form %} open{% endif %}>
 <summary>{% trans %}Add a rule{% endtrans %}</summary>
 <form method="post" action="/firewall/rules/add" class="narrow">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label>{% trans %}Name{% endtrans %} <input name="name" required maxlength="32" pattern="[A-Za-z0-9_.-]{1,32}" placeholder="iot-to-web"></label>
-  <label>{% trans %}Source zone{% endtrans %} <select name="src" required>
-    {% for z in zones %}<option value="{{ z.name }}">{{ z.name }}</option>{% endfor %}
-  </select></label>
-  <label>{% trans %}Destination zone{% endtrans %} <select name="dest">
-    <option value="">— {% trans %}this box{% endtrans %} —</option>
-    {% for z in zones %}<option value="{{ z.name }}">{{ z.name }}</option>{% endfor %}
-  </select></label>
-  <label>{% trans %}Protocol{% endtrans %} <select name="proto">
-    {% for p in rule_protos %}<option value="{{ p }}"{% if p == "tcp" %} selected{% endif %}>{{ p }}</option>{% endfor %}
-  </select></label>
-  <label>{% trans %}Source address{% endtrans %} <input name="src_ip" placeholder="10.8.0.0/24"></label>
-  <label>{% trans %}Destination address{% endtrans %} <input name="dest_ip" placeholder="192.168.10.6"></label>
-  <label>{% trans %}Destination ports{% endtrans %} <input name="dest_port" placeholder="80,443 or 8000-8100"></label>
-  <label>{% trans %}Target{% endtrans %} <select name="target">
-    {% for p in policies %}<option value="{{ p }}"{% if p == "accept" %} selected{% endif %}>{{ p }}</option>{% endfor %}
-  </select></label>
-  <label>{% trans %}Start time{% endtrans %} <input type="time" name="start_time"></label>
-  <label>{% trans %}Stop time{% endtrans %} <input type="time" name="stop_time"></label>
-  <span class="days">{% trans %}Days{% endtrans %}
-    {% for d in weekdays %}<label class="check">
-      <input type="checkbox" name="weekdays" value="{{ d }}">{{ d }}</label>{% endfor %}
-  </span>
-  <p class="muted">{% trans %}No time and no day ticked = the rule always applies. A window that passes midnight (start later than stop) is allowed; only one of the two times is not.{% endtrans %}</p>
+  {{ rule_fields({"name": "", "src": "", "dest": "", "proto": "tcp", "src_ip": "", "dest_ip": "", "dest_port": "", "target": "accept", "start_time": "", "stop_time": "", "weekdays": []}) }}
   <button>{% trans %}Add rule{% endtrans %}</button>
 </form>
 </details>

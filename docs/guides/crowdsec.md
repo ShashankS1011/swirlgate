@@ -28,7 +28,7 @@ swirlgate writes the config for both; you never edit CrowdSec's own files.
 Your inside networks (their IPv4 and IPv6 prefixes, and the WireGuard networks), plus your `allow`
 list, are never banned and never dropped.
 So a device **inside** that brute-forces the box's SSH is never banned here; with a paired
-[brain](brain.md#the-signals), the firewall hands those failures to the brain's `login.failures` signal instead
+[brain](brain-monitoring.md#the-signals), the firewall hands those failures to the brain's `login.failures` signal instead
 (CrowdSec's `ban.local` covers outside addresses only).
 
 ## Installing
@@ -127,7 +127,7 @@ into a port-scan alert. A zone whose input verdict is `accept` drops nothing, so
 ### allow
 
 Addresses or networks (IPv4 or IPv6, one per line in the form) that are never banned and never
-dropped. `0.0.0.0/0` and `::/0` are refused. Alongside them, always allowed: every inside network
+dropped. The default is an empty list: nothing beyond the always-allowed networks below. `0.0.0.0/0` and `::/0` are refused. Alongside them, always allowed: every inside network
 (each network's IPv4 and IPv6 prefixes, everywhere except the zone the default route leaves by) and
 every WireGuard network.
 
@@ -304,7 +304,9 @@ Below it, what is happening now:
   it off, rather than complaining), and *checked HH:MM*: when that answer was read. See
   [Central API errors](#central-api-errors) for how often it is asked and the **Check now** button.
 - **Community blocklist** — a count, not the list. Tens of thousands of entries do not belong in the
-  console.
+  console. After the first Apply the count shows zero until the engine's first pull from the Central API, which can
+  take up to two hours (the engine pulls every 2 hours). Meanwhile `sudo cscli capi status` says whether the box is
+  registered with the Central API, and `sudo journalctl -u crowdsec` shows the engine at work.
 - **Bans this box decided** — address, scenario, origin, expiry, and an **Unban** button. If there are
   more than 200, the table shows the first 200 and says how many there really are.
 - **What it has seen** — alert counts per scenario.
@@ -350,7 +352,9 @@ itself is root's, and works as usual on the box.
   the table is deleted, and swirlgate's two files under `/etc/crowdsec/` are removed. Stopping the bouncer
   flushes the sets, so nothing is left blocking. Then *Remove* on **Add-ons → Install**, or
   `sudo swirlgate priv addon-remove crowdsec`, takes the packages and the repository out. CrowdSec's own
-  leftovers (its database, hub items, credentials) are the vendor package's business, not swirlgate's.
+  leftovers (its database, hub items, credentials) stay unless you tick *Also delete its data* (or add
+  `--delete-data` to `sudo swirlgate addon-remove crowdsec`): [Removing an add-on](addons.md#removing-an-add-on)
+  lists what goes.
 
 ## Central API errors
 
@@ -397,10 +401,20 @@ cscli explain --type syslog --line "…"  # why a log line was (or was not) matc
   `active`, and does **not** recover when the table comes back. Apply `[crowdsec]` — swirlgate notices the
   table is new and restarts the bouncer, which reloads every decision. (Same repair by hand:
   `sudo systemctl restart crowdsec-firewall-bouncer`.)
-- **The bouncer has no API key.** If you installed CrowdSec's packages yourself, in one apt run, dpkg
-  can configure the bouncer before the engine has created its database, and the bouncer's postinst
-  leaves its placeholder (`no api key was generated`). swirlgate's own install step registers a bouncer
-  named `swirlgate-firewall-bouncer` and writes its key into the vendor's conffile. By hand:
+- **The bouncer has no API key.** The bouncer's unit restarts in a loop with `API error: access forbidden`,
+  `cscli bouncers list` is empty, and `swirlgate doctor` (check `crowdsec`) warns. The cause is a bouncer
+  package configured before the engine had made its database, or an install that stopped half-way (below): the
+  vendor's file keeps its placeholder and the local API has no bouncer. swirlgate registers a bouncer named
+  `swirlgate-firewall-bouncer` and writes its key into the vendor's file by itself: at the install, at the
+  package upgrade, and at every Apply with `[crowdsec]` on, before the bouncer is started. A bouncer with a real
+  key is left alone while its unit runs, whatever name it was registered under (the vendor's own package registers one by itself on a
+  box whose engine is already set up), and while the API lists it under swirlgate's name or, with `[crowdsec]`
+  off, under any name. If the file has no real
+  key, or a real one that no registration backs while the unit is not running, the bouncer is registered again
+  as `swirlgate-firewall-bouncer`; a registration of that name whose key the file lacks is deleted and made
+  again under the same name (the key is shown once, so it cannot be read back). When
+  registering fails, the Apply reports it and does not start the bouncer. What is left to do by hand is to
+  Apply `[crowdsec]` again once the cause is gone; if that does not help:
 
     ```
     sudo cscli bouncers add swirlgate-firewall-bouncer -o raw
@@ -419,7 +433,7 @@ cscli explain --type syslog --line "…"  # why a log line was (or was not) matc
   a whole public IP — every machine behind it stops being able to register, even a brand-new one. After
   many registrations from one address the most likely cause is that CrowdSec has
   blocked the IP rather than anything on the box. To tell where the refusal is, from any machine behind
-  the same public IP:
+  the same public IP (the firewall itself has no `curl` until you install it):
 
     ```
     curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' \
@@ -436,24 +450,16 @@ cscli explain --type syslog --line "…"  # why a log line was (or was not) matc
 - **The install stops, and `doctor` shows `dpkg has not finished: crowdsec … (half-configured)`.**
   CrowdSec's package runs `cscli hub update` while it is configured. The hub's CDN can refuse a line for a
   while: it answers `403` for `https://cdn-hub.crowdsec.net/crowdsecurity/master/.index.json` while the same
-  address works from elsewhere. The package then stays half-configured, the add-on install says only
-  "apt-get install failed: E: Sub-process /usr/bin/dpkg returned an error code (1)", and every later apt run, and
-  so every update run, fails until the package is finished. This is a known limit: the refusal comes from
-  CrowdSec's side and swirlgate cannot get round it. Wait (it has taken more than an hour to clear),
-  then run `sudo dpkg --configure -a`. What that command prints is the detail of the failure. System → Security
-  and `swirlgate doctor` (check `packages`) show the warning until it has finished. The next apt run of any
-  kind, another add-on's install included, finishes the package the same way once the hub answers, and the
-  add-on then shows as installed.
-
-    **After an install that stopped this way, the bouncer has no API key**, because swirlgate's own install
-    step never ran: the engine starts, but `crowdsec-firewall-bouncer` fails with `API error: access forbidden`
-    and no address is dropped. `systemctl is-active crowdsec-firewall-bouncer` shows it. Give the bouncer its
-    key by hand, as in the item *The bouncer has no API key* above.
-
-- **`swirlgate doctor` warns `listen`: `unexpected: tcp 127.0.0.1:6092 crowdsec`.** The check knows CrowdSec's
-  local API (tcp 8080) and its metrics port (tcp 6060), but not this third loopback socket. It listens on
-  `127.0.0.1` only, so it is not reachable from any network. The warning is harmless, the install is not
-  broken, and it stays until a later version lists the port.
+  address works from elsewhere. The package then stays half-configured and every later apt run, and
+  so every update run, fails until the package is finished. The add-on install's message shows the last lines
+  apt and dpkg printed and, when they show the hub's refusal, says so: *CrowdSec's hub refused this line
+  (HTTP 403)*, with what to do. This is a known limit: the refusal comes from CrowdSec's side and swirlgate
+  cannot get round it. Wait (it has taken more than an hour to clear), then install again or run
+  `sudo dpkg --configure -a`; what that command prints is the detail of the failure. System → Security
+  and `swirlgate doctor` (checks `packages` and `crowdsec`) show the warning until it has finished.
+  If another apt run finishes the package for you, nothing is lost: swirlgate's own step after the install
+  did not run, but the next Apply with `[crowdsec]` on registers the bouncer and writes its key (see *The bouncer
+  has no API key*), and `doctor` warns until it has.
 
 ## The files swirlgate writes
 
@@ -475,6 +481,10 @@ Only two files under `/etc`, because CrowdSec reads its overrides only next to i
 - `/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml.local` — set-only mode: the bouncer adds and
   removes elements in `ban_v4`/`ban_v6` in swirlgate's table instead of building chains of its own. It
   holds no secret: the bouncer's API key stays in the vendor's conffile.
+
+Both begin with a header line that says swirlgate wrote them. When `[crowdsec]` is removed, an Apply deletes the
+two files only if the header is there; a file of your own at the same path stays, and the Apply's journal lines
+say it was left alone.
 
 And one secret, written by `swirlgate crowdsec-enroll` rather than by an Apply:
 

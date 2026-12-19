@@ -4,7 +4,7 @@
 {% block main %}
 <h1>{% trans %}Backup{% endtrans %}</h1>
 {% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
-<p class="muted">{% trans %}Every night at about 03:10 swirlgate writes one archive of its own state — this config and its history, the secrets in <code>/etc/swirlgate</code> (WireGuard keys, the PPPoE password) and the console's accounts — into a directory you provide: a mounted USB disk or network share. swirlgate never mounts anything; when the directory is missing the night's run fails instead of filling this box's disk. The newest archives are kept, older ones of this box deleted. The archives hold secrets: protect the directory. An archive right now: <code>sudo swirlgate backup</code>.{% endtrans %}</p>
+<p class="muted">{% trans %}Every night at about 03:10 swirlgate writes one archive (config and history, secrets in <code>/etc/swirlgate</code>, console accounts) into a directory you provide, such as a mounted USB disk or share. swirlgate never mounts anything; if the directory is missing the run fails. The newest archives are kept, older ones deleted. The archives hold secrets: protect the directory. An archive right now: <code>sudo swirlgate backup</code>.{% endtrans %}</p>
 {% if me.is_admin %}
 <form method="post" action="/backup" class="narrow">
   <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -19,7 +19,7 @@
   <label>{% trans %}Your password{% endtrans %} <input type="password" name="password" autocomplete="current-password" required></label>
   <button>{% trans %}Download a backup{% endtrans %}</button>
 </form>
-<p class="help">{% trans %}The archive is made right now, with the same content as <code>sudo swirlgate backup</code>, and sent to your browser; no copy stays on this box. It holds every secret the box has: the WireGuard private keys, the PPPoE password, the console's accounts, the notification tokens and any other key or token the box stores. Anyone who has the file has them. Keep it somewhere only you can read, never in a mail or a shared folder, and delete it when you no longer need it. Every download is written to the audit log.{% endtrans %}</p>
+<p class="help">{% trans %}Makes the archive now (same content as <code>sudo swirlgate backup</code>) and sends it to your browser; no copy stays on this box. It holds every secret the box has (WireGuard keys, the PPPoE password, console accounts, tokens): anyone who has the file has them. Keep it where only you can read it, never in a mail or a shared folder, and delete it when you no longer need it. Every download is written to the audit log.{% endtrans %}</p>
 {% else %}
 <p>{% if backup %}{% trans dir=backup.dir, keep=backup.keep %}Nightly into <code>{{ dir }}</code>, the newest {{ keep }} kept.{% endtrans %}{% else %}{% trans %}Off.{% endtrans %}{% endif %}</p>
 {% endif %}

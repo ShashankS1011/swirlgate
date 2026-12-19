@@ -13,3 +13,22 @@ Nice=10
 IOSchedulingClass=idle
 # systemd's own Starting/Finished lines about the unit too (a pair a minute)
 LogLevelMax=notice
+
+# Root, but read-only but for what it writes: the counters, the cursor and the scan window under /var/lib/swirlgate,
+# the CrowdSec CLI's database. It reads logs an attacker on the wire can shape, so it keeps no way to change the box.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/swirlgate -/run/swirlgate -/var/lib/crowdsec/data
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native

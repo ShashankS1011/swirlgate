@@ -19,7 +19,8 @@ LIST_MAX = 64
 _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 
 
-def _mac(value) -> str | None:
+def norm_mac(value) -> str | None:
+    """A MAC in its one written form (lower case, colons), None for anything else. The agent uses this one everywhere."""
     if not isinstance(value, str):
         return None
     s = value.strip().lower().replace("-", ":")
@@ -43,7 +44,7 @@ class Entries:
     def parse(cls, raw) -> "Entries":
         nets, macs = [], set()
         for item in (raw if isinstance(raw, list) else [])[:LIST_MAX]:
-            m = _mac(item)
+            m = norm_mac(item)
             if m:
                 macs.add(m)
                 continue
@@ -58,7 +59,7 @@ class Entries:
         a = _addr(addr)
         if a is not None and any(a.version == n.version and a in n for n in self.nets):
             return True
-        return _mac(mac) is not None and _mac(mac) in self.macs
+        return norm_mac(mac) is not None and norm_mac(mac) in self.macs
 
     def __bool__(self) -> bool:
         return bool(self.nets or self.macs)
@@ -94,7 +95,7 @@ class Owner:
     def spared(self, target, lease: dict | None = None) -> str | None:
         """Why the agent never acts against `target` (an address or a MAC), or None. `lease` (the host's lease row)
         ties the host's address to its MAC, so a list that names one of them covers the other."""
-        a, mac = _addr(target), _mac(target)
+        a, mac = _addr(target), norm_mac(target)
         addr = str(a) if a is not None else None
         if self.is_brain(addr, mac):
             # The target itself only, never through the tie: a device that clones the brain's MAC must not
@@ -103,10 +104,18 @@ class Owner:
         if isinstance(lease, dict):
             # A lease the neighbour table disputes still ties a listed tester's / protected
             # host's address (`lease_mac`, from defense.host_tie): their sparing is trusted
-            la, lm = _addr(lease.get("ip")), _mac(lease.get("mac") or lease.get("lease_mac"))
+            la, lm = _addr(lease.get("ip")), norm_mac(lease.get("mac") or lease.get("lease_mac"))
             la = str(la) if la is not None else None
             if (addr is not None and addr == la) or (mac is not None and mac == lm):
                 addr, mac = la, lm
+            # The device on the address now is not the lease's (its own is isolated): a list that names the lease's
+            # MAC still spares the address
+            side = norm_mac(lease.get("lease_mac")) if lease.get("mac") else None
+            if side is not None and addr is not None and addr == la:
+                if self.is_tester(None, side):
+                    return TESTER_WHY
+                if self.is_protected(None, side):
+                    return PROTECTED_WHY
         if self.is_tester(addr, mac):
             return TESTER_WHY
         if self.is_protected(addr, mac):
@@ -133,6 +142,7 @@ def who_of(why: str) -> str:
     return {TESTER_WHY: "a declared tester", BRAIN_WHY: "the brain's own host"}.get(why, "a protected host")
 NOBODY = Owner()
 ATTACK_CODES = ("ids.severe", "zeek.scan")      # exploit or scan traffic at a host
+FALLBACK_CODES = ("ids.severe", "ids.spread")   # the pair the fallback rule acts on
 # Signals that make a host the source of an attack, so that from the brain's own host they mean impersonation or
 # framing. ids.spread and zeek.scan are keyed on the source; ids.severe only with `targets` (its rows had that host as
 # their only source). ids.many, and ids.severe without targets, may name a victim (signals._keyed: an inside

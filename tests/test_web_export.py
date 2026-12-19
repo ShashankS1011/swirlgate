@@ -242,3 +242,12 @@ def test_the_forms_need_the_csrf_token(env):
         r = client.post(path, data=data, follow_redirects=False)
         assert r.status_code == 403
     assert stage.load()[0].netflow is None and stage.load()[0].journal_export is None
+
+
+def test_an_export_that_is_off_shows_none_of_the_uploader_s_lines(env):
+    """With no [journal_export] the unit's journal only says its start was skipped: that is not news about an export."""
+    client, csrf, stage, priv, *_ = env
+    priv.upload = {"configured": False, "active": False, "state": "inactive", "substate": "dead", "restarts": None,
+                   "lines": ["Journal Remote Upload Service skipped, unmet condition check"], "error": None}
+    page = client.get("/export").text
+    assert "no log lines leave the box" in page and "unmet condition" not in page

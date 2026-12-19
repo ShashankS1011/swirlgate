@@ -3,7 +3,7 @@
 
 # Brain health checks (agent doctor)
 
-`sudo swirlagent doctor` runs these checks on the [brain](../guides/brain.md#hardening-the-brain) box and prints one line each: **OK**, **WARN** (works, but look at it), **FAIL** (something is wrong) or **SKIP** (does not apply to this box). Each line that is not OK carries the fix for that case. It exits **0** (nothing worse than skip), **1** (a warning) or **2** (a failure); `--json` prints the checks as JSON. `swirlagent-doctor.timer` runs it every 6 hours, and the brain's checkup reports each warning and failure as a finding `brain.<check>`.
+`sudo swirlagent doctor` runs these checks on the [brain](../guides/brain-troubleshooting.md#hardening-the-brain) box and prints one line each: **OK**, **WARN** (works, but look at it), **FAIL** (something is wrong) or **SKIP** (does not apply to this box). Each line that is not OK carries the fix for that case. It exits **0** (nothing worse than skip), **1** (a warning) or **2** (a failure); `--json` prints the checks as JSON. `swirlagent-doctor.timer` runs it every 6 hours, and the brain's checkup reports each warning and failure as a finding `brain.<check>`.
 
 ## `pairing`
 
@@ -67,7 +67,7 @@ Security updates install by themselves (unattended-upgrades installed and `APT::
 
 **Why it matters:** A brain that waits for someone to run apt falls behind on the fixes that matter most, and one whose daily run reaches no mirror fails silently every day.
 
-**Usual fix:** Not installed or off: `apt install unattended-upgrades`, then `dpkg-reconfigure -plow unattended-upgrades`. The firewall's proxy off: `[brain] updates = true` on the firewall, or keep the box current by hand. No source answering: `apt update` shows which one fails. On a direct link the brain reaches its mirrors only through the firewall's update proxy: check `brain-updates` in the firewall's doctor, and that the failing source's host is in `[brain] update_hosts` (an `http://` source) or `[brain] update_https_hosts` (an `https://` source), and also in `[brain] update_inside_hosts` when it resolves inside the firewall's networks (a registry on your LAN): the proxy answers 403 to any other. When the firewall says updates are on but `/etc/apt/apt.conf.d/80swirlagent-proxy` is missing: `sudo systemctl start swirlagent-apt` (see [the brain guide](../guides/brain.md#how-a-direct-link-brain-gets-its-updates)).
+**Usual fix:** Not installed or off: `apt install unattended-upgrades`, then `dpkg-reconfigure -plow unattended-upgrades`. The firewall's proxy off: `[brain] updates = true` on the firewall, or keep the box current by hand. No source answering: `apt update` shows which one fails. On a direct link the brain reaches its mirrors only through the firewall's update proxy: check `brain-updates` in the firewall's doctor, and that the failing source's host is in `[brain] update_hosts` (an `http://` source) or `[brain] update_https_hosts` (an `https://` source), and also in `[brain] update_inside_hosts` when it resolves inside the firewall's networks (a registry on your LAN): the proxy answers 403 to any other. When the firewall says updates are on but `/etc/apt/apt.conf.d/80swirlagent-proxy` is missing: `sudo systemctl start swirlagent-apt` (see [the brain guide](../guides/brain-link.md#how-a-direct-link-brain-gets-its-updates)).
 
 ## `agent-updates`
 
@@ -99,4 +99,4 @@ This box's clock is within 60 seconds of the firewall's, read from the heartbeat
 
 **Why it matters:** The two boxes' reports, audit rows and the windows the agent asks for are compared by time; a clock that is off moves them apart.
 
-**Usual fix:** Turn on time sync (`timedatectl set-ntp true`) with a time server this box can reach. On a direct link that is the firewall: add the link's network to `[ntp] serve` and point the brain's chrony or timesyncd at the firewall's link address (see [the brain guide](../guides/brain.md#how-a-direct-link-brain-keeps-its-clock)).
+**Usual fix:** Turn on time sync (`timedatectl set-ntp true`) with a time server this box can reach. On a direct link that is the firewall: add the link's network to `[ntp] serve` and point the brain's chrony or timesyncd at the firewall's link address (see [the brain guide](../guides/brain-link.md#how-a-direct-link-brain-keeps-its-clock)).

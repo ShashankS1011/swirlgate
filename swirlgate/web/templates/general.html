@@ -4,8 +4,7 @@
 {% block title %}{% trans %}General · swirlgate{% endtrans %}{% endblock %}
 {% block main %}
 <h1>{% trans %}General{% endtrans %}</h1>
-<p class="muted">{% trans %}Three settings about this machine itself: the name it answers to, the clock its time rules and logs run on, and the keyboard at its own screen. Each one is optional — leave it as installed and swirlgate changes nothing on the box.{% endtrans %}</p>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if error %}<p class="error">{{ gettext(error) }}</p>{% endif %}
 
 <div class="table-wrap"><table>
   <thead><tr><th>{% trans %}Setting{% endtrans %}</th><th>{% trans %}In the config{% endtrans %}</th><th>{% trans %}What it does{% endtrans %}</th></tr></thead>

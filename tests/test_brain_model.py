@@ -88,7 +88,7 @@ def test_an_empty_line_removes_the_key(box, monkeypatch, capsys):
     stdin(monkeypatch, "\n")
     assert priv.main(["brain-model-key"], paths=box, run=Runner()) == 0
     assert json.loads(capsys.readouterr().out) == {"set": False} and not key_file(box).exists()
-    stdin(monkeypatch, "")                                         # nothing there already: still fine
+    stdin(monkeypatch, "\n")                                       # nothing there already: still fine
     assert priv.main(["brain-model-key"], paths=box, run=Runner()) == 0
 
 
@@ -322,7 +322,7 @@ def test_the_key_is_in_exactly_one_tools_result_and_on_no_page(mbox):
 def test_a_secret_that_will_not_go_does_not_fail_the_confirm(box, monkeypatch):
     # the change is confirmed before the prune; an OSError there is a line, not an error
     apply.apply(LAN_BRAIN + GRANTS, box, Runner(), modules=[])
-    def boom(root, cfg):
+    def boom(*args, **kwargs):
         raise PermissionError(13, "Permission denied")
     monkeypatch.setattr(brain_model, "prune", boom)
     out = apply.confirm(box, Runner())

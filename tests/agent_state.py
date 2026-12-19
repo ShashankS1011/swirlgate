@@ -16,8 +16,9 @@ import swirlagent
 
 # Containers a run fills: emptied with `.clear()`.
 CLEARED = (
-    "swirlagent.defense._UNANSWERED", "swirlagent.defense._NOTED", "swirlagent.defense._READ_AT",
-    "swirlagent.defense._CONFLICT", "swirlagent.defense.REFUSED_HELD", "swirlagent.defense._refused_overrides",
+    "swirlagent.device._UNANSWERED", "swirlagent.device._NOTED", "swirlagent.device._READ_AT",
+    "swirlagent.device._CONFLICT", "swirlagent.hold.REFUSED_HELD", "swirlagent.defense.REFUSED_HELD",
+    "swirlagent.defense._refused_overrides",
     "swirlagent.doctor._PROBED",
     "swirlagent.incidents.BANDS", "swirlagent.incidents.ARRIVED", "swirlagent.incidents.BIG",
 )
@@ -25,10 +26,14 @@ CLEARED = (
 # Tables and regular expressions that are written once, at import. A test that changes one is a bug in the test (it
 # patches with monkeypatch), and `forget()` says so when one differs from what the import made.
 TABLES = (
+    "swirlagent.checkup._NUMBERS", "swirlagent.checkup._KINDS", "swirlagent.checkup._COUNT_BEFORE",
+    "swirlagent.checkup._COUNT_AFTER", "swirlagent.checkup._NONE_BEFORE", "swirlagent.defense._BREADTH_WORDS",
+    "swirlagent.incidents._MAGNITUDE", "swirlagent.incidents._DISTINCT",
+    "swirlagent.signals.DEFAULT_THRESHOLDS",
     "swirlagent.checkup.RANK", "swirlagent.checkup.PREFIX", "swirlagent.checkup.LABEL", "swirlagent.checkup.DOCTOR_LEVEL",
     "swirlagent.cli.COMMANDS", "swirlagent.cli.ROOT_ONLY",
     "swirlagent.defense.ARG_OF", "swirlagent.defense.VERB", "swirlagent.defense.DEFAULTS",
-    "swirlagent.defense.CAUSE_WORDS",
+    "swirlagent.defense.CAUSE_WORDS", "swirlagent.defense.SPARED_WHY",
     "swirlagent.doctor.EXIT", "swirlagent.doctor.SSHD_WANT", "swirlagent.doctor.UNIT_WANT",
     "swirlagent.doctor.DHCP_CLIENT_PORTS",
     "swirlagent.incident_report.VERB",

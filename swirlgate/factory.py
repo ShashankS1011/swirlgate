@@ -20,6 +20,7 @@ the one people know from home routers:
 Without this file swirlgate renders no firewall at all."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from swirlgate import config, status
@@ -63,15 +64,47 @@ def wired(root: Path) -> list[status.Nic]:
     return sorted(out, key=lambda n: bus_key(root, n.name))
 
 
+def unmatched_ports(cfg: config.Config, nics: list[status.Nic]) -> list[config.Port]:
+    """The ports of `cfg` that none of `nics` is, by permanent MAC (see `status.unmatched_ports`)."""
+    return status.unmatched_ports(cfg, nics)
+
+
+def describe(nics: list[status.Nic]) -> str:
+    """The wired NICs, one per line, with the name `factory_config` gives each."""
+    return "\n".join(f"  nic{i}  {n.name}  {n.mac.lower()}" + (f"  {n.driver}" if n.driver else "")
+                     for i, n in enumerate(nics))
+
+
+def pick(nics: list[status.Nic], ref: str) -> status.Nic:
+    """The NIC `ref` means: its current kernel name, its MAC address, or its place in `nics` (bus order) as
+    `nic0` or `0`, so `nic0` is the NIC that will be called that. When `ref` is the current name of one NIC and
+    the place of another (a box whose NICs already carry another config's names), it is refused, not guessed."""
+    ref = ref.strip()
+    by_name = next((n for n in nics if n.name == ref), None)
+    m = re.fullmatch(r"(?:nic)?(\d+)", ref)
+    by_place = nics[int(m.group(1))] if m and int(m.group(1)) < len(nics) else None
+    by_mac = next((n for n in nics if n.mac.lower() == ref.lower()), None)
+    if by_name is not None and by_place is not None and by_name is not by_place:
+        raise FactoryError(f"{ref} is ambiguous: it is the kernel's name of {by_name.name} ({by_name.mac.lower()}), "
+                           f"and the name factory-config gives the NIC at that place, {by_place.name} "
+                           f"({by_place.mac.lower()}). Pass the MAC address instead:\n{describe(nics)}")
+    found = by_name or by_place or by_mac
+    if found is None:
+        raise FactoryError(f"{ref} is not a wired NIC of this box. "
+                           + ("Its wired NICs, in the order factory-config names them:\n" + describe(nics)
+                              + "\nPass one by its current name, its MAC address or its nicN name, "
+                                "for example --mgmt " + nics[0].name if nics else "It has none."))
+    return found
+
+
 def factory_config(nics: list[status.Nic], mgmt: str | None = None, hostname: str = "swirlgate",
                    keymap: str | None = None) -> str:
-    """`nics` in bus order (what `wired` returns). `mgmt` (the NIC the installer used) is only
-    checked: it must be one of them. The names and roles follow the bus order alone."""
-    by_name = {n.name: n for n in nics}
-    if mgmt is not None and mgmt not in by_name:
-        raise FactoryError(f"{mgmt} is not a wired NIC of this box (found: {', '.join(sorted(by_name)) or 'none'})")
+    """`nics` in bus order (what `wired` returns). `mgmt` (the NIC the installer used, named as `pick` reads it)
+    is only checked: it must be one of them. The names and roles follow the bus order alone."""
     if not nics:
         raise FactoryError("this box has no wired NIC")
+    if mgmt is not None:
+        pick(nics, mgmt)
     router = len(nics) >= 2
     lines = ["# swirlgate factory config, written by the installer. Change it on the console.",
              ("# nic0 is the WAN (DHCP client): plug it into your modem or upstream network. nic1 is the LAN,\n"

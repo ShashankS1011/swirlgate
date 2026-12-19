@@ -22,6 +22,7 @@
 #   SWIRLGATE_APT_DIR     the working tree (default ~/.local/share/swirlgate-apt)
 #   SWIRLGATE_APT_HOST    the served name, for verify http|https and upload's cache check
 #   SWIRLGATE_APT_PUBKEY  the public key users trust (default packaging/apt/swirlgate.gpg)
+#   SWIRLGATE_APT_INDEX   the landing page's source (default index.html beside the public key file)
 # The script never generates, exports, imports or moves a key. It signs only with the configured
 # fingerprint, only when that is the one key in the public key file, and keeps a signature only after
 # gpgv has checked it against that file alone.
@@ -45,7 +46,7 @@ if [ -r "$CONFIG" ]; then
     # KEY=value lines only (no shell is run); a variable the environment sets wins.
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in ''|'#'*) continue ;; esac
-        [[ $line =~ ^(SWIRLGATE_APT_(KEY|REMOTE|DIR|HOST|PUBKEY))=(.*)$ ]] ||
+        [[ $line =~ ^(SWIRLGATE_APT_(KEY|REMOTE|DIR|HOST|PUBKEY|INDEX))=(.*)$ ]] ||
             die "$CONFIG: not a setting this script knows: $line"
         name=${BASH_REMATCH[1]}; value=${BASH_REMATCH[3]}
         value=${value#\"}; value=${value%\"}; value=${value#\'}; value=${value%\'}
@@ -54,7 +55,7 @@ if [ -r "$CONFIG" ]; then
 fi
 DIR=${SWIRLGATE_APT_DIR:-$HOME/.local/share/swirlgate-apt}
 DIR=${DIR/#\~/$HOME}
-TREE=$DIR/tree         # what is served: pool/, dists/, swirlgate.gpg
+TREE=$DIR/tree         # what is served: pool/, dists/, swirlgate.gpg, index.html
 PREV=$DIR/prev         # dists/ before the last write (rollback)
 SYNCED=$DIR/synced     # the remote's InRelease hashes at the last pull or upload
 KEY=$(printf '%s' "${SWIRLGATE_APT_KEY:-}" | tr -d ' ' | tr a-f A-F)
@@ -62,6 +63,8 @@ REMOTE=${SWIRLGATE_APT_REMOTE:-}
 HOST=${SWIRLGATE_APT_HOST-apt.swirlgate.org}
 PUBKEY=${SWIRLGATE_APT_PUBKEY:-$REPO/packaging/apt/swirlgate.gpg}
 PUBKEY=${PUBKEY/#\~/$HOME}
+INDEX_SRC=${SWIRLGATE_APT_INDEX:-$(dirname "$PUBKEY")/index.html}
+INDEX_SRC=${INDEX_SRC/#\~/$HOME}
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/apt-repo.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
@@ -90,7 +93,10 @@ key_file_ok() {  # the public key file: binary, exactly one primary key; sets PR
     rows=$(GNUPGHOME=$home gpg --batch --quiet --with-colons --show-keys "$PUBKEY" 2>/dev/null) ||
         die "$PUBKEY is not an OpenPGP key"
     [ "$(printf '%s\n' "$rows" | grep -c '^pub:')" = 1 ] || die "$PUBKEY must hold exactly one key"
-    PRIMARY=$(printf '%s\n' "$rows" | awk -F: '$1=="pub"{p=1;next} p&&$1=="fpr"{print $10;exit}')
+    # A reader that stops early (awk's exit, grep -q, head) must not sit behind a pipe here: with pipefail a writer
+    # that is still writing then dies of SIGPIPE and the script ends with 141 and no message. Here-strings and
+    # readers that read to the end instead.
+    PRIMARY=$(awk -F: '$1=="pub"{p=1;next} p&&$1=="fpr"{print $10;exit}' <<<"$rows")
     SUBKEYS=$(printf '%s\n' "$rows" | awk -F: '$1=="sub"{s=1;next} s&&$1=="fpr"{print $10;s=0}')
     [ -n "$PRIMARY" ] || die "no fingerprint in $PUBKEY"
 }
@@ -98,11 +104,26 @@ need_key() {  # before anything is signed: the configured fingerprint is the key
     [ -n "$KEY" ] || die "no signing key: set SWIRLGATE_APT_KEY (the full fingerprint) in $CONFIG or the environment"
     [[ $KEY =~ ^[0-9A-F]{40}$ ]] || die "SWIRLGATE_APT_KEY must be a full 40-hex-digit fingerprint, not '$KEY'"
     key_file_ok
-    if [ "$KEY" != "$PRIMARY" ] && ! printf '%s\n' "$SUBKEYS" | grep -qx "$KEY"; then
+    if [ "$KEY" != "$PRIMARY" ] && ! grep -qx "$KEY" <<<"$SUBKEYS"; then
         die "SWIRLGATE_APT_KEY $KEY is not the key in $PUBKEY ($PRIMARY): refusing to sign with it"
     fi
     # The primary's fingerprint lets gpg pick the newest signing subkey; a subkey's is used exactly ("!").
     SIGNER=$KEY; [ "$KEY" = "$PRIMARY" ] || SIGNER="$KEY!"
+}
+render_index() {  # render_index <file>: the landing page's source with the key file's fingerprint filled in
+    local fp
+    [ -r "$INDEX_SRC" ] || die "no landing page source $INDEX_SRC (packaging/apt/index.html beside the public key file)"
+    grep -q '@FINGERPRINT@' "$INDEX_SRC" || die "$INDEX_SRC has no @FINGERPRINT@ to fill in"
+    [ -n "$PRIMARY" ] || key_file_ok
+    fp=$(printf '%s' "$PRIMARY" | sed -E 's/(....)/\1 /g; s/^(.{4} .{4} .{4} .{4} .{4}) /\1  /; s/ $//')
+    sed "s/@FINGERPRINT@/$fp/g" "$INDEX_SRC" > "$1"
+}
+check_root() {  # check_root <tree>: the top level holds only what the repository serves; anything else fails
+    local e
+    for e in "$1"/* "$1"/.[!.]*; do
+        [ -e "$e" ] || continue
+        case ${e##*/} in dists|pool|swirlgate.gpg|index.html) ;; *) fail "a file the repository does not serve is at the root of the tree: ${e##*/}" ;; esac
+    done
 }
 can_sign() {  # before anything is written: the keyring signs with $KEY and gpgv checks it against $PUBKEY
     echo "swirlgate apt-repo signing check" > "$TMP/probe"
@@ -114,7 +135,7 @@ check_sig() {  # check_sig <signed file> [<data file>]: one good signature by th
     local st
     st=$(gpgv --status-fd 1 --keyring "$(realpath "$PUBKEY")" "$@" 2>/dev/null) || return 1
     [ "$(printf '%s\n' "$st" | grep -c '^\[GNUPG:\] VALIDSIG ')" = 1 ] || return 1
-    ! printf '%s\n' "$st" | grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|EXPKEYSIG|REVKEYSIG) ' || return 1
+    ! grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|EXPKEYSIG|REVKEYSIG) ' <<<"$st" || return 1
     printf '%s\n' "$st" | awk -v p="$PRIMARY" -v k="$KEY" '
         $2=="VALIDSIG" { if ($NF == p && (k == "" || k == $3 || k == p)) ok=1 }
         END { exit ok ? 0 : 1 }'
@@ -254,7 +275,7 @@ state_remote() {  # the same for the remote; dies on any error but "not there"
     local s code list
     for s in "${SUITES[@]}"; do
         code=0; list=$(rclone lsf --files-only "$REMOTE/dists/$s/" 2>"$TMP/rclone.err") || code=$?
-        if [ $code = 3 ] || { [ $code = 0 ] && ! printf '%s\n' "$list" | grep -qx InRelease; }; then
+        if [ $code = 3 ] || { [ $code = 0 ] && ! grep -qx InRelease <<<"$list"; }; then
             echo "$s -"; continue
         fi
         [ $code = 0 ] || { cat "$TMP/rclone.err" >&2; die "cannot list $REMOTE/dists/$s (rclone exit $code)"; }
@@ -300,6 +321,8 @@ stage_commit() {
     mv "$DIR/stage/dists" "$TREE/dists"
     rm -rf "$DIR/stage" "$PREV.old"
     cp "$PUBKEY" "$TREE/swirlgate.gpg"
+    if [ -r "$INDEX_SRC" ]; then render_index "$TREE/index.html"
+    else say "note: no landing page source at $INDEX_SRC; the tree's page is not written"; fi
 }
 rebuild() {  # both suites from $TMP/{stable,testing}.want: pruned, written, signed, swapped in
     local s pkg
@@ -308,7 +331,7 @@ rebuild() {  # both suites from $TMP/{stable,testing}.want: pruned, written, sig
     prune stable /dev/null < "$TMP/stable.want" | sort > "$TMP/stable.keep"
     awk 'NR==FNR{k[$1]=1; next} ($1 in k){print $2, $3}' "$TMP/stable.keep" "$TMP/pool.index" > "$TMP/stable.pv"
     while IFS= read -r pkg; do
-        echo "$pkg $(awk -v p="$pkg" '$1==p{print $2}' "$TMP/stable.pv" | vsort_desc | head -n1)"
+        echo "$pkg $(awk -v p="$pkg" '$1==p{print $2}' "$TMP/stable.pv" | vsort_desc | sed -n 1p)"
     done < <(awk '{print $1}' "$TMP/stable.pv" | sort -u) > "$TMP/newest"
     prune testing "$TMP/newest" < "$TMP/testing.want" | sort > "$TMP/testing.keep"
     stage_begin
@@ -466,7 +489,7 @@ fetch() {  # fetch <path in the tree> <out>
         *) curl -fsS --max-time 120 -o "$2" "$BASE/$1" 2>/dev/null ;;
     esac
 }
-field() { sed -n "s/^$1: //p" "$2" | head -n1; }
+field() { sed -n "s/^$1: //p" "$2" | sed -n 1p; }
 verify_dir() {  # verify_dir <dists dir> <min days>: the local checks on a dists/ beside $TREE/pool
     WHERE=local DISTS=$1 ROOT=$TREE verify_core "$2"
 }
@@ -546,7 +569,13 @@ cmd_verify() {
             ROOT=${arg:-$TREE}; [ -d "$ROOT/dists" ] || die "no tree at $ROOT"
             WHERE=local DISTS=$ROOT/dists verify_core "$min" || true
             if [ -f "$ROOT/swirlgate.gpg" ] && cmp -s "$ROOT/swirlgate.gpg" "$PUBKEY"; then ok "swirlgate.gpg is $PUBKEY"
-            else fail "swirlgate.gpg in the tree is not $PUBKEY"; fi ;;
+            else fail "swirlgate.gpg in the tree is not $PUBKEY"; fi
+            check_root "$ROOT"
+            if [ -f "$ROOT/index.html" ] && [ -r "$INDEX_SRC" ]; then
+                render_index "$TMP/index.html"
+                if cmp -s "$TMP/index.html" "$ROOT/index.html"; then ok "index.html is the page of $INDEX_SRC"
+                else echo "note index.html is not the page of $INDEX_SRC (the next upload replaces it)"; fi
+            fi ;;
         http|https)
             if [ -n "$arg" ]; then BASE=${arg%/}; else
                 [ -n "$HOST" ] || die "no host: SWIRLGATE_APT_HOST, or give the URL"; BASE=$where://$HOST; fi
@@ -571,6 +600,9 @@ cmd_upload() {
     [ $# = 0 ] || die "usage: upload"
     need_tools gpg gpgv sha256sum curl rclone flock; need_key; need_rclone; lock
     [ -f "$TREE/dists/stable/InRelease" ] || die "nothing to upload in $TREE"
+    render_index "$TREE/index.html"                 # a page put there by hand is replaced by the one the tool makes
+    FAILS=0; check_root "$TREE" > "$TMP/root.out"
+    [ "$FAILS" = 0 ] || { cat "$TMP/root.out"; die "the tree holds files the repository does not serve: not uploading"; }
     WHERE=local DISTS=$TREE/dists ROOT=$TREE verify_core 1 > "$TMP/verify.out" ||
         { cat "$TMP/verify.out"; die "the tree does not verify: not uploading"; }
     cmp -s "$TREE/swirlgate.gpg" "$PUBKEY" || die "$TREE/swirlgate.gpg is not $PUBKEY: not uploading"
@@ -601,6 +633,11 @@ cmd_upload() {
         case $i in 1|3) flags+=(--immutable) ;; esac
         rclone copy "${flags[@]}" "$TREE" "$REMOTE" ||
             die "upload step $i of 6 failed; the remote's InRelease is still the old one and everything it names is there (plain-name indexes may already be new): run upload again"
+        if [ $i = 2 ]; then                         # the landing page, with the content type a browser needs
+            echo index.html > "$TMP/page"
+            rclone copy --checksum --header-upload "Content-Type: text/html; charset=utf-8" --files-from-raw "$TMP/page" "$TREE" "$REMOTE" ||
+                die "the landing page was not uploaded; the indexes are untouched: run upload again"
+        fi
     done
     state_remote > "$TMP/remote.state"
     cmp -s "$TMP/remote.state" "$TMP/local.state" || die "after the upload the remote's InRelease is not this tree's"
@@ -617,6 +654,10 @@ cmd_upload() {
         done
         [ $bad = 0 ] || exit 2
         say "https://$HOST serves the new indexes"
+        if curl -fsS --max-time 60 -D "$TMP/h" -o "$TMP/live" "https://$HOST/index.html" 2>/dev/null; then
+            grep -qi '^content-type: *text/html' "$TMP/h" || say "note: https://$HOST/index.html is not served as text/html"
+            cmp -s "$TMP/live" "$TREE/index.html" || say "note: https://$HOST/index.html is not this tree's page yet (a cache?)"
+        else say "note: https://$HOST/index.html could not be fetched"; fi
     fi
 }
 
@@ -627,6 +668,18 @@ cmd_sums() {  # on the build machine: SHA256SUMS beside the .debs, for the copy 
     (cd "$d" && for f in "$@"; do sha256sum "$(basename "$f")"; done) > "$d/SHA256SUMS"
     cat "$d/SHA256SUMS"
     say "wrote $d/SHA256SUMS"
+}
+root_report() {  # the `status` verb: the landing page, and any file at the root the repository does not serve
+    FAILS=0
+    if [ -f "$TREE/index.html" ]; then
+        if [ -r "$INDEX_SRC" ] && [ -r "$PUBKEY" ] && command -v gpg >/dev/null; then
+            key_file_ok; render_index "$TMP/index.html"
+            if cmp -s "$TMP/index.html" "$TREE/index.html"; then echo "page     the page of $INDEX_SRC"
+            else echo "page     differs from $INDEX_SRC (the next upload replaces it)"; fi
+        else echo "page     index.html (its source or the key file is not readable here: not compared)"; fi
+    else echo "page     (none yet)"; fi
+    check_root "$TREE"
+    [ "$FAILS" = 0 ]
 }
 cmd_status() {
     local s
@@ -648,7 +701,7 @@ case $cmd in
     verify) cmd_verify "$@" ;;
     upload) cmd_upload "$@" ;;
     pull) lock; pull ;;
-    status) cmd_status ;;
+    status) cmd_status; root_report ;;
     sums) cmd_sums "$@" ;;
     serve) [ -d "$TREE/dists" ] || die "no tree at $TREE"
            python3 -m http.server --bind 127.0.0.1 --directory "$TREE" "${1:-8765}" ;;

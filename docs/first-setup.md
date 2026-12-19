@@ -33,13 +33,13 @@ away once the first console account exists.
 ## 1. The first console account
 
 Open the address in a browser on the same network. The certificate is the box's own, so the browser
-warns: compare the fingerprint it shows with the one on the screen, then continue. Enter the setup
+warns: compare the fingerprint it shows with the one on the screen, then continue; a browser that does not show it on the warning page does in the certificate's details (*View certificate* or *Certificate details*), as the SHA-256 fingerprint. Enter the setup
 code and choose a user name and password. This is a **console** account, separate from
 `swirlgateadmin`, the Linux account you set during the install.
 
 A wrong password five times within a minute from one address makes the console answer *Too many failed attempts.
-Wait a minute and try again.* (HTTP 429) until the oldest of those five is a minute old: the limit is per address and kept in memory.
-Each failure is in the audit trail (`login.fail`, with the address); the throttled tries are not.
+Wait a minute and try again.* (HTTP 429) until the oldest of those five is a minute old: the limit is per address and kept in memory. **The address is locked out for everybody**: while it lasts, a correct sign-in from the same address is refused too, whoever makes it (two people behind one address share the limit). A successful sign-in forgets only the failures made for its own account name, so a signed-in viewer cannot reset the count of guesses at an administrator's password.
+Each failure is in the audit trail (`login.fail`, with the address), and so is a try the limit refused (`login.limited`, at most five a minute from one address). Nobody is signed in then, so the row's actor is the fixed *(not signed in)* and the name that was typed is only part of the detail (`<address> name: <typed>`, cut to 64 characters, control characters removed): a typed `root` or `brain:x` is never shown as who did something.
 
 ## 2. The setup wizard
 
@@ -64,7 +64,8 @@ reaches the box until the last page.
 4. **First LAN** — the ports your own devices go on, the address the box takes there, and whether
    it hands out addresses (DHCP).
 5. **Management** — on a box installed with a management port (and on one-NIC boxes): whether
-   the console stays on it or moves onto your network. On the router-shaped default there is nothing to move.
+   the console stays on it or moves onto your network. When there is nothing to move (the management port is already part of the LAN, or the box has no separate
+   management network, as on the router-shaped default), the step says so and shows no checkbox and no warning.
 6. **Review and apply** — every change, as the Changes page shows it. **Apply** here makes it real.
 
     The Review shows more than you typed. The *First LAN* step also stages a firewall rule named `dns-dhcp-lan`
@@ -96,7 +97,8 @@ ends.
 - **System → Security** shows what `swirlgate doctor` says. No line should say *Fail*. Lines for features
   you have not set up say *Skipped*, and on a fresh box `snapshots` warns *no snapshots yet* until the first
   apt run takes one (and `timezone` warns *UTC* only if you skipped the wizard or never chose a zone: the
-  wizard's first step sets it). Each warning names its fix.
+  wizard's first step sets it); a legacy-BIOS machine has a third, `secure-boot`
+  (*booted in legacy BIOS mode*). Each warning names its fix.
 - **System → Backup**: point the nightly backup at a disk or a share ([Backup](guides/backup.md)).
 - **Firewall**: check the zones the wizard made, then add what your network needs
   ([Firewall](guides/firewall.md)).

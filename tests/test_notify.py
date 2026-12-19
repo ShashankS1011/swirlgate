@@ -1,4 +1,5 @@
 """Notifications — emit into the spool, send with a fake opener, state, status."""
+import pytest
 import json
 import urllib.error
 
@@ -383,7 +384,19 @@ def test_a_message_that_waited_says_it_is_sent_late(tmp_path):
     b.net.fail, b.net.reqs = None, []
     b.send(T0 + 3600)
     [one] = b.net.bodies()
-    assert one["text"].startswith("(Sent late: queued at ")
+    assert one["text"].startswith("(Sent late: queued 60 min ago; the channel could not be reached until now.) ")
     b.emit("system", "warn", "Disk again", "full", now=T0 + 3700)
     b.send(T0 + 3720)
     assert not b.net.bodies()[-1]["text"].startswith("(Sent late")
+
+
+@pytest.mark.parametrize("wait, said", [(8 * 3600, "queued 8 h ago"), (400 * 86400, "queued earlier")])
+def test_a_late_message_names_how_long_ago_never_a_clock_time(tmp_path, wait, said):
+    b = Box(tmp_path, hook())
+    b.emit("system", "warn", "Disk", "full", now=T0)
+    b.net.fail = urllib.error.URLError("connection refused")
+    b.send(T0 + 60)
+    b.net.fail, b.net.reqs = None, []
+    b.send(T0 + wait)
+    [one] = b.net.bodies()
+    assert said in one["text"].split(";")[0] and "20" not in one["text"].split(";")[0]

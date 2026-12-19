@@ -15,13 +15,16 @@ import secrets
 import socket
 import sys
 import time
+import tomllib
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from swirlgate import config, fsio
+import tomli_w
+
+from swirlgate import bootclock, config, fsio
 
 SPOOL_DIR = Path("/var/lib/swirlgate/notify/spool")
 STATE_PATH = Path("/var/lib/swirlgate/notify/state.json")
@@ -46,6 +49,12 @@ URGENT_CAP = 80
 BRAIN_URGENT_CAP = 45
 SUMMARY_TITLES = 5                 # suppressed titles named in the hour's summary
 ERROR_MAX = 200
+# A box that has just started may hand its management address to the kernel a moment after the sender was started:
+# for this long after boot a send that failed only because there is no route yet is tried again a few times, so
+# the message does not wait for the next timer run.
+RETRY_BOOT_WINDOW = 180            # seconds of uptime
+RETRY_TRIES = 4
+RETRY_GAP = 5                      # seconds between tries
 
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")     # everything but \t and \n
 _CTRL_LINE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -114,7 +123,8 @@ def _spool_files(spool: Path) -> list[Path]:
 
 def emit(event: str, severity: str, title: str, text: str, *, source: str = "swirlgate",
          only: str | None = None, spool: Path = SPOOL_DIR, state: Path = STATE_PATH,
-         now: float | None = None, also: tuple[str, ...] = (), keep: bool = False) -> bool:
+         now: float | None = None, also: tuple[str, ...] = (), keep: bool = False,
+         mono: float | None = None, boot: str | None = None) -> bool:
     """Queue one message. Returns True when it is in the spool; never raises and never blocks.
 
     `event` is one of config.NOTIFY_EVENTS, `severity` one of config.NOTIFY_SEVERITIES (anything else:
@@ -128,6 +138,10 @@ def emit(event: str, severity: str, title: str, text: str, *, source: str = "swi
     `keep`: a message of a class the firewall itself bounds (the held-back notice, the brain's "kept busy"
     notice, its messages about an action or a host to isolate) is never suppressed, whatever its severity: it is
     counted and held like an urgent one.
+
+    `mono` and `boot`: the reading of `bootclock.boottime` (it runs while the box is suspended: a message waits through
+    a suspend) and the boot id the message's age is counted by while the box stays in this boot (`_age`); by default
+    the box's own, and none when the caller gives `now` without them.
 
     `only`: a channel name. The message goes to that channel alone and skips its event class and
     min_severity filters, and its `enabled` flag too: `notify-test` must work on a disabled channel."""
@@ -154,6 +168,9 @@ def emit(event: str, severity: str, title: str, text: str, *, source: str = "swi
             msg["also"] = extra
         if keep:
             msg["keep"] = True
+        if now is None or mono is not None:       # the age within this boot is the boot clock's, not the date's
+            msg["boot"], msg["mono"] = boot if boot is not None else bootclock.boot_id(), \
+                round(bootclock.boottime() if mono is None else mono, 3)
         _write(spool / f"{int(t * 1000):015d}-{secrets.token_hex(4)}.json", msg, 0o660)
         return True
     except Exception:                                  # noqa: BLE001 — a notification never breaks its caller
@@ -258,15 +275,36 @@ def _summary(r: dict, held: int, t: float) -> dict:
             "text": shorten(" ".join(parts), TEXT_MAX), "source": "swirlgate", "at": _iso(t)}
 
 
+LATE_AGO_MAX_S = 48 * 3600       # a longer wait than the spool holds a message: the clock stepped, the figure is not believed
+
+
 def _late(msg: dict, age: float) -> dict:
-    """A message that waited in the spool (a channel down for hours) says so, and when it was
-    queued, so an owner does not read an old state as now."""
+    """A message that waited in the spool (a channel down for hours) says so, and how long ago it was queued, so an
+    owner does not read an old state as now. A duration, never a clock time: a box whose clock was set wrong
+    would print a date of the wrong year."""
     if age < LATE_S or msg.get("only"):
         return msg
-    at = _parse_iso(msg.get("at"))
-    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(at)) if at else "earlier"
-    return {**msg, "text": shorten(f"(Sent late: queued at {when}; the channel could not be reached until now.) "
+    if age >= LATE_AGO_MAX_S:
+        ago = "earlier"
+    elif age < 2 * 3600:
+        ago = f"{max(1, round(age / 60))} min ago"
+    else:
+        ago = f"{round(age / 3600)} h ago"
+    return {**msg, "text": shorten(f"(Sent late: queued {ago}; the channel could not be reached until now.) "
                                    + str(msg.get("text", "")), TEXT_MAX)}
+
+
+def _age(msg: dict, path: Path, t: float, now_given: bool, mono: float | None, boot: str | None) -> float:
+    """How long a message has waited. In the boot that queued it, on the boot clock: a date set a year back or ahead
+    (and corrected) neither expires it nor makes it wait for years. Across boots, by the dates it was stamped with."""
+    queued, at = msg.get("mono"), msg.get("boot")
+    if not now_given or mono is not None:
+        here = bootclock.boot_id() if boot is None else boot
+        mono = bootclock.boottime() if mono is None else mono
+        if (isinstance(queued, (int, float)) and not isinstance(queued, bool) and isinstance(at, str) and at
+                and at == here and 0 <= mono - queued):
+            return mono - queued
+    return t - (_parse_iso(msg.get("at")) or path.stat().st_mtime)
 
 
 def _fold_silent_back(spool: Path, t: float) -> None:
@@ -301,10 +339,11 @@ def _fold_silent_back(spool: Path, t: float) -> None:
 
 def send(cfg: config.Config, opener: Callable = urllib.request.urlopen, now: float | None = None,
          spool: Path = SPOOL_DIR, state: Path = STATE_PATH, secrets_dir: Path = SECRET_DIR,
-         host: str | None = None) -> dict:
+         host: str | None = None, mono: float | None = None, boot: str | None = None) -> dict:
     """Drain the spool once; returns the new state. `opener(request, timeout=…)` is a context manager
     giving a response with `.status` — urllib.request.urlopen, or a fake in tests."""
     t = time.time() if now is None else now
+    now_given = now is not None
     host = host or socket.gethostname()
     st = read_state(state)
     chans = {c.name: c for c in cfg.notify}
@@ -352,7 +391,7 @@ def send(cfg: config.Config, opener: Callable = urllib.request.urlopen, now: flo
             path.unlink(missing_ok=True)
             continue
         done = [d for d in msg.get("done", []) if isinstance(d, str)]
-        age = t - (_parse_iso(msg.get("at")) or path.stat().st_mtime)
+        age = _age(msg, path, t, now_given, mono, boot)
         left = [c for n, c in chans.items() if _wants(c, msg) and n not in done]
         for ch in left[:]:
             r = rec[ch.name]
@@ -415,16 +454,115 @@ def status(cfg: config.Config, state: Path = STATE_PATH, spool: Path = SPOOL_DIR
     return {"channels": out, "spool_dropped": st["spool_dropped"], "spool": len(_spool_files(spool))}
 
 
+def sender_config(root: Path = Path("/")) -> tuple[config.Config | None, str]:
+    """The configuration whose `[[notify]]` channels the sender uses, and where it came from. The moment the owner
+    most needs a message (the box could not read its own config) must not be the moment the sender refuses to run,
+    so, in this order:
+
+      1. the file in /etc, when this version reads it;
+      2. the config the box actually runs: the history entry a boot fell back to, else the newest confirmed entry
+         of the history that this version reads;
+      3. only when there is no such entry, the channels of the file in /etc read as plain TOML, each channel kept
+         when it is valid on its own.
+
+    A channel that is in none of these is never sent to. `(None, why)` when there is nothing to send with."""
+    from swirlgate import apply
+    paths = apply.Paths(root)
+    try:
+        text = paths.running.read_text()
+    except OSError:
+        text = ""
+    blank = not text.strip()               # a missing or empty file loads as a config with no channels: not an answer
+    if not blank:
+        try:
+            cfg, errors = config.loads(text)
+            if not errors:
+                return cfg, "the configuration"
+        except (ValueError, TypeError):
+            pass
+    used = (apply.read_state(paths).get("boot_fallback") or {}).get("used")
+    names = list(reversed(apply.history_names(paths)))
+    if isinstance(used, str) and used in names:
+        names.remove(used)
+        names.insert(0, used)
+    for name in names:
+        try:
+            cfg, errors = config.loads((paths.history / name).read_text())
+        except (OSError, ValueError, TypeError):
+            continue
+        if not errors:
+            return cfg, f"the confirmed configuration {name}"
+    if blank:                              # nothing was ever confirmed either: a box with no configuration yet
+        return config.loads("")[0], "the configuration"
+    return _lenient_channels(text)
+
+
+def _lenient_channels(text: str) -> tuple[config.Config | None, str]:
+    try:
+        raw = tomllib.loads(text).get("notify", [])
+    except (ValueError, TypeError):
+        return None, "no configuration can be read"
+    kept = []
+    for entry in raw if isinstance(raw, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            cfg, errors = config.loads(tomli_w.dumps({"notify": kept + [entry]}))
+        except (ValueError, TypeError):
+            continue
+        if not errors:
+            kept.append(entry)
+    if not kept:
+        return None, "no notification channel can be read"
+    cfg, _ = config.loads(tomli_w.dumps({"notify": kept}))
+    return cfg, "the notification channels in the configuration file"
+
+
+def _uptime() -> float:
+    try:
+        return float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return float("inf")
+
+
+def _network_missing(st: dict, since: float) -> bool:
+    """Did a channel fail in the run that began at `since` because the host has no route at all yet?"""
+    for rec in ((st or {}).get("channels") or {}).values():
+        at, ok = _parse_iso(rec.get("last_error_at")), _parse_iso(rec.get("last_success"))
+        if (at is not None and at >= int(since) and (ok is None or ok < at)
+                and "Network is unreachable" in (rec.get("last_error") or "")):
+            return True
+    return False
+
+
+def send_after_boot(cfg: config.Config, sleep: Callable[[float], None] = time.sleep,
+                    uptime: Callable[[], float] = _uptime) -> dict:
+    """`send`, and in the first minutes of a boot a few more tries while the network is not there yet. Bounded
+    (RETRY_TRIES x RETRY_GAP) and silent but for one line at the end; the timer stays the retry after that."""
+    for attempt in range(RETRY_TRIES + 1):
+        began = time.time()
+        st = send(cfg)
+        if not _network_missing(st, began) or uptime() > RETRY_BOOT_WINDOW:
+            return st
+        if attempt < RETRY_TRIES:
+            sleep(RETRY_GAP)
+    print("the network is not reachable yet; the queued messages stay and are tried again every minute",
+          file=sys.stderr)
+    return st
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv != ["send"]:
         print("usage: python3 -m swirlgate.notify send", file=sys.stderr)
         return 2
-    cfg, errors = config.load()
-    if errors:
-        print("config has errors; nothing sent", file=sys.stderr)
-        return 2
-    send(cfg)
+    cfg, source = sender_config()
+    if cfg is None:
+        print(f"{source}; nothing sent", file=sys.stderr)
+        return 0                          # not a failure of this unit: the unit that could not read it is the red one
+    if source != "the configuration":
+        print(f"the configuration in /etc cannot be read; sending with {source}", file=sys.stderr)
+    send_after_boot(cfg)
     return 0
 
 

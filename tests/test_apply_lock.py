@@ -18,6 +18,7 @@ def paths(tmp_path):
     p = Paths(tmp_path)
     p.running.parent.mkdir(parents=True)
     p.running.write_text(GOOD)
+    apply.record_confirmed(p, GOOD)
     apply.boot(p, [FakeModule()])
     return p
 
@@ -102,7 +103,7 @@ def test_confirmed_files_keep_their_modes(paths):
     assert stat.S_IMODE(paths.pending.stat().st_mode) == 0o600
     apply.confirm(paths, Runner())
     assert stat.S_IMODE(paths.running.stat().st_mode) == 0o644
-    (hist,) = paths.history.iterdir()
+    (hist,) = paths.history.glob("*.toml")
     assert stat.S_IMODE(hist.stat().st_mode) == 0o644 and hist.read_text() == OTHER
 
 
@@ -111,7 +112,8 @@ def test_staging_writes_whole_with_its_mode(tmp_path):
     s.write_text(GOOD)
     assert s.staged_path.read_text() == GOOD
     assert stat.S_IMODE(s.staged_path.stat().st_mode) == 0o640
-    assert os.listdir(s.state) == ["staged.toml"]
+    assert sorted(os.listdir(s.state)) == ["staged.base.toml", "staged.toml"]      # the start, and no temp file left
+    assert stat.S_IMODE(s.base_path.stat().st_mode) == 0o640
 
 
 def test_timer_rollback_stands_down_after_the_apply_rearmed(paths):
@@ -196,3 +198,33 @@ def test_the_lock_is_released_when_rollback_fails(paths, monkeypatch):
         apply.rollback(paths, Runner(), modules=[FakeModule()])
     with fsio.locked(paths.lock, wait=False):
         pass
+
+
+def test_a_rollback_is_visible_to_the_console_while_it_runs_and_not_after(paths, monkeypatch):
+    seen = []
+    real = apply.activate
+
+    def watching(*a, **k):
+        seen.append((apply.rollback_running(paths), apply.apply_running(paths)))
+        return real(*a, **k)
+    monkeypatch.setattr(apply, "activate", watching)
+    apply.apply(OTHER, paths, Runner(), modules=[FakeModule()])
+    seen.clear()
+    apply.rollback(paths, Runner(), modules=[FakeModule()])
+    assert seen == [(True, False)]
+    assert not paths.progress.exists() and not apply.rollback_running(paths)
+
+
+def test_the_rollback_record_is_gone_also_when_the_rollback_fails(paths, monkeypatch):
+    def broken(*a, **k):
+        assert apply.rollback_running(paths)
+        raise RuntimeError("activate broke")
+    monkeypatch.setattr(apply, "activate", broken)
+    with pytest.raises(RuntimeError):
+        apply.rollback(paths, Runner(), modules=[FakeModule()])
+    assert not paths.progress.exists()
+
+
+def test_a_rollback_that_stands_down_leaves_no_record(paths):
+    apply.rollback(paths, Runner(), modules=[FakeModule()], only_if_due=True)
+    assert not paths.progress.exists()

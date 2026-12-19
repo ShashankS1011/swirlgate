@@ -6,8 +6,8 @@ may be acted on now, driven through the whole pipeline.
 
 The agent has one answer to "what may be done for this incident now" (`Pipeline.permit`, one field per effect)
 and every effect asks it at the moment it happens. This file checks, per cell, EVERY effect against the documented
-rules (docs/guides/brain.md: "Old evidence does not overrule a mode change", "A release by a person, then new
-evidence", "Testers and attacks on protected hosts", "What the brain does in an attack"):
+rules (docs/guides/brain-permissions.md: "Old evidence does not overrule a mode change", "A release by a person, then new
+evidence"; docs/guides/brain-defense.md: "Testers and attacks on protected hosts", "What the brain does in an attack"):
 
 - an action (isolate_device of the host's MAC, block_ip of its address): done or not, as the rules say;
 - a raise of the mode on the incident's account (to monitoring, to defense): never when the rules forbid it;
@@ -836,12 +836,14 @@ NAMED = {
 }
 
 
-# cells that show a known defect: each a strict xfail of its own, so its fix shows here. A verdict that wants the host's MAC isolated after the rule's
-# "NOT isolated <address>" urgent sends a second urgent in the same round: the repeat check keys the address
-# and the MAC of the same device apart (with the firewall's refusal for the hold)
+# cells that show a gap that stays: each a strict xfail of its own, so its fix shows here. A verdict that wants the host's
+# MAC isolated after the rule's "NOT isolated <address>" urgent sends a second urgent in the same round when the brain
+# cannot read the lease row (`leases` is not granted in management): without the row nothing ties the MAC to the
+# address, and two messages may be about two devices. Where the row can be read the repeat check ties them
+# (tests/agent/test_verdict_repeat_ties_device.py)
 KNOWN_DEFECTS = {
     (kind, "opened_after", "ceiling_stays", "decision", clock, "ordinary", "model_verdict", "management"):
-        "the repeat check keys a device's address and MAC apart (known defect)"
+        "management cannot read the lease row, so a MAC and an address are two devices to the repeat check"
     for kind in ("scan_hosts", "scan_unknown") for clock in ("equal", "agent_ahead", "agent_behind")}
 
 
@@ -850,7 +852,7 @@ def test_the_known_defects_are_cells():
         assert cell in CELLS, cell
 
 
-@pytest.mark.xfail(strict=True, reason="a known defect (KNOWN_DEFECTS)")
+@pytest.mark.xfail(strict=True, reason="the lease row cannot be read in management (KNOWN_DEFECTS)")
 @pytest.mark.parametrize("cell", sorted(KNOWN_DEFECTS))
 def test_known_defect(cell, monkeypatch, tmp_path):
     ch, book = run_cell(*cell, monkeypatch, tmp=tmp_path)

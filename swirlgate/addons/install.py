@@ -4,8 +4,13 @@ Every step goes through `run(argv)` so the logic is tested without root, apt or 
 """
 from __future__ import annotations
 
+import errno
+import os
+import re
+import stat
 import subprocess
 import tempfile
+import tomllib
 import time
 import urllib.request
 from collections.abc import Callable
@@ -71,10 +76,78 @@ def _apt(run: Run, argv: list[str], what: str) -> subprocess.CompletedProcess:
         waited += LISTS_LOCK_POLL_S
 
 
-def _must(run: Run, argv: list[str], what: str) -> subprocess.CompletedProcess:
-    r = _apt(run, argv, what) if argv[:len(APT)] == APT else _plain(run, argv, what)
+# What a failed step shows of the output of apt and of the package's own scripts: the last lines, because the reason
+# (a package's post-install step, a download refused) comes just before apt's one-line summary. The text reaches the
+# console, so it is bounded and has no control characters.
+TAIL_LINES = 12
+TAIL_LINE_CHARS = 300
+TAIL_BYTES = 2000
+
+
+def output_tail(r: subprocess.CompletedProcess) -> str:
+    """The last lines apt and dpkg (or any step) printed: stdout, then stderr (apt's own `E:` lines), blank lines
+    dropped, each line cleaned of control characters and of what could be a secret (journal_log) and cut at
+    TAIL_LINE_CHARS, at most TAIL_LINES lines and TAIL_BYTES bytes, the end kept."""
+    from swirlgate import journal_log
+    raw = f"{r.stdout or ''}\n{r.stderr or ''}"
+    lines = []
+    for line in raw.splitlines():
+        line = journal_log.clean(journal_log.redact(line), TAIL_LINE_CHARS).strip()
+        if line:
+            lines.append(line)
+    text = "\n".join(lines[-TAIL_LINES:])
+    if len(text.encode()) > TAIL_BYTES:
+        text = text.encode()[-TAIL_BYTES:].decode(errors="ignore")
+        text = text[text.find("\n") + 1:] if "\n" in text else text
+    return text
+
+
+def unfinished_note(run: Run) -> str:
+    """When a step failed: what dpkg has left unfinished (a package whose post-install step failed stays
+    half-configured, and every later apt run fails on it) and the command that finishes it, the doctor's `packages`
+    check and the Updates page saying the same. Empty when nothing is, or it cannot be read."""
+    from swirlgate import updates
+    try:
+        stuck = updates.read_unfinished(run)
+    except (OSError, RuntimeError, subprocess.SubprocessError, AddonError):
+        return ""
+    if not stuck:
+        return ""
+    return f"dpkg has not finished: {updates.describe_unfinished(stuck)}. Finish it with: {updates.FINISH_CMD}"
+
+
+# A package's own post-install step that asked a vendor's hub or content network for its lists and was refused
+# (CrowdSec's hub answers 403 to a line for a while). Matched on one line that names both, so an unrelated 403
+# elsewhere in the output is not taken for it.
+HUB_REFUSED = re.compile(r"(?i)(?:\bhub\b|crowdsec\.net)[^\n]*\b403\b|\b403\b[^\n]*(?:\bhub\b|crowdsec\.net)")
+
+
+def known_cause(r: subprocess.CompletedProcess) -> str:
+    """One sentence for a failure whose cause is known and not obvious from the last lines, with what to do; empty
+    when the output says nothing recognised. Fixed text: nothing of the output is copied into it."""
+    from swirlgate import updates
+    if HUB_REFUSED.search(f"{r.stdout or ''}\n{r.stderr or ''}"):
+        return ("CrowdSec's hub refused this line (HTTP 403). This passes by itself: wait a while, then install "
+                f"again or run {updates.FINISH_CMD}.")
+    return ""
+
+
+def _failed(run: Run, r: subprocess.CompletedProcess, what: str, dpkg: bool) -> AddonError:
+    tail = output_tail(r)
+    out = f"{what} failed:{chr(10) if chr(10) in tail else ' '}{tail}".rstrip()
+    cause = known_cause(r)
+    if cause:
+        out += f"\n{cause}"
+    note = unfinished_note(run) if dpkg else ""
+    return AddonError(f"{out}\n{note}" if note else out)
+
+
+def _must(run: Run, argv: list[str], what: str, dpkg: bool = False) -> subprocess.CompletedProcess:
+    """`dpkg`: the step may leave a package unfinished (any apt-get run does; so does a script run after one)."""
+    is_apt = argv[:len(APT)] == APT
+    r = _apt(run, argv, what) if is_apt else _plain(run, argv, what)
     if r.returncode != 0:
-        raise AddonError(f"{what} failed: {(r.stderr or r.stdout).strip()[-800:]}")
+        raise _failed(run, r, what, dpkg or is_apt)
     return r
 
 
@@ -254,7 +327,7 @@ def _install_packages(a: Addon, run: Run, root: Path, fetch_key: Callable[[str],
         usable, failed = update_outcome(r)
         own = a.source.uri.split("://", 1)[-1].split("/", 1)[0] if a.source else None
         if not usable or (own and own in failed):     # its own source failing would install a stale version
-            raise AddonError(f"apt-get update failed: {(r.stderr or r.stdout).strip()[-800:]}")
+            raise AddonError(_failed(run, r, "apt-get update", False))
         warning = f"apt-get update: a package source failed (the others were fetched): {failed[-400:]}"
     if a.debconf:
         with tempfile.NamedTemporaryFile("w", suffix=".debconf", delete=False) as f:
@@ -265,7 +338,7 @@ def _install_packages(a: Addon, run: Run, root: Path, fetch_key: Callable[[str],
             Path(f.name).unlink(missing_ok=True)
     _must(run, APT + ["install", "--no-install-recommends", *a.packages], "apt-get install")
     for argv in a.after_install:
-        _must(run, list(argv), " ".join(argv))
+        _must(run, list(argv), " ".join(argv), dpkg=True)
     for u in a.units:
         # Enabled for boot, not started: it runs once a config switches it on (Condition* in the unit).
         _must(run, ["systemctl", "enable", u], f"enabling {u}")
@@ -274,19 +347,221 @@ def _install_packages(a: Addon, run: Run, root: Path, fetch_key: Callable[[str],
     return warning
 
 
-def remove(name: str, run: Run, root: Path = Path("/")) -> dict:
+# What "also delete its data" may never touch, whatever a manifest says: swirlgate's own state (the console's
+# accounts and audit, the config history) and the system's own trees.
+NEVER_DELETED = ("/var/lib/swirlgate", "/usr", "/boot", "/home", "/root", "/proc", "/sys", "/dev", "/run", "/bin",
+                 "/sbin", "/lib")
+# Directories that hold other software's data too: a manifest naming one of them as its own is wrong.
+SHARED_DIRS = ("/var/lib", "/var/log", "/var/cache", "/var/spool", "/var/tmp", "/etc/systemd", "/etc/apt",
+               "/etc/default", "/etc/ssh", "/etc/network", "/etc/dpkg", "/etc/nftables.d", "/etc/swirlgate/sources")
+MAX_LEFT_REPORTED = 20
+
+
+def _data_paths(a: Addon) -> list[str]:
+    """The add-on's `keeps`, each checked again before anything is deleted: absolute, normalised, at least two
+    levels deep, never swirlgate's own state, never above the directory swirlgate keeps its files in. A manifest
+    that fails this is a bug in the registry, and nothing is deleted for it."""
+    out = []
+    for k in a.keeps:
+        parts = k.split("/")
+        shallow = len(parts) < 3 or parts[0] != "" or any(p in ("", ".", "..") for p in parts[1:])
+        if shallow or k == "/etc/swirlgate" or k in SHARED_DIRS or any(k == n or k.startswith(n + "/") for n in NEVER_DELETED):
+            raise AddonError(f"the data path {k!r} of the {a.name} add-on is not one swirlgate deletes")
+        out.append(k)
+    return out
+
+
+def data_paths_present(a: Addon, root: Path = Path("/")) -> list[str]:
+    """Which of the add-on's data paths exist on the box (a symbolic link counts: it is named, and left alone)."""
+    return [k for k in a.keeps if os.path.lexists(root / k.lstrip("/"))]
+
+
+def _named_in(name: str, data: dict) -> bool:
+    """Does this configuration (the parsed TOML, no validation) still ask for the add-on? The same rules as
+    `needs.wanted`: Suricata and Zeek when switched on, CrowdSec and OpenVPN when the section is there, IPsec with
+    a tunnel."""
+    section = data.get(name)
+    if name == "ipsec":
+        return bool(section)
+    if not isinstance(section, dict):
+        return False
+    return bool(section.get("enabled")) if name in ("suricata", "zeek") else True
+
+
+def data_blocked(name: str, running: Path, staged: Path, *others: tuple[str, Path]) -> str | None:
+    """Why the data of this add-on may not be deleted now, or None. While any configuration that is, or can become or
+    return to being, the running one still names the add-on, its keys and databases are what that configuration
+    renders from: the running one, the one on trial (a confirm then renders against whatever is left), the staged one,
+    and each of `others` (labelled paths: the configuration a rollback or a boot fallback would run). Take the section
+    out and apply first. A configuration that cannot be read is a refusal too, because it may name the add-on."""
+    section = "[[ipsec]]" if name == "ipsec" else f"[{name}]"
+    for label, path in (("running", running), ("staged", staged), *others):
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"the {label} configuration could not be read, so it is not known whether it still uses {name}"
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return f"the {label} configuration could not be parsed, so it is not known whether it still uses {name}"
+        if _named_in(name, data):
+            return (f"the {label} configuration still has {section}: take it out (or switch it off), apply and "
+                    "confirm, then delete the data")
+    return None
+
+
+def data_plan(name: str, root: Path, running: Path, staged: Path, *others: tuple[str, Path]) -> dict:
+    """What deleting an add-on's data would do now: the paths that exist, and why it is refused, if it is."""
+    a = get(name)
+    if a.builtin or not a.keeps:
+        return {"name": name, "paths": [], "blocked": f"the {a.title} add-on has no data of its own to delete"}
+    return {"name": name, "paths": data_paths_present(a, root), "blocked": data_blocked(name, running, staged, *others)}
+
+
+def _dev_of(st: os.stat_result) -> int:
+    return st.st_dev
+
+
+def _fail(left: list[dict], path: str, why: str) -> bool:
+    left.append({"path": path, "why": why})
+    return False
+
+
+def _remove_at(dir_fd: int, name: str, shown: str, parent_dev: int, left: list[dict]) -> bool:
+    """Delete `name` under the open directory `dir_fd`, never following a symbolic link (a link is removed as
+    itself) and never entering a directory on another device (a mount point is named and left). True when it is
+    gone."""
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        return _fail(left, shown, e.strerror or "cannot be read")
+    if not stat.S_ISDIR(st.st_mode):
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+            return True
+        except OSError as e:
+            return _fail(left, shown, e.strerror or "cannot be deleted")
+    if _dev_of(st) != parent_dev:
+        return _fail(left, shown, "is a mount point: left alone")
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as e:
+        return _fail(left, shown, e.strerror or "cannot be opened")
+    try:
+        gone = True
+        for entry in os.listdir(fd):
+            gone = _remove_at(fd, entry, f"{shown}/{entry}", _dev_of(st), left) and gone
+    except OSError as e:
+        gone = _fail(left, shown, e.strerror or "cannot be listed")
+    finally:
+        os.close(fd)
+    if gone:
+        try:
+            os.rmdir(name, dir_fd=dir_fd)
+        except OSError as e:
+            return _fail(left, shown, e.strerror or "cannot be deleted")
+    return gone
+
+
+def _open_parent(root: Path, rel: str) -> int:
+    """The directory that holds `rel`, opened one component at a time without following a link, so that a link
+    in the way (a directory replaced by a symbolic link) is an error, not a way out of the tree."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in rel.split("/")[:-1]:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def delete_data(a: Addon, root: Path = Path("/")) -> tuple[list[str], list[dict]]:
+    """Delete the add-on's data paths (its `keeps`, and only those) under `root`. Returns the paths that are gone
+    and, for what could not be deleted, {path, why}: the rest is still deleted. A path that is a symbolic link, one
+    below a link, or a mount point is named and left alone."""
+    deleted, left = [], []
+    for keep in _data_paths(a):
+        rel = keep.lstrip("/")
+        if not os.path.lexists(root / rel):
+            continue
+        try:
+            parent = _open_parent(root, rel)
+        except OSError as e:
+            why = ("a directory above it is a symbolic link: left alone"
+                   if e.errno in (errno.ELOOP, errno.ENOTDIR) else (e.strerror or "cannot be opened"))
+            _fail(left, keep, why)
+            continue
+        try:
+            name = rel.rsplit("/", 1)[-1]
+            try:
+                st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                _fail(left, keep, "is a symbolic link: left alone")
+            elif _remove_at(parent, name, keep, _dev_of(os.fstat(parent)), left):
+                deleted.append(keep)
+        finally:
+            os.close(parent)
+    return deleted, left
+
+
+def remove(name: str, run: Run, root: Path = Path("/"), delete: bool = False) -> dict:
+    """Take an add-on's packages off the box and leave it as it was before the install, except for what the owner
+    may want: `apt remove`, not purge, so its settings, keys, rules and logs stay (`keeps`, and the answer says which
+    of them exist). Units swirlgate masked for the install are unmasked again, and units of the package that would
+    stay failed without it are cleared. Packages that came with it stay until `apt autoremove`, which would also
+    take what nobody asked about: the owner runs it.
+
+    `delete`: the owner chose to delete the add-on's data too. The packages are then purged (dpkg forgets their
+    configuration files, so a later install writes them again) and the manifest's data paths are deleted; what
+    cannot be deleted is named in `left` and the removal stands."""
     a = get(name)
     if a.builtin:
+        if delete:
+            raise AddonError(f"the {a.title} add-on has no data of its own to delete")
         return _remove_builtin(a, run, root)
-    for unit in (*a.timers, *a.units):
+    existed: list[str] = []
+    if delete:
+        _data_paths(a)                     # a manifest the helper would not delete from stops before apt runs
+        existed = data_paths_present(a, root)     # before the purge, which removes some of them itself
+    for unit in (*a.timers, *a.units, *a.package_units):
         run(["systemctl", "disable", "--now", unit])
-    _must(run, APT + ["remove", *a.packages], "apt-get remove")
+    verb = "purge" if delete else "remove"
+    _must(run, APT + [verb, *a.packages], f"apt-get {verb}")
     if a.source:
         for p in (f"etc/apt/sources.list.d/swirlgate-{a.source.name}.sources",
                   f"etc/apt/preferences.d/swirlgate-{a.source.name}",
                   f"usr/share/keyrings/swirlgate-{a.source.name}.gpg"):
             (root / p).unlink(missing_ok=True)
-    return status(name, run, root)
+    # After the packages are gone: the install masked Debian's own unit so that it would never run with Debian's
+    # config, and a mask left behind would keep a later install of the same package from starting it.
+    problems = []
+    for unit in a.mask:
+        r = run(["systemctl", "unmask", unit])
+        if r.returncode != 0:
+            problems.append(f"unmasking {unit} failed: {(r.stderr or r.stdout).strip()[-200:]}")
+    run(["systemctl", "reset-failed", *a.timers, *a.units, *a.package_units])
+    out = status(name, run, root)
+    if delete:
+        _, left = delete_data(a, root)
+        # What the owner was told would go and is gone, whoever removed it: dpkg's purge takes the paths its own
+        # package owns before delete_data runs.
+        out["deleted"] = [k for k in existed if not os.path.lexists(root / k.lstrip("/"))]
+        out["left"] = left[:MAX_LEFT_REPORTED]
+        if len(left) > MAX_LEFT_REPORTED:
+            out["left_more"] = len(left) - MAX_LEFT_REPORTED
+    out["kept"] = data_paths_present(a, root)
+    if problems:
+        out["warning"] = "; ".join(problems)
+    return out
 
 
 def status(name: str, run: Run, root: Path = Path("/")) -> dict:

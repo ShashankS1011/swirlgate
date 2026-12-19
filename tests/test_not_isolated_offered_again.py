@@ -114,6 +114,22 @@ def test_with_no_action_in_between_no_second_message_within_the_hour(conn, sent,
     assert not [e for e, k_ in state if e == "not_isolated_offered"]
 
 
+def test_the_held_check_is_not_read_for_an_incident_whose_device_did_not_change(conn, sent, tmp_path,  # noqa: F811
+                                                                                  monkeypatch, state):
+    """Whether the device is held decides nothing while no isolation of it ended, and reading it costs the firewall a
+    lease and a neighbour read: it is read only for an incident that has a change to offer."""
+    from swirlagent import defense
+    cfg, clock, engine, ch, p = box(conn, tmp_path, monkeypatch)
+    attack(p, ch, clock, D, 8)
+    reads = []
+    real = defense.held_isolate
+    monkeypatch.setattr(defense, "held_isolate", lambda *a, **k: reads.append(1) or real(*a, **k))
+    for i in range(1, 10):
+        attack(p, ch, clock, D + 30 * i, 8 + i)
+    assert [e for e, k_ in state if e == "not_isolated_offered"] == []
+    assert reads == []
+
+
 def test_a_steady_attacker_for_three_hours_with_the_limit_full_is_told_once_an_hour(conn, sent, tmp_path,  # noqa: F811
                                                                                       monkeypatch, state):
     """The limit stays full (other attackers' actions every hour); no person acts: the owner hears about X once an hour

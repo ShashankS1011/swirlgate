@@ -17,8 +17,8 @@ def test_the_wizard_does_not_promise_password_ssh():
 def test_the_security_page_says_where_ssh_answers():
     text = (ROOT / "swirlgate/web/templates/security.html").read_text()
     assert "only from the management network" not in text and "yalnızca yönetim ağından" not in PO
-    assert "answers only on networks whose zone accepts input (on a new box: the LAN, not the uplink)" in text
-    assert "bölgesi girişe izin veren ağlarda yanıt verir" in PO
+    assert "answers only on networks whose zone accepts input" in text
+    assert "zone'u girişe izin veren ağlarda yanıt verir" in PO
 
 
 def test_the_kept_mode_says_why_in_each_mode(tmp_path, monkeypatch):

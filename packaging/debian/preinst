@@ -2,4 +2,25 @@
 set -e
 # See postinst: an older swirlgate's sudoers file goes, the root helper's socket replaced it.
 dpkg-maintscript-helper rm_conffile /etc/sudoers.d/swirlgate 0.0.15~ -- "$@"
+
+# An upgrade replaces the console's templates, static files and translations while the console that was started
+# from the old files is still answering: a page then mixes the old program with the new files and is a server
+# error until the postinst restarts the console. The old program cannot be changed from here, so the console stops
+# now, before dpkg unpacks anything: for those seconds the address refuses connections (the Updates page's script
+# keeps asking through that) instead of answering with a traceback. The postinst starts it again.
+# If this upgrade never reaches the postinst (the unpack fails), the owner's only way in must not stay down: a
+# transient timer starts the console again after a while; the postinst cancels it. When the timer fires while dpkg is
+# still running (a long unpack), starting the console would give the mix the stop is here to prevent: the timer's
+# command waits, up to 30 minutes, for no dpkg process to be left, and then starts the console whatever it finds. A
+# failed or killed unpack ends dpkg, so it gets its console back by itself. dpkg's lock is a fcntl lock, which flock(1)
+# does not see, and psmisc's fuser is not always installed: the process list is read for a process named dpkg.
+# A leftover unit of that name (a failed one from an earlier upgrade) would make systemd-run fail: it goes first.
+if [ "$1" = upgrade ] && [ -d /run/systemd/system ] && systemctl is-active --quiet swirlgate-web.service 2>/dev/null; then
+    systemctl stop swirlgate-web.service >/dev/null 2>&1 || true
+    systemctl stop swirlgate-web-return.timer swirlgate-web-return.service >/dev/null 2>&1 || true
+    systemctl reset-failed swirlgate-web-return.timer swirlgate-web-return.service >/dev/null 2>&1 || true
+    systemd-run --quiet --unit=swirlgate-web-return --on-active=300 --timer-property=AccuracySec=1s \
+        sh -c 'n=0; while [ "$n" -lt 180 ]; do busy=; for c in /proc/[0-9]*/comm; do { read -r x < "$c"; } 2>/dev/null && [ "$x" = dpkg ] && busy=1 && break; done; [ -n "$busy" ] || break; sleep 10; n=$((n + 1)); done; exec systemctl start swirlgate-web.service' \
+        >/dev/null 2>&1 || true
+fi
 exit 0

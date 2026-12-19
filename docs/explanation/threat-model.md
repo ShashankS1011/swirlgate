@@ -56,8 +56,8 @@ not judge it. The question is what stands at each arrow.
 | Plain output | The model's words are shown as plain text in the console: no markup, no Markdown, no clickable link. | the firewall |
 
 The last three rows lower the chance of a successful injection. The rows above them are what limits one that
-succeeds. [What the model does and does not do](../guides/brain.md#what-the-model-does-and-does-not-do),
-[What it never can](../guides/brain.md#what-it-never-can) and [The limits](../guides/brain.md#the-limits) have
+succeeds. [What the model does and does not do](../guides/brain-model.md#what-the-model-does-and-does-not-do),
+[What it never can](../guides/brain-permissions.md#what-it-never-can) and [The limits](../guides/brain-permissions.md#the-limits) have
 the details.
 
 ## What a successful injection can still do
@@ -88,11 +88,11 @@ These are real, and they are the price of letting a model act at all.
 | `[actions] testers` | Your own scanners are reported and never acted on. |
 | `[brain] fallback = "notify"` | The fixed rules only tell you. |
 | `actions_per_hour`, `max_action_minutes` | Lower the rate and the longest lifetime. |
-| A `direct` link | On a `lan` link any device on that network can silence or impersonate the brain: [what a `lan` link cannot protect](../guides/brain.md#what-a-lan-link-cannot-protect). |
+| A `direct` link | On a `lan` link any device on that network can silence or impersonate the brain: [what a `lan` link cannot protect](../guides/brain-link.md#what-a-lan-link-cannot-protect). |
 | A model on your own network | What the brain reads goes to the model. With a hosted model it goes to that provider. |
 | Leave `block` and `isolate` unticked | The brain then looks and talks, and an injection can only make it say something wrong. |
 
-[Hardening the brain](../guides/brain.md#hardening-the-brain) covers the brain box itself.
+[Hardening the brain](../guides/brain-troubleshooting.md#hardening-the-brain) covers the brain box itself.
 
 ## A read-only MCP client
 

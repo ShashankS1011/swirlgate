@@ -181,3 +181,18 @@ def test_dns_page_log_switch(env):
     assert r.status_code == 303 and stage.load()[0].dns.log_queries is True
     client.post("/dns/settings", data={"csrf": csrf, "upstream": "192.0.2.53"})
     assert stage.load()[0].dns.log_queries is False
+
+
+def test_history_lists_versions_in_the_order_they_were_written(env, tmp_path):
+    """The tool and the console's History page share one order: a name written by a clock that was behind is newest."""
+    import json
+    client, csrf, *_ = env
+    t = make(client, csrf, "h", "traffic")
+    d = tmp_path / "var/lib/swirlgate/history"
+    d.mkdir(parents=True)
+    for n in ("20251119-120000", "20251119-130000", "20240101-000000"):
+        (d / f"{n}.toml").write_text("x = 1\n")
+    (d / "index.json").write_text(json.dumps({"next": 4, "seq": {
+        "20251119-120000.toml": 1, "20251119-130000.toml": 2, "20240101-000000.toml": 3}}))
+    out = rpc(client, t, "tools/call", {"name": "history"}).json()["result"]["structuredContent"]
+    assert out["versions"] == ["20240101-000000", "20251119-130000", "20251119-120000"]

@@ -72,7 +72,8 @@ def test_duplicate_peer_name_and_key(env):
     client, csrf, *_ = env
     _add_wg(client, csrf)
     _add_peer(client, csrf)
-    assert _add_peer(client, csrf, public_key=K2).status_code == 400            # same name
+    r = _add_peer(client, csrf, public_key=K2)                                   # same name
+    assert r.status_code == 400 and "name &#39;phone&#39; used twice on wg0" in r.text
     assert _add_peer(client, csrf, peer="laptop").status_code == 400            # same key
 
 

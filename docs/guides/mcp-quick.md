@@ -5,7 +5,7 @@
 
 swirlgate answers the Model Context Protocol at `https://<console address>:8443/mcp`, for any model
 or agent with a token you make. Every tool a token can use only **reads**: a model can look at the box,
-never change it. **The `traffic` scope shows your household's activity:** give it only to
+never change it. **The `traffic` scope shows what the people and devices on your network do:** give it only to
 models you run yourself.
 
 </div>
@@ -36,6 +36,15 @@ fields carry untrusted text, and how calls are written to the audit log.
 
 4. **Trust the certificate.** The console's certificate is self-signed: trust its fingerprint (shown on the
    box's login screen) in the client, or give the console a [trusted certificate](certificate.md).
+5. **If the client refuses the certificate.** The self-signed certificate is made for the box's host name only
+   (`swirlgate` on a box from the installer; `hostname` on the box shows it) and carries no IP address. A client that
+   connects to `https://192.0.2.1:8443/mcp` fails the name check even when it trusts the certificate. Connect by the
+   name instead, `https://swirlgate:8443/mcp`, and make the client's machine resolve it: a line `<box address> swirlgate`
+   in its hosts file, or a `[[dns_record]]` on the box with that name and the box's LAN address
+   ([Local records](dns.md#local-records)), which every device that asks the box for DNS then resolves. Then trust
+   the certificate: copy the public file `/var/lib/swirlgate/console/tls.crt` from the box (`sudo cat` it; never the
+   `tls.key` next to it) to the client's machine and add it to the certificates the client trusts. With a
+   [trusted certificate](certificate.md) for a name of your own, use that name in the address and nothing else is needed.
 
 Revoke a token on the same page.
 

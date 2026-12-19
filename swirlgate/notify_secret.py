@@ -15,8 +15,8 @@ from pathlib import Path
 
 from swirlgate import config, fsio, notify
 
-SECRET_RE = re.compile(r"^[!-~]{1,256}$")
-NAME_RE = re.compile(r"^[a-z0-9-]{1,32}$")
+SECRET_RE = re.compile(r"^[!-~]{1,256}\Z")
+NAME_RE = re.compile(r"^[a-z0-9-]{1,32}\Z")
 MESSAGE = "1-256 printable characters without a space"
 GROUP = "swirlgate"
 
@@ -40,9 +40,13 @@ def _chown(p: Path) -> None:
         shutil.chown(p, user="root", group=GROUP)
 
 
-def write(root: Path | str, name: str, secret: str, chown: Callable[[Path], None] = _chown) -> Path:
+def check(secret: str) -> None:
     if not SECRET_RE.match(secret):
         raise SecretError(MESSAGE)
+
+
+def write(root: Path | str, name: str, secret: str, chown: Callable[[Path], None] = _chown) -> Path:
+    check(secret)
     target = path(root, name)
     if not target.parent.exists():
         target.parent.mkdir(parents=True, mode=0o750)
@@ -63,10 +67,11 @@ def set_secret(root: Path | str, cfg: config.Config, name: str, line: str,
     return {"set": True, "channel": name}
 
 
-def prune(root: Path | str, cfg: config.Config) -> list[str]:
-    """A confirmed config (apply.prune_secrets): remove the secret of every channel it no longer has. Returns the
-    names removed."""
-    keep = {c.name for c in cfg.notify}
+def prune(root: Path | str, cfg: config.Config, also_keep: frozenset[str] = frozenset()) -> list[str]:
+    """A confirmed config (apply.prune_secrets): remove the secret of every channel it no longer has, except those
+    in `also_keep` (a channel that is only staged or on trial, see pending_secrets.protected). Returns the names
+    removed."""
+    keep = {c.name for c in cfg.notify} | set(also_keep)
     gone = []
     d = _dir(root)
     if d.is_dir():

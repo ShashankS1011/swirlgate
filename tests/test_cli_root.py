@@ -15,12 +15,20 @@ VERBS = [
     ["crowdsec-enroll"],
     ["crowdsec-reload"],
     ["suricata-source-secret", "et/pro"],
+    ["suricata-stats"],
     ["wg-psk", "wg0", "phone"],
     ["openvpn-profile", "laptop"],
+    ["ipsec-psk", "office"],
     ["backup"],
     ["updates"],
     ["upgrade"],
     ["action", "list"],
+    ["doctor"],
+    ["config", "repair"],
+    ["apply", "/nonexistent/new.toml"],
+    ["confirm"],
+    ["rollback"],
+    ["addon-remove", "openvpn", "--delete-data", "--yes"],
 ]
 
 
@@ -71,7 +79,7 @@ def test_pppoe_password_help_says_root():
 
 
 @pytest.mark.parametrize("argv", VERBS, ids=[v[0] for v in VERBS])
-def test_the_same_verb_runs_for_root(argv, monkeypatch, capsys):
+def test_the_same_verb_runs_for_root(argv, monkeypatch, capsys, tmp_path):
     """Root is not refused: the refusal is only about the uid."""
     monkeypatch.setattr("os.geteuid", lambda: 0)
     monkeypatch.setattr("sys.stdin", io.StringIO("hunter2\n"))   # root may read it
@@ -87,6 +95,11 @@ def test_the_same_verb_runs_for_root(argv, monkeypatch, capsys):
         monkeypatch.setattr(suricata_sources, "set_secret",
                             lambda root, name, code: {"set": True, "source": name})
         assert cli.main(argv) == 0
+    elif argv[0] == "suricata-stats":
+        from swirlgate import suricata_stats
+        monkeypatch.setattr(suricata_stats, "EVE", tmp_path / "none.json")
+        assert cli.main(argv) == 0
+        assert "no inline counters" in capsys.readouterr().out
     elif argv[0] in ("crowdsec-enroll", "crowdsec-reload"):
         from swirlgate import crowdsec_console
         monkeypatch.setattr(crowdsec_console, "enroll", lambda root, key, run: {})
@@ -118,9 +131,35 @@ def test_the_same_verb_runs_for_root(argv, monkeypatch, capsys):
     elif argv[0] == "upgrade":
         from swirlgate import updates
         monkeypatch.setattr(updates, "start_upgrade", lambda run: {"started": True})
-        monkeypatch.setattr(updates, "wait", lambda run: {
+        monkeypatch.setattr(updates, "wait", lambda run, since=None: {
             "finished": True, "log": "", "result": updates.read_record({"outcome": "ok", "packages": []})})
         assert cli.main(argv) == 0
+    elif argv[0] == "doctor":
+        from swirlgate import doctor
+        monkeypatch.setattr(doctor, "run_all", lambda: [])
+        assert cli.main(argv) in (0, 1)
+    elif argv[0] in ("apply", "confirm", "rollback"):
+        # past the euid check each goes on to its own work (test_cli_changes_audit.py)
+        from swirlgate import priv
+        monkeypatch.setattr(priv, "_audit", lambda *a, **k: True)
+        monkeypatch.setattr(cli.apply, "apply", lambda *a, **k: {"failures": []})
+        monkeypatch.setattr(cli.apply, "confirm", lambda *a, **k: {"failures": []})
+        monkeypatch.setattr(cli.apply, "rollback", lambda *a, **k: {"failures": []})
+        monkeypatch.setattr(cli.apply, "read_state", lambda p: {"state": "pending"})
+        if argv[0] == "apply":
+            f = tmp_path / "new.toml"
+            f.write_text('[system]\nhostname = "gw"\n')
+            argv = ["apply", str(f)]
+        assert cli.main(argv) == 0
+
+
+def test_every_verb_the_help_marks_root_is_refused_to_a_normal_user(capsys):
+    """A new `(root)` verb that forgets its euid check ends in a traceback for a normal user (a PermissionError
+    deep in apply, the console's database or /etc): list it in VERBS above."""
+    sub = next(a for a in cli.build_parser()._actions if a.dest == "cmd")
+    marked = {c.dest for c in sub._choices_actions if (c.help or "").startswith("(root)")}
+    assert marked - {v[0] for v in VERBS} == {"brain"}          # brain's verbs: tests/test_brain.py
+    assert {"doctor", "apply", "confirm", "rollback"} <= marked
 
 
 def test_validate_runs_the_module_checks_too(tmp_path, capsys):
@@ -204,6 +243,27 @@ def test_action_list_prints_the_live_and_the_ended(monkeypatch, capsys):
     assert "ended: 1" in out and "released by alice" in out
 
 
+def test_action_list_does_not_print_a_ceiling_as_the_time_left(monkeypatch, capsys):
+    FakeHelper(monkeypatch, out=json.dumps({"live": [{**ACTION, "time_is_a_ceiling": True}, {**ACTION, "id": 5}],
+                                            "recent": []}))
+    assert cli.main(["action", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert any(" 4 " in ln and "up to 29m55s left" in ln for ln in lines)
+    assert any(" 5 " in ln and "29m55s left" in ln and "up to" not in ln for ln in lines)
+
+
+def test_action_list_says_when_the_box_is_locked(monkeypatch, capsys):
+    FakeHelper(monkeypatch, out=json.dumps({"live": [ACTION], "recent": []}))
+    monkeypatch.setattr(cli.apply, "read_state", lambda paths: {"state": "idle", "boot_fallback": {"locked": True}})
+    assert cli.main(["action", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "this box is locked: nothing is enforced" in out and "not in force until it is repaired" in out
+    assert "running: 1" in out
+    monkeypatch.setattr(cli.apply, "read_state", lambda paths: {"state": "idle", "boot_fallback": {"used": "h1"}})
+    assert cli.main(["action", "list"]) == 0
+    assert "locked" not in capsys.readouterr().out
+
+
 def test_action_refusal_prints_the_helpers_sentence_and_exits_2(monkeypatch, capsys):
     FakeHelper(monkeypatch, code=2, out=json.dumps({"error": "127.0.0.1 is loopback: it is never a block target"}))
     assert cli.main(["action", "block", "127.0.0.1"]) == 2
@@ -251,3 +311,14 @@ def test_priv_brain_model_key_an_empty_line_still_removes(monkeypatch):
     monkeypatch.setattr("sys.stdin", io.StringIO("\n"))
     assert cli.main(["priv", "brain-model-key"]) == 0
     assert h.calls == [(["brain-model-key"], "\n")]
+
+
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_version_flag_prints_the_version_and_needs_neither_root_nor_a_config(flag, capsys, monkeypatch):
+    """`swirlgate --version` answers without a verb, without root and without reading any config."""
+    from swirlgate import __version__
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    with pytest.raises(SystemExit) as e:
+        cli.main([flag])
+    assert e.value.code == 0
+    assert capsys.readouterr().out.strip() == f"swirlgate {__version__}"

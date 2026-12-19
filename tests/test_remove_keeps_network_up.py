@@ -99,6 +99,16 @@ def test_postinst_records_exactly_the_units_the_package_ships(box):
     assert sorted((box.root / "var/lib/swirlgate/package-units").read_text().split()) == UNITS
 
 
+def test_the_unit_list_is_on_the_disk_before_it_replaces_the_old_one(box):
+    stub(box.bin, "sync", f'echo "sync $*" >> {box.log}\n')
+    (box.root / "var/lib/swirlgate/package-units").write_text("swirlgate-old.service\n")
+    calls = box.record_units()
+    new = f"{box.root}/var/lib/swirlgate/package-units.new"
+    assert calls == [f"sync {new}", f"sync {box.root}/var/lib/swirlgate"]
+    assert not (box.root / "var/lib/swirlgate/package-units.new").exists()
+    assert sorted((box.root / "var/lib/swirlgate/package-units").read_text().split()) == UNITS
+
+
 def test_remove_keeps_the_network_up(box):
     calls = box.run("prerm", "remove") + box.run("postrm", "remove")
     assert downs(calls) == []
@@ -157,6 +167,15 @@ def test_an_upgrade_stops_nothing(box, args):
     calls = box.run("prerm", *args) + box.run("postrm", args[0], *args[1:])
     assert downs(calls) == [] and not [c for c in calls if "disable" in c]
     assert (box.root / "var/lib/swirlgate/package-units").exists()
+
+
+@pytest.mark.parametrize("target, disabled", [("0.0.60", True), ("0.0.59", True), ("0.0.61~pre1", False),
+                                              ("0.0.61", False), ("0.0.62", False)])
+def test_a_downgrade_disables_the_timers_the_older_version_does_not_have(box, target, disabled):
+    calls = box.run("prerm", "upgrade", target)
+    assert downs(calls) == []
+    assert [c for c in calls if "disable" in c] == (["systemctl disable --now swirlgate-actions-look.timer"]
+                                                   if disabled else [])
 
 
 def test_abort_remove_stops_nothing(box):

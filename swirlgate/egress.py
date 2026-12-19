@@ -434,6 +434,11 @@ def main(argv: list[str] | None = None, run: Run = nft_run) -> int:
         problems = reload(run=run)
         for line in problems:
             log(line)
+        if not problems:
+            # A boot whose actions unit is skipped (a fallback boot) gets its sets from this reload: the first look
+            # of the boot is made here, as `actions load` makes it, so the ledger's time left follows the kernel's.
+            from swirlgate import actions
+            actions.look_after_refill()
         return 1 if problems else 0
     if argv == ["list"]:
         found = verdicts(run=run) or {}

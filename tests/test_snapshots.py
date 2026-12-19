@@ -597,6 +597,17 @@ def test_status_never_raises_when_the_runner_itself_cannot_start(tmp_path):
 
 # --- staging a rollback ----------------------------------------------------------------------------
 
+def exchanger(fs):
+    """What renameat2(RENAME_EXCHANGE) does to the fake filesystem: the two names swap their subvolumes."""
+    def exchange(a, b):
+        x, y = fs._name(a), fs._name(b)
+        fs.ops.append(f"exchange {a} <-> {b}")
+        i, j = fs.names.index(x), fs.names.index(y)
+        fs.names[i], fs.names[j] = y, x
+        fs.ids[x], fs.ids[y] = fs.ids.get(y), fs.ids.get(x)
+    return exchange
+
+
 def test_stage_renames_the_root_and_leaves_the_snapshots_alone(tmp_path):
     fs = FakeFS()
     record = snapshots.stage(fs, "3", now=STAMP, root=tmp_path)
@@ -708,17 +719,31 @@ def test_a_copy_that_cannot_be_moved_into_place_puts_the_old_root_back(tmp_path)
     assert not fs.mounted
 
 
-def test_a_record_that_cannot_be_written_says_the_stage_happened(tmp_path):
+def test_a_record_that_cannot_be_written_says_the_stage_happened(tmp_path, monkeypatch):
     """The rename is the rollback; the record only reports it. Losing it must not read as a failure."""
+    fs = FakeFS()
+    monkeypatch.setattr(snapshots, "EXCHANGE", exchanger(fs))
     state = tmp_path / "var/lib/swirlgate"
     state.mkdir(parents=True)
     state.chmod(0o500)                                  # read-only: writing the record fails
     try:
         with pytest.raises(snapshots.RollbackError) as e:
-            snapshots.stage(FakeFS(), "3", now=STAMP, root=tmp_path)
+            snapshots.stage(fs, "3", now=STAMP, root=tmp_path)
         assert "staged, but" in e.value.args[0] and OLD in e.value.args[0]
     finally:
         state.chmod(0o700)
+
+
+def test_a_failed_last_rename_after_the_exchange_still_records_the_stage_and_warns(tmp_path, monkeypatch):
+    """The exchange is the rollback: @rootfs is the snapshot's copy and the box boots it. Only the old root keeps the
+    name `@rootfs.new`, which is a warning to act on, not a failed stage with no record."""
+    fs = FakeFS(fail={"mv /run/swirlgate-btrfs-top/@rootfs.new ": "mv: Input/output error"})
+    monkeypatch.setattr(snapshots, "EXCHANGE", exchanger(fs))
+    record = snapshots.stage(fs, "3", now=STAMP, root=tmp_path)
+    assert "naming the old root failed" in record["warning"] and "@rootfs.new" in record["warning"]
+    assert OLD in record["warning"]
+    assert json.loads((tmp_path / snapshots.ROLLBACK_STATE).read_text()) == record
+    assert fs.ids["@rootfs"] != fs.running and not fs.mounted
 
 
 # --- cancelling ------------------------------------------------------------------------------------
@@ -1105,7 +1130,9 @@ def test_swirlgate_rollback_cancel_asks_then_cancels(monkeypatch, capsys):
 def test_swirlgate_rollback_alone_is_still_the_config_rollback(monkeypatch, tmp_path):
     """A bare `swirlgate rollback` is the config rollback: README and docs/install.md teach
     `swirlgate apply FILE` then `swirlgate rollback`, and the OS rollback needs a number or --cancel."""
-    from swirlgate import apply
+    from swirlgate import apply, priv
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setattr(priv, "_audit", lambda *a, **k: True)
 
     class Pending(apply.Paths):                 # it rolls back a change waiting for its confirmation
         def __init__(self, *a, **k):

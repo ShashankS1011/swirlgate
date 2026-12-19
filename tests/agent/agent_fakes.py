@@ -43,7 +43,8 @@ class FakeFirewall:
         self.token = FAKE_TOKEN
         self.code = FAKE_CODE
         self.requests = []                 # (path, headers dict, body dict)
-        self.status = None                 # force this HTTP status with an empty body
+        self.status = None                 # force this HTTP status with `status_body` (empty by default)
+        self.status_body = b""
         self.delay = 0.0                   # sleep this long before answering
         self.tool_results = {}             # tool name -> result dict (the whole MCP result)
         self.rpc_errors = {}               # tool name -> JSON-RPC error message
@@ -73,7 +74,10 @@ class FakeFirewall:
                 if fw.delay:
                     fw.release.wait(fw.delay)
                 if fw.status is not None:
-                    return self.answer(fw.status)
+                    self.send_response(fw.status)
+                    self.send_header("Content-Length", str(len(fw.status_body)))
+                    self.end_headers()
+                    return self.wfile.write(fw.status_body)
                 if self.path == "/brain/pair":
                     if fw.pair_status != 200:
                         return self.answer(fw.pair_status, {"error": "refused"})

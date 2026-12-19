@@ -7,12 +7,13 @@ NOT-done notice and ledger, and the agent's real notices.send (one clock for the
 - a static-address device (the neighbour table only): a block of its address counts for its MAC-keyed message.
 - one NOT-isolated message an hour per DEVICE, whichever name (address or MAC) a later message uses.
 - an unreadable running config never loses the message; no root-helper call under the notify lock."""
+import re
 import threading
 import time
 
 import pytest
 
-from swirlagent import notices
+from swirlagent import notices, verdicts
 from swirlgate import actions, mcp
 from tests.test_brain_act import conn, limited, run_tool, sent  # noqa: F401  (fixtures)
 from tests.test_not_done_notice_hourly import ADDR, X, Ch, box, fill, leased, told  # noqa: F401  (fixtures)
@@ -198,7 +199,8 @@ def test_block_is_not_held(box, conn, sent, tmp_path, key):  # noqa: F811
     assert told(ctx, sent, key) == []                         # the hour's one message went at t0 (no action ended)
     clock.now = base + 4000                                   # +67 min: the next hour
     got = told(ctx, sent, key)
-    assert len(got) == 1 and f"is blocked by admin until" in got[0][3] and f"(action {b.id})" in got[0][3]
+    assert len(got) == 1 and f"is blocked by admin for another" in got[0][3] and f"(action {b.id})" in got[0][3]
+    assert re.search(r"for another \d+ min \(action", got[0][3]) and "until" not in got[0][3].split("(action")[0]
     assert "does not cut it off from the devices on its own network" in got[0][3] and "nothing more to do" not in got[0][3]
 
 
@@ -239,3 +241,22 @@ def test_a_running_block_of_the_same_address_holds_a_not_blocked_notice(box, con
     brain_act._not_done_notice(conn, "brain:test", brain_act.BLOCK_IP, "203.0.113.78", lambda: "203.0.113.78",
                                "the limit")
     assert len(sent.msgs[n:]) == 1
+
+
+# The refusal's "(until <clock>)" group stays for an older agent; the time left follows it.
+OLD_AGENT_HELD_RE = re.compile(r"about\.isolate: (\S+) has had its action: the firewall's (action \d+) holds it now "
+                               r"\(until ([^)]*)\)")
+
+
+def test_the_held_refusal_says_the_time_left_after_the_clock_group_an_older_agent_reads(box, conn, sent, tmp_path):  # noqa: F811
+    cfg, clock, engine, ctx = box
+    leased(ctx, tmp_path, clock)
+    actions.add(conn, cfg, actions.ISOLATE, X, 90, actor="admin", reason="by hand", run=engine.nft, now=clock.now)
+    clock.now += 600
+    with pytest.raises(mcp.ToolError) as e:
+        run_tool("notify", ctx, severity="urgent", title=f"NOT isolated {ADDR}", about={"isolate": ADDR})
+    text = str(e.value)
+    old = OLD_AGENT_HELD_RE.search(text)
+    assert old and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", old.group(3))
+    assert text.endswith("(80 min left)")
+    assert verdicts.HELD_RE.search(text).group(4) == "80"

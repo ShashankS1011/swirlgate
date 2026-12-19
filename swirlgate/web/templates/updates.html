@@ -1,10 +1,10 @@
 {% extends "base.html" %}
 {# One line per trans body. The count sentence is Jinja's plural form, so it is not cut around the number. Package
-   names, dates, an upgrade outcome and apt's own reasons (busy.reasons, u.errors, the last auto run's error) stay;
+   names, dates, an upgrade outcome and apt's own reasons (u.errors, the last auto run's error) stay;
    the age of the package lists is the route's own short phrase, translated there and passed in as a placeholder. #}
 {% block title %}{% trans %}Updates · swirlgate{% endtrans %}{% endblock %}
-{# The meta below is what the page's own script reads from a fresh copy of this page to learn that the run is over
-   (running / idle / unknown: "unknown" is the helper not answering yet, which is not the end of a run). #}
+{# The meta below says what the page was rendered for (running / idle / unknown: "unknown" is the helper not
+   answering yet). The script that follows a run asks /updates/state for it instead of fetching this page. #}
 {% block head %}<meta name="swirlgate-upgrade" content="{{ upgrade_state }}">{% if watch %}<script src="/static/updates-watch.js" defer></script><noscript><meta http-equiv="refresh" content="5"></noscript>{% endif %}{% endblock %}
 {% block main %}
 <h1>{% trans %}Updates{% endtrans %}</h1>
@@ -27,9 +27,9 @@
    with the number as a named placeholder. #}
 {% set age_s = u.lists_age %}
 {% if u.pending_skipped %}
-<p><b>{% trans %}Pending updates are not listed while an upgrade runs.{% endtrans %}</b> {% if age_s is none %}{% trans %}The package lists are of unknown age.{% endtrans %}{% elif age_s < 7200 %}{% trans %}The package lists are fresh.{% endtrans %}{% else %}{% trans days=(age_s / 86400) | round(1) %}The package lists are {{ days }} days old.{% endtrans %}{% endif %}</p>
+<p><b>{% trans %}Pending updates are not listed while an upgrade runs.{% endtrans %}</b> {% if u.lists_clock_behind %}{% trans %}The box's clock is behind its package lists, so their age cannot be told: check the time (Time (NTP)).{% endtrans %}{% elif u.lists_failed %}{% trans why=u.lists_failed %}The package lists are incomplete: a source failed ({{ why }}).{% endtrans %}{% elif age_s is none %}{% trans %}The package lists are of unknown age.{% endtrans %}{% elif age_s < 7200 %}{% trans %}The package lists are fresh.{% endtrans %}{% else %}{% trans days=(age_s / 86400) | round(1) %}The package lists are {{ days }} days old.{% endtrans %}{% endif %}</p>
 {% else %}
-<p><b>{% trans count=pending | length, sec=u.security_count or 0 %}{{ count }} update pending ({{ sec }} security){% pluralize %}{{ count }} updates pending ({{ sec }} security){% endtrans %}</b>; {% if age_s is none %}{% trans %}package lists unknown.{% endtrans %}{% elif age_s < 7200 %}{% trans %}package lists fresh.{% endtrans %}{% else %}{% trans days=(age_s / 86400) | round(1) %}package lists {{ days }} days old.{% endtrans %}{% endif %}</p>
+<p><b>{% if u.lists_failed and not u.lists_clock_behind %}{% trans count=pending | length, sec=u.security_count or 0 %}at least {{ count }} update pending ({{ sec }} security){% pluralize %}at least {{ count }} updates pending ({{ sec }} security){% endtrans %}{% else %}{% trans count=pending | length, sec=u.security_count or 0 %}{{ count }} update pending ({{ sec }} security){% pluralize %}{{ count }} updates pending ({{ sec }} security){% endtrans %}{% endif %}</b>; {% if u.lists_clock_behind %}{% trans %}the box's clock is behind its package lists.{% endtrans %}{% elif u.lists_failed %}{% trans why=u.lists_failed %}package lists incomplete, a source failed ({{ why }}); there may be more.{% endtrans %}{% elif age_s is none %}{% trans %}package lists unknown.{% endtrans %}{% elif age_s < 7200 %}{% trans %}package lists fresh.{% endtrans %}{% else %}{% trans days=(age_s / 86400) | round(1) %}package lists {{ days }} days old.{% endtrans %}{% endif %}</p>
 {% endif %}
 
 {% if upg.running %}
@@ -45,17 +45,17 @@
 <p class="error">{% trans when=upg.interrupted | ts %}An upgrade started at {{ when }} ended without writing a record — it was interrupted (killed, or the box went down during it). Check <code>journalctl -u swirlgate-upgrade</code> and the pending list below.{% endtrans %}</p>
 {% endif %}
 
-{% if busy.busy %}<p class="error">{% trans why=busy.reasons | join("; ") %}apt is busy: {{ why }}. Nothing can be checked or installed until it finishes.{% endtrans %}</p>{% endif %}
+{% if busy.busy %}<p class="error">{% trans why=busy.reasons | map('reason') | join("; ") %}apt is busy: {{ why }}. Nothing can be checked or installed until it finishes.{% endtrans %}</p>{% endif %}
 
 {% if me.is_admin and not confirm_reboot %}
 <div class="actions">
 <form method="post" action="/updates/refresh" class="inline">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button{% if busy.busy %} disabled title="{{ busy.reasons | join('; ') }}"{% endif %}>{% trans %}Check now{% endtrans %}</button>
+  <button{% if busy.busy %} disabled title="{{ busy.reasons | map('reason') | join('; ') }}"{% endif %}>{% trans %}Check now{% endtrans %}</button>
 </form>
 <form method="post" action="/updates/run" class="inline">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button{% if busy.busy or upg.running %} disabled title="{{ (busy.reasons | join('; ')) or gettext('an upgrade is already running') }}"{% endif %}>{% trans %}Install now{% endtrans %}</button>
+  <button{% if busy.busy or upg.running %} disabled title="{{ (busy.reasons | map('reason') | join('; ')) or gettext('an upgrade is already running') }}"{% endif %}>{% trans %}Install now{% endtrans %}</button>
 </form>
 </div>
 <p class="help">{% trans %}Install now runs the whole set — the console never picks packages — in its own service (<code>swirlgate-upgrade</code>), which keeps running even while the console itself is upgraded. It never removes a package and never reboots the box.{% endtrans %}</p>
@@ -105,7 +105,8 @@
 {%- elif m.result == "finished" %}<b>{% trans when=when %}{{ when }} — finished; no package was set up{% endtrans %}</b>
 {%- else %}<b>{% trans when=when, outcome=m.outcome %}{{ when }} — {{ outcome }}{% endtrans %}</b>{% endif %}
   {%- if actor %} <span class="muted">{% trans who=actor %}(started by {{ who }}){% endtrans %}</span>{% endif %}</p>
-{% if m.result == "upgraded" and n_up %}
+{% if m.result == "failed" and n_up %}<p class="muted">{% trans %}The run stopped with an error, but these packages were upgraded:{% endtrans %}</p>{% endif %}
+{% if m.result in ("upgraded", "failed") and n_up %}
 <div class="table-wrap"><table>
   <thead><tr><th>{% trans %}Package{% endtrans %}</th><th>{% trans %}From{% endtrans %}</th><th>{% trans %}To{% endtrans %}</th></tr></thead>
   <tbody>
@@ -120,6 +121,10 @@
 {% if m.held %}<p>{% trans names=m.held | join(", ") %}Held back by you (<code>apt-mark hold</code>): {{ names }}{% endtrans %}</p>{% endif %}
 {% if m.kept_back %}<p>{% trans names=m.kept_back | join(", ") %}Kept back (apt would have to remove something to touch them): {{ names }}{% endtrans %}</p>{% endif %}
 {% if m.refresh_ok == false %}<p class="error">{% trans why=m.refresh_error or "apt-get update failed" %}The package lists could not be refreshed: {{ why }}{% endtrans %}</p>{% endif %}
+{% if m.failed_packages %}<p class="error">{% trans names=m.failed_packages | join(", ") %}dpkg could not finish: {{ names }}. Every update run fails until it is finished: run <code>sudo dpkg --configure -a</code> on the box.{% endtrans %}</p>{% endif %}
+{% if m.not_fetched %}<p class="error">{% trans names=m.not_fetched | join(", ") %}Not downloaded: {{ names }}. The other packages were upgraded; the next run tries again.{% endtrans %}</p>{% endif %}
+{% if m.restarted %}<p>{% trans names=m.restarted | join(", ") %}Add-on services started again or restarted by the run: {{ names }}{% endtrans %}</p>{% endif %}
+{% if m.config_rewritten %}<p>{% trans notes=m.config_rewritten.notes | join("; ") %}The configuration was rewritten in its plain form: {{ notes }}{% endtrans %}{% if m.config_rewritten.history %}{% trans name=m.config_rewritten.history %}; the file as it was is in the history as <code>{{ name }}</code>{% endtrans %}{% endif %}</p>{% endif %}
 {% if m.error %}<p class="error">{{ m.error }}</p>{% endif %}
 {% else %}
 <p class="muted">{% trans %}No manual upgrade has run from this console yet.{% endtrans %}</p>
@@ -149,7 +154,7 @@
 {% else %}
 <form method="post" action="/updates/reboot" class="inline">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button{% if busy.busy %} disabled title="{{ busy.reasons | join('; ') }}"{% endif %}>{% trans %}Reboot…{% endtrans %}</button>
+  <button{% if busy.busy %} disabled title="{{ busy.reasons | map('reason') | join('; ') }}"{% endif %}>{% trans %}Reboot…{% endtrans %}</button>
 </form>
 {% endif %}
 {% endif %}
@@ -166,7 +171,7 @@
 {% else %}
 <form method="post" action="/updates/poweroff" class="inline">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button{% if busy.busy %} disabled title="{{ busy.reasons | join('; ') }}"{% endif %}>{% trans %}Shut down…{% endtrans %}</button>
+  <button{% if busy.busy %} disabled title="{{ busy.reasons | map('reason') | join('; ') }}"{% endif %}>{% trans %}Shut down…{% endtrans %}</button>
 </form>
 {% endif %}
 {% endif %}

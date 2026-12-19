@@ -81,7 +81,7 @@ def test_the_fallback_rule_still_acts_with_every_report_refused(clock):
     p.on_poll(ch, poll(NOW - 30, "management"), poll(NOW, "management", alerts(spread(SRC, severe=True))))
     assert "defense" in modes(ch)
     [isolate] = ch.told("isolate_device")
-    assert isolate["mac"] == MAC and isolate["minutes"] == 30 and isolate["reason"].endswith(defense.FALLBACK_REASON)
+    assert isolate["mac"] == MAC and isolate["minutes"] == 30 and isolate["reason"].endswith("no model verdict; rule ids.severe+ids.spread")
     assert any("the rule ids.severe+ids.spread acted" in n["title"] for n in urgent(ch))
 
 
@@ -209,3 +209,97 @@ def test_an_isolate_refused_in_monitoring_and_done_under_defense_is_not_suggeste
     assert inc.acted[0]["at"] > NOW                               # the time it was done, not the poll's
     done = [e for e in inc.log if e["what"].startswith(f"isolated {MAC}")]
     assert done and done[0]["at"] == inc.acted[0]["at"]
+
+
+# --- a report the limit holds back never holds back an action or an urgent message ----------------------
+
+def test_with_the_limit_reached_before_a_real_verdict_the_isolation_and_the_urgent_message_go_before_any_report(clock):
+    act = [{"kind": "isolate_device", "target": MAC, "minutes": 30, "reason": "it scans the network"}]
+    p = Pipeline(MS(Scripted({**ANSWER, "mode": "defense", "actions": act})), book=incidents.Book(), save=False)
+    ch = refusing()
+    reports.send(ch, {"kind": "checkup", "severity": "info", "title": "earlier", "body": "b"})   # the hour is spent
+    assert reports.held(NOW)
+    calls_before = len(ch.calls)
+    poller = monitor.Poller()
+    poller.prev = poll(NOW - 30, "monitoring")
+    p.on_poll(ch, poller.prev, poll(NOW, "monitoring", alerts(spread(SRC))))
+    names = ch.names()[calls_before:]
+    assert "isolate_device" in names and "notify" in names
+    assert names.index("isolate_device") < names.index("report") and names.index("notify") < names.index("report")
+    [inc] = p.book.incidents.values()
+    assert inc.acted and p.model_state.model.calls == 1
+
+
+def test_reports_the_limit_refused_wait_and_drain_once_the_hour_allows_and_nothing_loops(clock):
+    ch = refusing()
+    p = Pipeline(MS(Scripted({**ANSWER, "mode": "stay"})), book=incidents.Book(), save=False)
+    poller = monitor.Poller()
+    poller.prev = poll(NOW - 30, "monitoring")
+    p.on_poll(ch, poller.prev, poll(NOW, "monitoring", alerts(spread(SRC))))
+    asked = len(ch.told("report"))
+    assert asked >= 1 and reports.waiting()["urgent"] + reports.waiting()["other"] >= 1
+    for step in range(200):                                            # a long hour of 10-second rounds
+        clock[0] += 10
+        reports.round_end(ch)
+    assert len(ch.told("report")) - asked <= 3                         # the back-off, not a call a round
+    ch.results.pop("report")
+    clock[0] += reports.HOLD_S
+    reports.round_end(ch)
+    reports.round_end(ch)
+    assert reports.waiting() == {"urgent": 0, "other": 0}
+
+
+def test_a_report_that_gives_way_is_named_in_the_next_one_the_firewall_takes(clock):
+    ch = Chan({"report": ToolRefused(REPORT_LIMIT)})
+    reports.send(ch, {"kind": "checkup", "severity": "info", "title": "first", "body": "b"})   # starts the hold
+    for n in range(reports.KEEP + 3):
+        reports.send(ch, {"kind": "incident", "severity": "info", "incident": f"i-{n}", "title": f"Incident i-{n}",
+                          "body": "b"})
+    assert reports.waiting()["other"] == reports.KEEP
+    ch.results.pop("report")
+    clock[0] += reports.HOLD_S
+    reports.round_end(ch)
+    sent = ch.told("report")
+    assert sent[1]["body"].endswith("4 earlier reports did not fit in the firewall's hourly report limit and were "
+                                    "dropped: first; Incident i-0; Incident i-1; Incident i-2.")
+    assert sum("were dropped" in r["body"] for r in sent) == 1         # said once
+    assert reports.waiting() == {"urgent": 0, "other": 0}
+
+
+def test_a_report_that_gives_way_while_the_note_is_in_flight_is_named_in_the_next_note(clock):
+    """Only the reports the sent note named are forgotten once the firewall took it."""
+    ch = Chan({"report": ToolRefused(REPORT_LIMIT)})
+    reports.send(ch, {"kind": "checkup", "severity": "info", "title": "first", "body": "b"})
+    for n in range(reports.KEEP + 3):
+        reports.send(ch, {"kind": "incident", "severity": "info", "incident": f"i-{n}", "title": f"Incident i-{n}",
+                          "body": "b"})
+    ch.results.pop("report")
+    real = ch.call
+
+    def call(tool, args=None):
+        out = real(tool, args)
+        if tool == "report" and not getattr(call, "done", False):
+            call.done = True
+            with reports._S.lock:
+                reports._drop({"title": "gave way meanwhile"})
+        return out
+    ch.call = call
+    clock[0] += reports.HOLD_S
+    reports.round_end(ch)
+    sent = [r["body"] for r in ch.told("report")]
+    assert "dropped: first; Incident i-0" in sent[1]
+    assert sum("gave way meanwhile" in body for body in sent) == 1      # named once, by a later report
+    assert reports._S.lost_count == 0
+
+
+def test_an_urgent_report_that_gives_way_is_named_too(clock):
+    ch = Chan({"report": ToolRefused(REPORT_LIMIT)})
+    for n in range(reports.KEEP + 1):
+        reports.send(ch, {**incident_report("urgent", f"i-{n}"), "title": f"Incident i-{n}"})
+    assert reports.waiting()["urgent"] == reports.KEEP
+    ch.results.pop("report")
+    clock[0] += reports.BACKOFF_MAX_S
+    reports.round_end(ch)
+    reports.round_end(ch)
+    first = ch.told("report")[reports.KEEP + 1]
+    assert "1 earlier report did not fit" in first["body"] and "Incident i-0" in first["body"]

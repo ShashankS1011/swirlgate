@@ -1,0 +1,532 @@
+# The brain: defense, testers and protected hosts
+
+What does the brain do in an attack, what do the fixed rules do without a model, and how do testers and protected hosts change that? The other pages are listed in [the map of the guide](brain.md#the-pages).
+
+## Defense
+
+In `defense` the brain uses the two things you granted it — block an address, isolate a device, each for a
+while — and nothing else. The firewall already refuses everything outside that and everything too much (the
+[limits](brain-permissions.md#the-limits)); the agent's own job is to be sparing, to say what it did at once, and to step back
+when it is over.
+
+<div class="admonition warning" markdown>
+<p class="admonition-title"><strong>It can be wrong</strong></p>
+
+The brain acts on a model's judgement, or in one case on a fixed rule, and either can be wrong: a
+backup job that touches many machines, a scanner you run yourself. **Every action ends by itself**
+(the kernel removes it when its time is up, whatever happens to either box), and you can end one early
+on **Firewall → Actions**. **Fill in `[actions] protected` before you grant `block` or `isolate` to
+defense**: your own admin machine, the NAS, anything that must never be cut off. That list is your
+safety net; the brain cannot get around it. A scanner you run yourself goes in `[actions] testers`
+(see [Testers](#testers-and-attacks-on-protected-hosts)).
+
+</div>
+
+### The rules in short
+
+The sections below give every detail. This is the whole picture in a few lines.
+
+- **Three modes, in order:** `management` < `monitoring` < `defense`. Only defense may block or isolate (with the
+  grants the page proposes). The brain may always lower the mode; it may raise it only as far as `[brain]
+  may_enter` (default `defense`). A person on **Add-ons → Brain** has no limit. An apply that lowers `may_enter`
+  below the running mode lowers the mode at once; actions already running keep their time.
+- **A verdict never lowers a mode a person set.** While the firewall's last mode change is a person's, a model's
+  verdict that asks for a lower mode is not followed. The brain's own quiet steps (20 minutes in defense, 60 in
+  monitoring) still lower any mode. `may_enter` holds back only raises.
+- **The rule for attacks on protected hosts:** an inside host that sends severe IDS alerts at, or scans, a host in
+  `[actions] protected` is isolated for 30 minutes, unless the model calls it a false alarm. Below defense the
+  brain first raises the mode, as far as `may_enter` allows. It acts with or without a model.
+- **The fallback rule:** an inside host with both a severe alert and a spreading pattern (`ids.severe` +
+  `ids.spread`, or `ids.severe` + `zeek.scan`) is handled the same way when the model gave no verdict, or gave one that does nothing about it.
+  With `[brain] fallback = "notify"` both rules only tell you that a person should isolate the host.
+- **Testers and protected hosts:** a host in `[actions] testers` is reported on the Brain page and in the digest,
+  and nothing else: no action, no mode change, no notification. A host in `[actions] protected` is never blocked or
+  isolated; when it is the source of an attack you are told, and its incident raises the mode no higher than
+  `monitoring`. The
+  firewall refuses both kinds of target itself, whatever the brain asks.
+- **"NOT isolated …":** when the brain wanted to isolate a device and could not, the message starts with *NOT
+  isolated &lt;device&gt;: &lt;why&gt; — a person should isolate it*. The reasons: the hourly action limit was reached; the
+  mode is below defense (*the mode is monitoring, where the brain may not act*), which is the case under a lower
+  `may_enter`; the device's MAC is not known (no lease, not in the neighbour table, no answer to the firewall's ARP
+  probe, or the mode cannot read the tables); two devices claim the address (the lease names one MAC, the neighbour
+  table sees another, or sees that one and a second beside it), so the brain isolates neither; `isolate_device` is not granted right now; or the firewall
+  refused it for another reason. At most one such message per device an hour. A block the limit refused says
+  *NOT blocked &lt;address&gt;: … a person should block it*.
+- **Evidence belongs to the device that could have sent it.** When the device that attacked is isolated and
+  another device now answers on its address, the brain does not act on the new device for evidence from before that
+  isolation began (plus 5 seconds). You are told once: *NOT isolated &lt;address&gt;: its evidence is from before
+  &lt;MAC&gt; was isolated by action N; another device (&lt;MAC&gt;) holds the address now and was not isolated — a person
+  should look at it*. Evidence of an attack that the new device sends after that is its own, and it is acted on as
+  any device is. The rule that acts without a verdict needs a severe alert and breadth (a spread of alerts or a scan),
+  so it acts on the new device only when both are newer than that isolation: a severe alert from before it, or
+  breadth from before it, is the isolated device's, and nothing is isolated.
+  The brain tells its model whose the evidence is (`evidence_of` in the first look's packet, a look again, the
+  incident report and the digest): when all of it is the isolated device's, that the device on the address now sent
+  nothing that counted; when part of it is older than the isolation and part newer, which signals are whose (*Part of
+  the evidence (ids.severe) is from &lt;MAC&gt;, isolated by action N …; the rest (ids.spread) came after that*), so a
+  report never gives one device's attack to the other. The newer part is acted on as above; the split is judged by
+  each signal's newest alert.
+- **A device a person isolated is "held".** While an isolation of the MAC behind the device's address runs —
+  yours or the brain's — the brain sends no message about it and makes no attempt; the incident's report says it is
+  held, and until when. When the isolation ends (by itself or by your release), only evidence newer than that end
+  acts or is told; what came before never does. **A block is not a hold:** a blocked address still reaches the
+  devices on its own network, so the rules act as for a free device and the message says the address is blocked.
+- **Retries:** the brain may start at most `[brain] actions_per_hour` actions in any rolling hour (default 20,
+  1–200). An action refused for the limit is tried again when the firewall says the limit frees, at most 3 times an
+  hour for the same device, and only while the attack goes on; a verdict's retry is dropped 15 minutes after its
+  refusal or when a newer look replaces it.
+
+### What the brain does in an attack, in order
+
+1. **A signal, an incident, a verdict.** As in [Monitoring](brain-monitoring.md#monitoring): rules notice, the model is asked.
+    A `real` verdict that asks for defense raises the mode (up to `may_enter`). When it is also `urgent` and
+    proposes an action, the mode is raised **before** its actions are checked, so they are carried out at once
+    under defense (step 3); the verdict's message says *Mode changed: monitoring -> defense.* and *Done: …*.
+2. **A second look under defense.** When the mode turns to defense, every open incident of score 5 or more
+   is triaged once more, now with the tools of defense (and the host's lease row, if you granted `devices`),
+   unless it was already looked at in defense and its score has not grown since (defense entered again later,
+   or the agent restarted). An incident whose verdict proposed an action that the mode held back (*the mode is
+   monitoring*) is looked at again too, whatever its score, so that action is not lost when defense comes later.
+
+    **Except after a person's decision:** when a person lowered the mode by hand to `management` or
+   `monitoring` after an incident's newest evidence, defense entered later — for a new attacker, say — does not take
+   that incident up again and does not carry out what it held back for it; the owner gets one warn, *Incident …: not
+   carried out in defense: isolate_device …*, saying why and that a person can still do it on the Actions page
+   (whatever it was told before: *NOT isolated …* for any reason, or a verdict's action held by the mode; not
+   for a device a running action already holds, such as your own isolation of it).
+
+    New
+   evidence from that host, at or after the person's change (compared by the second, as for
+   [old evidence](brain-monitoring.md#incidents-and-verdicts)), is a new case and is acted on as usual. The hold covers **every** later
+   action on that old evidence, not only the second look: a first verdict that comes late (the hourly triage limit),
+   a retry, a rule. And new evidence lifts it **at once**, also while the model is answering another
+   incident: the rules may act again and the model looks again.
+
+    Its warn says what is true: *not carried out in defense* only for the
+   second look of entering defense (a late verdict's says *not carried out*), and when the evidence has no time the
+   brain can compare (an older firewall), it says so instead of calling it older. With no such change since the
+   evidence (or when the person set `defense` themselves) defense carries out what it owed, as before.
+
+    A verdict that raises defense and proposed nothing to do holds its *NOT isolated …* message to the end of the
+   round: when the second look of entering defense isolates that device, only its *Done: …* goes.
+
+    When the verdict that raised the mode left its own action undone (a target the agent could not tie to the
+   incident's device before it had the tools of defense), that incident's second look runs at once, and the two
+   looks send **one** message, the second's, beginning with *Mode changed: …*. When the second look gives
+   no verdict, the first one's message goes as it was.
+
+    A limit: in `management` the model sees no MACs (the leases are not granted), so it can name no device to
+   isolate. An incident of failed logins alone (score 3, under the second look's 5) is raised to defense by its
+   verdict but not isolated: the message asks a person to isolate the device. Alerts (score 5 or more) get the
+   second look in defense, with the lease, and are isolated.
+
+    A rule's action that the firewall refused for a passing reason and that is tried again later (step 4) is held the
+   same way, and so is the defense clock (step 5): every action, every raise of the mode, every
+   message and every renewal asks, at the moment it happens, what may be done for that incident (a tester's, a
+   protected source's, one a person's decision holds, one whose evidence is older than a mode change, a device a
+   person released), so no path decides on its own.
+
+    A restart of the agent in defense is not a new defense (see [What the agent does](brain-running.md#what-the-agent-does)).
+   Defense a person ended counts as ended: when the firewall says the mode is below defense, the brain closes its
+   own defense there (the end reports go out), so raising it again later is a new defense with its second look.
+   Polling follows the mode (`poll_defense`, 10 seconds by default).
+
+3. **Acting.** The proposed actions of a verdict are carried out only when **all** of this holds: the mode is
+   defense; the verdict is `real`; the severity is `urgent`; the tool is granted right now. Then, per action:
+    - at most **3** for one verdict;
+    - **5 to 240 minutes** (30 when the model gives none, or your `max_action_minutes` when that is lower), and
+      never above your `max_action_minutes` (a longer one is refused and asked again at the ceiling);
+    - not a target a running action already covers;
+    - **one action per device**: a `block_ip` of the address of a device that the same verdict, or a running action,
+      isolates is dropped (*its device … is isolated*): isolation by MAC already covers every address the device
+      has, and a block of its DHCP address would outlive the lease and hit the next device that gets it. The same holds
+      for a block of the incident's own host address while an isolation this incident started still runs, whether or
+      not a lease or the neighbour table ties the address to the MAC;
+    - an `isolate_device` target must be a MAC the incident saw (in its signals or in the host's lease), or
+      the MAC the firewall's neighbour table gives for the incident's host (with `devices` granted: a device
+      with a static address has no lease); a `block_ip` target must be an address the incident named. The model cannot name a device or an address
+      that the incident never mentioned. A model that could only read the incident's host as an address (it was
+      triaged in a mode without `devices`) may name that address as the `isolate_device` target: the agent
+      isolates the one MAC the lease or the neighbour table ties to it;
+    - **when nobody knows the MAC.** A device with a static address that talks only to other inside hosts never
+      makes the firewall look it up, and isolating a device deletes its neighbour entries (so a released device
+      is unknown again until it talks to the box). The firewall's `neighbours`, asked for one inside
+      address it does not hold, sends one probe (an ARP request, or an IPv6 neighbour solicitation, by a datagram
+      the kernel must resolve first) on the network of that address and reads its table again for up to 1.5 s
+      (`probed: true` in the answer). At most one probe per address a minute and ten a minute in all, never to
+      an uplink or a routed address.
+
+      A device that still does not answer (switched off, already isolated: its
+      ARP is dropped, or one that ignores ARP) is not isolated, and the message says so first: *NOT isolated
+      192.0.2.217: the rule could not act: its MAC is not known (no lease, not in the neighbour table, and it did
+      not answer the firewall's ARP probe …)*; the firewall's line under it says the same. Find it by its address.
+
+      Suricata can also write each alert's MACs into eve.json (`ethernet: yes`); swirlgate does not use that:
+      the probe asks the device itself, and a frame's source MAC is no more trustworthy than an ARP answer.
+
+    Each action's reason starts with the incident's id, so the Actions page and the audit trail tie it to the
+    report. The firewall sends the urgent message about each action itself, with that reason. Whatever does
+    not pass is listed in the report under *Suggested, not done*, with the reason; when a later look carries it
+    out (the first verdict came in monitoring, the second look under defense acted), the end report lists it
+    under *Done* only, at the time it was done.
+
+4. **Refusals.** The firewall may still refuse (protected, the hourly limit, the lifetime, the cut-off). A
+   refusal goes into the report and, when a person can act on it, into an urgent *NOT isolated …* message. A
+   lifetime refusal is asked once more at the ceiling. Past the hourly limit the brain still asks (the firewall
+   refuses before its root helper is involved, and that refusal is what names each device to you).
+   A refusal because the target is on your protected list (or is a declared tester) is the list doing its work,
+   not a fault, and it is told that way: the message opens *NOT isolated &lt;device&gt;: it is on your protected list
+   (`[actions] protected`), so the firewall refused it*, says nothing is done against it and asks nothing of you,
+   like every other action that was not done. It says that only when the device is not the one the evidence is
+   about. When a real verdict, or a rule's attack signals, are about the protected device itself (it is the incident's
+   own host), the message says so instead: *… so the firewall refused it on purpose (the list is working as set) — but
+   the evidence points at this protected device itself, and looking at it is up to you: the brain will not touch it*.
+   The brain does not touch a protected device, and a device you protected may be the one that is compromised, so
+   looking at it is yours. The same message goes out when the brain already knew the list and spared the device itself
+   (*so the brain left it alone on purpose*). A declared tester keeps the calm words: its traffic is expected. When only a change that
+   is still on trial protects the target, the message says the protection is in a change that is applied but not
+   confirmed yet and ends if that change is rolled back (an agent older than that wording, or a firewall that does
+   not add the note, gives the plain text).
+
+    An action of a
+   rule or of a verdict refused for a
+   reason that passes (the hourly limit, the cut-off) is tried again once it has passed, at the time the firewall
+   names (journal `rule_retry_set due_in=…`), when its incident had new evidence in the 20
+   minutes before the refusal (up to 3 times an hour, counted across restarts: the agent keeps its retries
+   with the incident book, so one that came due while the agent was down runs at its first round); its messages
+   say *the rule could not act: …*.
+
+    A retry that is due when the mode no longer grants the tool (defense was left
+   meanwhile, by quiet or by a person), when the target is already held by a running action, or when its incident
+   has closed (also while the agent was down), is dropped; each drop is one journal line `rule_retry_dropped` with the
+   reason (`quiet`, `not_listed`, `closed`, `running`). One due while a later limit refusal still stops the brain's
+   actions waits for the time that refusal named.
+
+    An incident keeps one retry: a rule's
+   retry wins it over a verdict's, an isolate over a block, and a refusal that replaces another target's retry says so (`replaced`); at most 3
+   retries an hour per incident and target while the slot holds it.
+
+    A verdict's retry belongs to that verdict: a newer look at the incident
+   supersedes it (no journal line; if the new verdict asks for the same action and it is refused again, a new retry is
+   made, its tries counted on, at most 3 an hour for the same device), and one whose refusal is more than 15 minutes
+   old when it comes due is dropped (`stale`): a verdict is never carried out long after it was given.
+
+    The count runs
+   for an hour from its first refusal, the firewall's own window: once its 3 retries are used, the next attempt is
+   when that hour is over (or at the firewall's time, if later), only if the device sent new evidence after the last
+   refusal, and the count starts again; so an attack that goes on through hours of a full limit is isolated in the
+   round the limit frees.
+
+    A rule that could not act for a
+   reason that has passed looks again once on newer evidence; when that look ends without the rule acting (the model
+   calls it a false alarm, the protected host is off the list), it waits for evidence newer than that look. A retry whose
+   due time lies more than an hour ahead (the brain's own clock jumped back) is dropped (`clock`). A rule's retry is
+   not the model's to undo. Any other refusal is not retried.
+
+    **A link that drops while a verdict or a rule is carried out.** The firewall can go out of reach after the model
+   has answered, or after a rule has started, before everything it asked for was done or said (an apply that restarts
+   the console, a cable). The brain keeps what was owed in the incident book (it survives a restart) and, once the
+   link is back, carries it out from that record: the verdict's actions that did not reach the firewall are
+   started, its message is sent, and the model is not asked again about the same evidence. An action that did
+   reach the firewall although its answer was lost is found in the firewall's list of running actions, by the
+   incident's id in its reason, recorded as done and not started a second time. A rule that had done nothing yet
+   acts as it would have; one that had acted says so in one message of fixed words. Every message the firewall
+   took before the drop is remembered with the record, so the owner gets each message once: a rule's message that
+   went is not sent again, and the notice that no model looked, which would have followed it, is sent if it did not
+   go. A look cut short after a rule acted goes on to the model, as it would have. What is owed is carried out
+   at most 15 minutes after the verdict or the rule's look, counted from the moment the model gave it: nothing that
+   happens while the link is down moves that time. When the link was down longer, or the incident ended
+   meanwhile, and the verdict asked for something to be done, nothing is done and the owner gets the *NOT
+   isolated …* message with the reason (*the link to the firewall dropped …*), once; a verdict that asked for
+   nothing is sent as it is. The model is not asked again about that evidence, and a look that cannot read the
+   firewall (no tool list, no lease, no neighbour table) never replaces what is owed. A read that fails because the link
+   is down is never taken for an answer: an empty tool list from a firewall that answered means *not granted*, but no tool
+   list at all is not that, and neither is a missing list of running actions "nothing runs", a missing mode "not
+   defense" or a missing neighbour table "no device on the address". The look, the retry or the check that needed the
+   read stays for the next round (a retry due while the link is down is kept, a held device is not told as *NOT
+   isolated*, an action that reached the firewall is adopted when the list can be read). The second look that a verdict
+   owes when it raised defense and one of its actions was left undone does not start while the link is down: the verdict stays
+   owed as a whole, and once the link is back it is carried out from the record (the second look follows only if
+   that leaves an action undone for a reason of its own). The same holds when another device took the incident's address while the link was down: the
+   evidence is the first device's, so nothing is done against the new one (for a rule that had not yet isolated, too) and the message names both. A person's mode
+   change made meanwhile holds it as it holds any verdict (one warn). While its verdict is owed an incident takes no
+   repeats of the same evidence. Journal lines: `owed_action_adopted`, `owed_rule_told`, `owed_verdict_lapsed`,
+   `owed_rule_lapsed`, `notify_already_sent`.
+
+    A verdict that wanted a device isolated and did nothing because `isolate_device` was not granted, the device's
+   MAC was not known, or the firewall refused for another reason, gets one new look when the incident has newer
+   evidence and the reason is gone (granted, the MAC known, an hour later): journal `verdict_retry`; one that fails
+   again for the same reason sends no second message (`verdict_still_not_done`).
+
+5. **Staying.** While an incident of score 5 or more has had a new signal in the last 20 minutes (new evidence,
+   see [The signals](brain-monitoring.md#the-signals): a scan that stopped is not one, though it stays in the window for ten
+   minutes), the brain renews defense every 15 minutes (reason *incident &lt;id&gt; still active*). Not for a
+   tester's incident, a protected source's (defense could do nothing against it) or one whose evidence a person's (or
+   the firewall's) mode change already decided about: those neither renew defense nor keep it from ending. The
+   hour-long quiet clock of `monitoring` likewise does not count a tester's incident or one a person's decision holds. Before each renewal it asks the
+   firewall for the mode: if you lowered it in the meantime, it does not raise it again.
+6. **Leaving.** 20 minutes without one, it sets `monitoring` (reason *quiet for 20 minutes*): 20 minutes after
+   the attack's last new evidence, not after its window emptied. If it stops
+   renewing for any reason, the firewall's own clock ends defense after `defense_minutes`. **Leaving defense
+   releases nothing**: running actions end on their own time. The brain ends one early only when a later look
+   at the same incident says `false_alarm`, and only an action the model started.
+7. **The report.** When defense is left, or an incident has had no new signal for an hour, the incident gets
+   one final report on **Add-ons → Brain**: a title, a timeline, what was done, what is still open, what a
+   person should do, and the suggestions that were not taken. The model writes it (20 calls and 5 minutes in all,
+   no tool that acts; one model call that does not answer is given up after 3 minutes, and the record's report
+   stands in); without a model the same sections are filled from the brain's record, without prose.
+
+    The reports are written beside the watching, never in its way: an attack while they are written is seen as
+   at any other time. When many incidents end together, the model writes the reports of **three** (those
+   that acted first, then the highest scores) and the others come from the record at once; a report that
+   waited 15 minutes for its turn comes from the record too. Its times are local (the brain's clock, as in the
+   digest), never UTC.
+
+    Each incident gets its report once: one written just before the agent restarts is not
+   written again, and the ones a restart cut off go out at the agent's first round, as soon as the firewall says
+   defense is over (not an hour later). The brain takes defense for over only on the firewall's word: right after
+   its own raise the last heartbeat may still say the mode before it, so it asks the firewall; when the firewall
+   cannot answer just then, defense goes on for the brain and nothing is reported until it can.
+
+### When the model does not answer
+
+There are two cases in which a rule acts without a model, when the model gave no verdict (none set, the
+endpoint is down or refuses, the task failed or ran out of time, or the hourly triage limit was reached):
+
+- **the fallback rule**, for an incident that has `ids.severe` **and** either `ids.spread` or `zeek.scan` for the
+  same inside host — a severe alert and a host spreading towards others, or scanning them (below). A scan alone
+  never makes it act. Its name in the messages and records says what it acted on: *ids.severe+ids.spread*,
+  *ids.severe+zeek.scan*, or *ids.severe+ids.spread+zeek.scan* when the incident holds both;
+- **the rule for attacks on protected hosts**, for an inside host that sent severe alerts at, or scanned, a
+  host in `[actions] protected` (see [Testers and attacks on protected hosts](#testers-and-attacks-on-protected-hosts)).
+  Without a verdict it does what it does with one, its reasons ending *; no model verdict*. One incident takes
+  one of the two, never both: the fallback when it has both signals, else this rule; and once one has acted,
+  the other does not follow when more signals arrive.
+
+What happens is `[brain] fallback`, for both rules:
+
+```toml
+[brain]
+fallback = "act"          # act (the default) | notify
+```
+
+- **`act`**: if the mode is below defense, the brain sets defense, reason *no model verdict; rule
+  ids.severe+&lt;the signals&gt;* (for example *ids.severe+zeek.scan*) (if `may_enter` is below defense, it stops there). Then, if
+  `isolate_device` is granted and the host's MAC is known (from the incident, its lease or the neighbour table), it isolates that
+  host for **30 minutes** with the same reason. At most once per incident, and the same limits apply as to any
+  action (the protected list, the hourly rate). A model that answers later does not repeat it and does not
+  undo it.
+
+    "Once" counts an attempt whose effect is in force (an isolation started, the device already isolated, a
+  refusal that is final such as a declared tester); an attempt that something passing stopped (`may_enter` below
+  defense, `isolate_device` not granted, the MAC not known, a person's release, another refusal of the raise) acts
+  again when the incident has evidence newer than that attempt and the reason is gone (another refusal: an hour on),
+  with no second message for the same reason.
+
+- **`notify`**: no mode change beyond monitoring's usual one, no action: an urgent notification that *a
+  person should isolate &lt;host&gt;* on the Actions page, with the host's address and, when its lease or the
+  neighbour table knows it, its MAC (isolation is by MAC).
+
+Either way, one urgent notification says which rule it was (*the rule ids.severe+ids.spread acted on
+&lt;host&gt;*, or *ids.severe+zeek.scan* for a scan, *the protected-host rule isolated &lt;MAC&gt; (address &lt;host&gt;)* (or *the rule for attacks on protected hosts acted on &lt;host&gt;* when it could not), or, with `notify`, *rule
+ids.severe+ids.spread, no model verdict: a person should isolate &lt;host&gt;* and *protected-host rule, no
+model verdict: …*), what it did, that no model looked at it, and why: *no model
+is set*, *the model did not answer* (its last probe failed, or it could not be reached), *the model refused*
+(an HTTP error, such as a gateway with nothing loaded answering 503), *the model ran out of time*, or *the
+model gave no usable answer*. A declared tester, or a protected host as the source, never takes either rule.
+
+Both settings name the signals the rule acted on, in the same words: the message ends *A severe alert and a scan
+came from it (ids.severe, zeek.scan)*, or *a spreading pattern* for `ids.spread`, or *a severe alert, a spreading
+pattern and a scan* when the incident holds all three. A message never claims a spread that did not happen.
+
+**A protected host as the source** (an address or MAC in `[actions] protected` that itself sends the attack): nothing
+is ever done against it — no rule acts, a verdict's isolate or block is refused — and **defense is never raised on
+its account** (nothing could be done there against it), nor renewed or kept from ending; a
+verdict may raise `monitoring` for a closer look. Unlike a
+tester's, its incident is told as usual, without a *NOT isolated … a person should* line. The firewall marks such a
+source in its answers, so a host protected only by its MAC is known in every mode.
+
+**One message per look.** When a rule acted for an incident before or while the model answered, the rule's urgent is
+the message; the verdict that follows adds its words to the incident's report, not a second urgent (unless it did
+something of its own, or something is left for a person).
+
+**A model that is more lenient than no model.** The fallback rule is also the brain's insurance when there
+is a verdict: one inside host with `ids.severe` and `ids.spread` is a real, urgent incident whose answer is the
+30-minute isolation, and the model is told so (a name, a banner or "none of the targets is protected" is no
+reason to hold back). If it still says `real` or `unclear` without an action the brain would carry out, the
+fallback rule acts as it would without a model, under the same `[brain] fallback`, reason *rule
+ids.severe+ids.spread; the verdict took no action* (the name follows the signals, as above), and the notification says *The rule acted; the model said
+…*. A `false_alarm` from the model is respected; testers, protected hosts and the limits hold as everywhere.
+
+### Testers and attacks on protected hosts
+
+Whether a test of your network is authorised is something you tell the brain; it never guesses it. A
+host's name, a banner, a user agent, a DNS name or a line in the audit trail is a claim anyone can make
+(a machine can call itself *authorised-scanner*), so the model is told to judge what a host does, not
+what it is called. Two lists on **Firewall → Actions**, both configuration (staged, then applied):
+
+```toml
+[actions]
+protected = ["192.0.2.10", "02:00:00:00:00:01"]   # never blocked or isolated
+testers = ["192.0.2.50"]                           # allowed to test: reported, never acted on
+```
+
+- **`testers`**: addresses, MAC addresses or prefixes of at most /24 (IPv6: /120) — hosts, not a network.
+  Their alerts are still collected, triaged and reported, but the brain never blocks or isolates them: not on
+  the model's word, not by the fallback rule, not by the rule below.
+
+    A tester's incident also
+  **never changes the mode**: not the closer look without a verdict (score 5 or more raised `management` to
+  `monitoring`), not a verdict that asks for `monitoring` or `defense` (its report says *Mode: wanted …, not
+  changed: … is a declared tester*), not the rule for protected hosts (it never acts for a tester, also when the
+  tester scans a protected host); it does not renew a defense or keep one from ending, and it does not hold the
+  hour-long quiet clock of `monitoring`. So you can scan your own network from a tester without the box going into
+  `monitoring` or `defense` each time.
+
+    It also sends **no notification** (at any severity, also when it scanned
+  a protected host): its incidents and their reports are on the Brain page, and the daily digest says in one line
+  which tester had how many incidents (the catch-up after an offline break does not count its activity as news).
+
+    Another host is not affected: an attacker that acts at the same time as your test, or one that attacks the
+  tester, is handled and told as usual. A tester listed by MAC is matched where that MAC is
+now (its lease, a `[[host]]` reservation, the neighbour table), so a device that clones it is a tester too: list a
+tester by MAC only on a network you trust.
+
+    You can remove a tester as soon as the test is over, even while its
+incident is still open: the evidence from while it was a tester stays a tester's (no rule acts on it later); only
+what the host does after the agent saw the change counts. And what it does after that is acted on at once, as for any host: a new attack
+inside the incident that is still open is looked at again right away. The same holds for a host taken off `[actions] protected`.
+
+    A tester or a protected
+host listed **by MAC** is recognised in every mode, `management` too (where the brain cannot read the leases): the
+firewall marks such a source in its answers, and every rule checks that mark before it raises
+the mode or acts. If the brain still could not tell (a firewall without the mark) and a rule raised defense, the
+firewall's refusal of the isolate (*a declared tester* / *protected*) puts the mode straight back, with no message
+for a tester (journal `rule_raise_put_back`), and the brain keeps what the firewall said for that incident.
+
+    The brain does the same when its own check holds the isolate (it read the lease in defense and
+found the tester or protected host there, so the firewall is never asked): the mode is put back, and no urgent goes
+out for a tester (journal `spared_by_agent`). Failed SSH logins are marked too: the firewall marks a
+`login.fail` row of a declared tester or protected host in its `events` answer, so a tester listed by MAC that fails
+logins in `management` raises nothing at all.
+
+    A tester you **add** takes effect for everything about the host — no
+raise, no action, no message — including the evidence from before you added it (unlike a removal, above), from the
+moment the agent learns the change: at its next heartbeat after **Changes → Apply** (the heartbeat carries the
+configuration's stamp; up to one heartbeat, about 15 seconds). The same holds for a host added to `[actions]
+protected` as a source: nothing is done against it and it never raises defense, but it is told as any incident is (a
+warn) and may raise `monitoring`.
+
+    When a protected source sends **severe IDS alerts** at another protected host,
+or the model calls such an attack `real` with a severity of warn or more, you get one **urgent** per incident instead: it is on the protected list, so the brain will not act against it, and a person should
+look at that device.
+
+    A scan alone, or the model's `unclear` / `info`, keeps the model's own severity (a warn at most),
+with the same sentence; the title shows the severity actually sent. Each new incident brings its own urgent: an
+attacker that pauses for 15 quiet minutes and starts again is a new incident, so a pulsing protected source can send
+one urgent per burst.
+
+    A monitoring box that probes protected hosts on purpose (uptime checks) is better declared a
+tester. A target taken off the list since the alert is named *protected when it was attacked*.
+
+    And whatever raised defense for such a host — a verdict that proposed no
+action, the rule for attacks on protected hosts, the fallback rule — the brain reads the host's lease as soon as the
+raise is in (defense grants it) and puts the raise back when it finds a tester or a protected host there (nothing is done, a tester gets no message, a protected source is told as above — a warn, or the one urgent when
+it attacks a protected host — and gets `monitoring`).
+
+    The
+raise goes back to the mode it came from as the firewall records it (never below a mode a person set in
+the meantime). The message says what really happened (the same words when the firewall, not the brain, found the
+tester or protected host): *put back to …*; *defense stays, another incident needs it* (another
+attack holds defense); *&lt;mode&gt; stays, a person set it* (you set that mode meanwhile; the line names the mode that really runs); or *it could not be put back* (the
+firewall refused the lowering or did not answer): then defense stays until you set the mode on **Add-ons → Brain** or
+20 quiet minutes end it, and a protected source's message keeps its severity.
+
+    Upgrade
+the firewall together with the agent: with an older firewall (failed logins unmarked), or for evidence the
+firewall does not mark (a CrowdSec ban together with a DNS burst, failed logins first read before you declared the
+tester), a tester declared by MAC while the brain cannot read the leases (`management`) can still cause ONE raise of
+the mode, put back within the round; the firewall's own "The brain is in defense mode" message has gone out by then.
+
+    And a tester (or protected host) the agent learns of only
+AFTER the brain raised the mode and acted on its evidence: what was done stays (the action runs until it ends, or
+until you release it on **Firewall → Actions**), and the mode stays raised until the usual quiet lowers it; the
+brain does nothing further against the host.
+
+- **An attack on a protected host.** When an inside host sends exploit or scan signatures (`ids.severe`) at a
+  host in `[actions] protected`, or scans one (`zeek.scan`), that is a real, urgent incident, and the answer is the reversible
+  **30-minute isolation** of the attacking host. The model is told so. If it still says `real` or `unclear`
+  without an action the brain would carry out, a rule acts for it: the brain raises the mode to defense (up
+  to `may_enter`; if that is below defense, you get an urgent notification that a person should isolate the
+  host, and nothing else happens until `may_enter` is raised and the host sends newer evidence (from a firewall that does not say its limit, the brain finds out by asking again, at most every ten minutes): see [Who changes
+  the mode](brain-permissions.md#who-changes-the-mode)), then isolates the host for 30 minutes, reason *rule: severe IDS alerts at
+  a protected host* (for a scan: *rule: an inside scan of a protected host*; its MAC comes from its lease or, for a static address, the neighbour table). The notification and the incident's reports say *the rule for attacks on protected
+  hosts acted; the model said …*.
+
+    A `false_alarm` from the model is respected. The rule never acts against a
+  declared tester or a protected host, and the limits of every action still hold. Like the fallback rule's,
+  its action is not ended early by a later `false_alarm`: release it on **Firewall → Actions** if it was one.
+
+    In a mode whose groups hold no `isolate` (`management`, and `monitoring` as the page proposes it) no verdict can
+  isolate, so the rule does not wait for one: it acts as soon as the incident opens, before the model is asked
+  (its message says *the mode is management, where a model verdict cannot isolate*), and the model's verdict
+  follows.
+
+    A protected host that joins an incident after its first look (a sweep that reaches it last, or
+  severe alerts that turn to it) makes the rule act at the next round, as on a first look, also when a sweep of more than a thousand hosts reached it last.
+
+    When a poll round has several incidents, the rule runs for all of them before the round's first model
+  call, so a new attack's rule never waits behind the triage of an older incident. Where `isolate` is granted the model has its 45 seconds first (see
+  [Incidents and verdicts](brain-monitoring.md#incidents-and-verdicts)).
+
+    A host protected **by its MAC** counts in every mode: the firewall itself tells the brain which attacked
+  addresses are protected hosts now (from the lease, a `[[host]]` reservation, or the neighbour table for a static
+  address; a device whose lease moved is protected at its new address), without handing over the MAC. An older
+  agent matched a MAC entry through the leases, which a mode without `devices` cannot read, so with the
+  guide's grants the rule never fired for such a host; an older firewall still behaves that way with a newer agent.
+
+- **Without a model** the same rule holds: when the model gave no verdict for such an incident (none set,
+  down, refusing, hung, or the hourly triage limit), the brain raises the mode to defense and isolates the host
+  for 30 minutes, reason *rule: severe IDS alerts at a protected host; no model verdict* (or *rule: an inside
+  scan of a protected host; no model verdict*), with the same exceptions and limits, at most once per
+  incident. With `[brain] fallback = "notify"` it only sends the urgent *a person should isolate &lt;host&gt;*.
+  A model that answers later does not repeat it and does not undo it, and a verdict for the same incident does
+  not take the rule a second time.
+
+The brain reads both lists from the firewall with its model settings (`brain_config`), about every ten
+minutes and within a heartbeat (about 15 seconds) of every apply, and with them its own host (its address and the MACs the firewall holds for it).
+
+The two lists also
+hold at the firewall itself, before the brain has read them: it refuses the brain's `block_ip`
+or `isolate_device` against a protected host (rule `protected`: the protected address or MAC itself, and the other
+half of the same device through the leases, the `[[host]]` entries and the neighbour table; a MAC whose address
+the firewall cannot find at all is refused while the list holds an address, see
+[Timed actions](firewall.md#timed-actions)) and against a declared tester (rule `tester`: the
+address, the MAC, or through its lease the other half of the same device). The protected list is read from the
+confirmed configuration **and** from a change that is applied and waits for its confirmation: a host you
+protect is safe from the apply on, and a host you take off the list stays protected until you confirm. If the
+change is rolled back, the protection that was only on trial ends with it. The tester list is read from the
+confirmed configuration, so a tester holds from the confirm.
+
+**Alerts from the brain's own address.** The brain itself sends no exploit traffic and scans nothing. When
+the brain's own address is the source of a spreading pattern or a scan (`ids.spread`, `zeek.scan`), or the only
+source of severe IDS alerts (`ids.severe` at named targets), the likeliest reading is another device
+impersonating the brain (it has taken over the brain's address on the same network) or forging its address, to
+make it act against itself.
+
+The brain asks no model, acts on nothing and changes no mode: you get one urgent
+notification and one report per incident, *the brain's own address is the source: impersonated or framed? a
+person should look*, naming the MAC the firewall's neighbour table holds for that address when it is not the
+brain's network card (if you do not know that device, isolate it on **Firewall → Actions**). The brain asks the
+firewall for that MAC with its own `brain_host` tool, so the message names it whatever the mode's groups are
+(`devices` is not needed) and also when the brain got its address from the firewall's DHCP (the lease names the
+brain's own card; the neighbour table, who answers now).
+
+A notification that
+names such a MAC goes in the budget for hosts a person should isolate (see
+[What it says back](brain-messages.md#what-it-says-back)), so the 20 a noisy hour fills cannot swallow it; without one (a forged source only) it is an ordinary one. `swirlgate
+doctor` on the firewall warns as well when the address answers from another MAC.
+
+Other signals for its address
+(a DNS burst, or alerts where the brain may be the one answered, such as `ids.many`) are triaged as usual, and the
+model is told that this host is the brain itself.

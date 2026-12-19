@@ -322,6 +322,20 @@ def test_start_upgrade_uses_a_transient_unit_and_answers_at_once():
                     "/usr/lib/swirlgate/upgrade"]
 
 
+def test_the_run_unit_treats_no_signal_as_success_and_is_unloaded_when_it_ends():
+    """`systemctl show -p Result swirlgate-upgrade` says `success` after a killed run only because the unit is gone:
+    --collect unloads it even when it failed, and systemd answers `success` for a unit it no longer has. The unit
+    sets nothing that turns a signal into success (no SuccessExitStatus, no KillMode=none, no RemainAfterExit),
+    and keeps --collect: without it a failed run leaves the name loaded and the next systemd-run is refused."""
+    run = Runner()
+    updates.start_upgrade(run, Path("/"))
+    argv = [c for c in run.calls if c[0] == "systemd-run"][0]
+    props = [a for a in argv if a.startswith("--property=")]
+    assert props == ["--property=Type=oneshot", "--property=TimeoutStartSec=3600"] and "--collect" in argv
+    script = (Path(__file__).resolve().parent.parent / "packaging/lib/upgrade").read_text()
+    assert "SuccessExitStatus" not in script
+
+
 def test_start_upgrade_reports_systemd_run_failing():
     class Bad(Runner):
         def __call__(self, argv):
@@ -338,12 +352,13 @@ SCRIPT = Path(__file__).resolve().parents[1] / "packaging" / "lib" / "upgrade"
 
 
 def run_script(tmp_path, apt_body="", hooks=None, reboot=False, before="", after=None, held="", dpkg_fail=False,
-               env_extra=None):
+               env_extra=None, units=None, dpkg_body=""):
     """Run the upgrade script against a fake apt and a fake hook tree in tmp_path.
 
     `before` / `after` are what the fake dpkg-query lists ("name version" lines) on its first and on its later
     calls (the script asks before the upgrade and again when it finishes; `dpkg_fail`: it exits 1 instead); `held` is
-    the fake `apt-mark showhold`. The fakes log their arguments and LC_ALL to `tmp_path/calls.log`."""
+    the fake `apt-mark showhold`; `units` is the body of the fake helper for the add-ons' services (it is called
+    with `active` before the run and `settle <file>` after it; the default does nothing). The fakes log their arguments and LC_ALL to `tmp_path/calls.log`."""
     state = tmp_path / "state"
     hooks_dir = tmp_path / "hooks"
     for name, body in (hooks or {}).items():
@@ -367,10 +382,16 @@ def run_script(tmp_path, apt_body="", hooks=None, reboot=False, before="", after
     fake_mark = tmp_path / "apt-mark"
     fake_mark.write_text(f"#!/bin/sh\necho \"apt-mark LC_ALL=$LC_ALL $*\" >> {tmp_path}/calls.log\nprintf '%s' '{held}'\n")
     fake_mark.chmod(0o755)
-    env = {"PATH": "/usr/bin:/bin",
+    fake_dpkg_tool = tmp_path / "dpkg"
+    fake_dpkg_tool.write_text(f'#!/bin/sh\necho "dpkg $*" >> {tmp_path}/calls.log\n' + (dpkg_body or "true") + "\n")
+    fake_dpkg_tool.chmod(0o755)
+    fake_units = tmp_path / "units-helper"
+    fake_units.write_text(f'#!/bin/sh\necho "$*" >> {tmp_path}/units.log\n' + (units or "true") + "\n")
+    fake_units.chmod(0o755)
+    env = {"PATH": "/usr/bin:/bin", "SWIRLGATE_UPGRADE_UNITS": str(fake_units),
            "SWIRLGATE_UPGRADE_STATE": str(state), "SWIRLGATE_UPGRADE_HOOKS": str(hooks_dir),
            "SWIRLGATE_UPGRADE_APT": str(fake_apt), "SWIRLGATE_UPGRADE_REBOOT": str(marker),
-           "SWIRLGATE_UPGRADE_DPKGQ": str(fake_dpkg), "SWIRLGATE_UPGRADE_MARK": str(fake_mark),
+           "SWIRLGATE_UPGRADE_DPKGQ": str(fake_dpkg), "SWIRLGATE_UPGRADE_DPKG": str(fake_dpkg_tool), "SWIRLGATE_UPGRADE_MARK": str(fake_mark),
            **(env_extra or {})}
     r = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True)
     return r, state
@@ -392,12 +413,13 @@ def test_script_ok_writes_last_json_and_no_current(tmp_path):
 def test_script_refreshes_the_lists_before_the_upgrade(tmp_path):
     # the fake apt records its subcommands: update first, then upgrade
     calls = tmp_path / "calls"
-    apt = f'echo "$*" >> {calls}\n[ "$2" = upgrade ] || [ "$6" = upgrade ] && echo "Setting up swirlgate (2)"\nexit 0'
+    apt = f'echo "$*" >> {calls}\ncase " $* " in *" upgrade "*) echo "Setting up swirlgate (2)";; esac\nexit 0'
     r, state = run_script(tmp_path, apt_body=apt)
     assert r.returncode == 0, r.stderr
     lines = calls.read_text().splitlines()
-    assert lines[0].split()[-1] == "update" and "upgrade" in lines[1].split()
-    assert json.loads((state / "last.json").read_text())["outcome"] == "ok"
+    assert len(lines) == 2 and lines[0].split()[-1] == "update" and "upgrade" in lines[1].split()
+    doc = json.loads((state / "last.json").read_text())
+    assert doc["outcome"] == "ok" and doc["packages"] == ["swirlgate"]      # the upgrade call was the one that matched
 
 
 def test_script_upgrades_from_the_old_lists_when_the_refresh_fails(tmp_path):
@@ -524,8 +546,8 @@ def test_cli_upgrade_start_and_wait(tmp_path, monkeypatch, capsys):
     from swirlgate import cli
     root = tmp_path
     put(root, "var/lib/swirlgate/upgrade/last.json",
-        json.dumps({"started": 1, "finished": 9, "outcome": "ok", "packages": ["example-tool"],
-                    "reboot_required": True, "apt_exit": 0}))
+        json.dumps({"started": int(time.time()) + 5, "finished": int(time.time()) + 9, "outcome": "ok",
+                    "packages": ["example-tool"], "reboot_required": True, "apt_exit": 0}))
     put(root, "var/lib/swirlgate/upgrade/last.log", "Setting up example-tool (1.1)\n")
     run = UnitRunner(active_polls=1)
     monkeypatch.setattr(apply, "system_run", run)
@@ -750,3 +772,147 @@ def test_cli_updates_says_first_that_a_package_is_unfinished(monkeypatch, capsys
     assert lines[0] == ("error: dpkg has not finished: crowdsec 1.8.3 (half-configured). Every update run fails until "
                         "it is finished: run `sudo dpkg --configure -a`")
     assert "updates pending" in lines[1]
+
+
+def _syncs(tmp_path, **kw):
+    """Run the script with a `sync` that logs what it was asked to flush and whether the file had content."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "sync.log"
+    fake = bin_dir / "sync"
+    fake.write_text(f'#!/bin/sh\nif [ -d "$1" ]; then echo "dir $1" >> {log}; elif [ -s "$1" ]; then '
+                    f'echo "data $1" >> {log}; else echo "empty $1" >> {log}; fi\n')
+    fake.chmod(0o755)
+    r, state = run_script(tmp_path, env_extra={"PATH": f"{bin_dir}:/usr/bin:/bin"}, **kw)
+    return r, state, log.read_text().splitlines()
+
+
+def test_script_records_reach_the_disk_before_the_rename(tmp_path):
+    """The run record is written whole to a side file, flushed with its content in it, renamed, and the directory
+    flushed: a power cut leaves the old file or the new one, never an empty one."""
+    r, state, log = _syncs(tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert f"data {state}/current.json.new" in log
+    assert f"data {state}/last.json.new" in log
+    assert log.count(f"dir {state}") >= 2
+    assert not any(line.startswith("empty") for line in log)
+    assert not list(state.glob("*.new"))
+
+
+def test_script_current_record_is_complete_when_it_is_first_flushed(tmp_path):
+    seen = tmp_path / "seen"
+    hooks = {"pre/00-peek": f'cp {tmp_path}/state/current.json {seen}; exit 1'}
+    r, state, log = _syncs(tmp_path, hooks=hooks)
+    assert r.returncode == 1
+    assert log[0] == f"data {state}/current.json.new"
+    assert json.loads(seen.read_text())["state"] == "running"
+
+
+def _apt_says(out, err="", rc=0):
+    class Says(Runner):
+        def __call__(self, argv):
+            if argv[:2] == ["apt-get", "-q"]:
+                return subprocess.CompletedProcess(argv, rc, out, err)
+            return super().__call__(argv)
+    return Says()
+
+
+def test_a_refresh_that_apt_ignored_because_of_the_clock_is_a_warning_and_no_stamp(tmp_path):
+    out = "Get:1 http://deb.debian.org/debian trixie InRelease [140 kB]\nN: Not live until Tue, 02 Jan 2035 00:00:00 UTC\n"
+    r = updates.refresh(_apt_says(out), tmp_path)
+    assert r["ok"] is True and "may not be refreshed" in r["warning"] and "Not live until Tue, 02 Jan 2035" in r["warning"]
+    assert "clock" in r["warning"] and "timedatectl" in r["warning"]
+    assert not (tmp_path / updates.REFRESH_STAMP).exists()
+
+
+def test_the_other_wording_for_a_release_dated_ahead_is_found_too(tmp_path):
+    out = "Hit:1 http://deb.debian.org/debian trixie InRelease\n"
+    err = "E: Release file for http://deb.debian.org/debian/dists/trixie/InRelease is not valid yet (invalid for another 2d 1h).\n"
+    r = updates.refresh(_apt_says(out, err, rc=100), tmp_path)
+    assert r["ok"] is True and "is not valid yet" in r["warning"] and "a source failed" not in r["warning"]
+
+
+def test_every_source_down_and_a_wrong_clock_says_both(tmp_path):
+    out = "Err:1 http://deb.debian.org/debian trixie InRelease\n"
+    err = "N: Not live until Tue, 02 Jan 2035 00:00:00 UTC\nW: Some index files failed to download.\n"
+    r = updates.refresh(_apt_says(out, err), tmp_path)
+    assert r["ok"] is False and "clock" in r["error"]
+
+
+def test_a_refresh_with_the_right_clock_is_unchanged(tmp_path):
+    assert updates.refresh(Runner(), tmp_path) == {"ok": True}
+    assert (tmp_path / updates.REFRESH_STAMP).exists()
+
+
+def test_running_asks_systemd_about_the_upgrade_unit_and_nothing_else():
+    calls = []
+
+    def run(argv):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0 if state == "active" else 3, state + "\n" if state else "", "")
+
+    for state, want in (("active", "running"), ("activating", "running"), ("inactive", "idle"),
+                        ("failed", "idle"), ("", "unknown")):
+        assert updates.running(run) == {"state": want}
+    assert set(map(tuple, calls)) == {("systemctl", "is-active", "swirlgate-upgrade.service")}
+
+
+# --- a run that ended with an error after it changed packages
+
+OLD_NEW = "swirlgate 0.1.0~rc1\nopenssh-client 9.6p1-1\n"
+UPDATED = "swirlgate 0.1.0~rc2\nopenssh-client 9.6p1-1\nlibnew-dep 2.0\n"
+
+PARTIAL = ('echo "Unpacking libnew-dep (2.0) over (1.0) ..."\necho "Setting up libnew-dep (2.0)"\n'
+           'echo "E: Failed to fetch http://repo.example.org/pool/swirlgate_2_amd64.deb  404  Not Found"\nexit 100')
+HALF = ('case "$1" in --audit) if [ ! -e {t}/configured ]; then echo "The following packages are only half configured, '
+        'probably due to problems"; echo "configuring them the first time."; echo " swirlgate  the firewall"; '
+        'echo " libnew-dep"; fi;; --configure) {configure};; esac')
+
+
+def test_script_post_hooks_run_after_a_partial_upgrade_and_are_told_what_happened(tmp_path):
+    seen = tmp_path / "seen"
+    hooks = {"post/10-check": f'echo "$SWIRLGATE_UPGRADE_PHASE $SWIRLGATE_UPGRADE_APT_EXIT $SWIRLGATE_UPGRADE_CHANGED" > {seen}'}
+    r, state = run_script(tmp_path, apt_body=PARTIAL, before=OLD_NEW, after=UPDATED, hooks=hooks)
+    assert r.returncode == 1
+    assert seen.read_text() == "post 100 yes\n"
+    doc = json.loads((state / "last.json").read_text())
+    assert doc["outcome"] == "failed: apt-get upgrade" and doc["apt_exit"] == 100
+
+
+def test_script_post_hooks_do_not_run_when_the_failed_apt_changed_nothing(tmp_path):
+    seen = tmp_path / "seen"
+    hooks = {"post/10-check": f"echo ran > {seen}"}
+    r, state = run_script(tmp_path, apt_body="echo 'E: Unable to fetch some archives'; exit 100", before=OLD_NEW,
+                          hooks=hooks)
+    assert r.returncode == 1 and not seen.exists()
+
+
+def test_script_pre_hooks_are_told_their_phase(tmp_path):
+    seen = tmp_path / "seen"
+    hooks = {"pre/00-peek": f'echo "$SWIRLGATE_UPGRADE_PHASE ${{SWIRLGATE_UPGRADE_CHANGED:-}}" > {seen}'}
+    run_script(tmp_path, apt_body="true", hooks=hooks)
+    assert seen.read_text() == "pre no\n"
+
+
+def test_script_a_package_left_unconfigured_is_configured_once_and_named_when_it_stays(tmp_path):
+    dpkg = HALF.format(t=tmp_path, configure="exit 1")
+    r, state = run_script(tmp_path, apt_body=PARTIAL, before=OLD_NEW, after=UPDATED, dpkg_body=dpkg)
+    doc = json.loads((state / "last.json").read_text())
+    assert doc["configure_tried"] is True and doc["left_unconfigured"] == ["libnew-dep", "swirlgate"]
+    calls = (tmp_path / "calls.log").read_text()
+    assert calls.count("dpkg --configure -a") == 1
+
+
+def test_script_a_package_that_the_second_configure_finishes_is_not_left(tmp_path):
+    dpkg = HALF.format(t=tmp_path, configure=f": > {tmp_path}/configured")
+    r, state = run_script(tmp_path, apt_body=PARTIAL, before=OLD_NEW, after=UPDATED, dpkg_body=dpkg)
+    doc = json.loads((state / "last.json").read_text())
+    assert doc["configure_tried"] is True and doc["left_unconfigured"] == []
+
+
+def test_script_a_clean_run_does_not_run_dpkg_configure(tmp_path):
+    r, state = run_script(tmp_path, apt_body='echo "Setting up libnew-dep (2.0)"', before=OLD_NEW, after=UPDATED)
+    doc = json.loads((state / "last.json").read_text())
+    assert doc["configure_tried"] is False and doc["left_unconfigured"] == []
+    assert "--configure" not in (tmp_path / "calls.log").read_text()
+

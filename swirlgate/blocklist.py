@@ -30,7 +30,7 @@ STATE = STATE_DIR / "state.json"
 POLICY_DIR = Path("/var/lib/swirlgate/dns-policy.d")      # <policy>/blocklist.conf, one dir per instance
 MAX_BYTES = 50 * 1024 * 1024
 LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
-NAME_RE = re.compile(rf"^(?:{LABEL}\.)+[a-z][a-z0-9-]{{0,62}}$")
+NAME_RE = re.compile(rf"^(?:{LABEL}\.)+[a-z][a-z0-9-]{{0,62}}\Z")
 NEVER = {"localhost", "localhost.localdomain", "local", "broadcasthost", "ip6-localhost", "ip6-loopback"}
 
 # Curated feeds the console offers as a starting point. Only lists in a format parse() handles

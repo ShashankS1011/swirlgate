@@ -25,6 +25,76 @@ minutes each for the package lists, the download and dpkg; if it is still held t
 *another apt run … held apt's lock*: try again when **System → Updates** no longer says apt is busy. Removing
 waits the same way.
 
+When an install fails, the message shows the last lines apt and dpkg printed, so the reason is in it (a vendor's
+server refusing a download, a package's own set-up step failing). If the package was left half-configured, the
+message says so and names the way out, `sudo dpkg --configure -a`, which is also what `swirlgate doctor` (check
+`packages`) and **System → Updates** show for that state.
+
+A configuration that needs an add-on this box does not have is told so before it is applied: `swirlgate validate`,
+the console's staging and apply list every missing add-on at once, each with the command that installs it. A
+section that is switched off (`enabled = false`) does not need its add-on. An add-on whose package is
+half-configured (its post-install step failed, so `dpkg` has not finished it) counts as not installed: the message
+names the package and says `sudo dpkg --configure -a`, not "install it".
+
+One exception, on purpose: when the configuration **already in force** names Zeek or CrowdSec and the box has lost
+them (removed by hand, or a package that did not finish), an unrelated change (a firewall rule, a DHCP lease) is
+still accepted, so a missing monitor does not lock you out of every other change. `swirlgate doctor` reports the
+missing add-on (checks `zeek` and `packages`). A *new* use of them, and Suricata or OpenVPN in any case, is
+refused until the add-on is installed.
+
+## Updating an add-on
+
+Debian's add-on packages (Suricata, OpenVPN, IPsec) are in the nightly update run. The ones from the project's own
+repository (Zeek, CrowdSec) are upgraded by **Install now** on System → Updates, or `swirlgate upgrade`, not at night
+([why](updates.md#zeek-crowdsec-and-the-nightly-run)). After any package run, an add-on service that a failed
+step left stopped is started again, and one that still runs a program the package replaced is restarted
+([When one package cannot be installed](updates.md#when-one-package-cannot-be-installed)).
+
+## Removing an add-on
+
+**Remove** stops the add-on's units, takes its packages off with `apt remove` and drops the repository, key and
+pin that came with it. Units that the install masked so that Debian's own copy would never run (Suricata's and
+OpenVPN's) are unmasked again, and CrowdSec's hub-update timer, which would stay failed without its package, is
+cleared. **It does not delete what you may want to keep**: the page says which of the paths in the table exist on
+the box after a removal, and they stay until you delete them.
+
+**Also delete its data** is a choice on the same button, off by default. Tick it and the console does not remove
+anything yet: it lists the paths that exist on this box and say, per add-on, what is lost, and deletes only when you
+press the second button. It purges the packages (so that a later install writes their settings again) and deletes
+exactly the paths in the table, which are fixed in swirlgate and never taken from the request. Everything you stored
+for the add-on through swirlgate's secret commands (IPsec pre-shared keys, Suricata's rule-source codes, the
+CrowdSec Console enrolment) lives in those paths and goes with them. It cannot be brought back from here: only a
+backup or a snapshot has it. Deleting is refused while any configuration that is, or can become, the running one still names the
+add-on (the running one, a change on trial, the staged one, and the history entry a boot fell back to) (`[openvpn]`, `[crowdsec]`, an enabled `[suricata]` or `[zeek]`, an `[[ipsec]]` tunnel): take the section
+out, apply and confirm first.
+
+| Add-on | Kept by a plain removal | Also deleted with the option | What is lost |
+|---|---|---|---|
+| IPsec | `/etc/swirlgate/ipsec` (the tunnels' pre-shared keys), `/etc/swanctl` | the same | the keys: each tunnel needs its key set again and given to the peer |
+| Suricata | `/etc/suricata`, `/var/lib/suricata` (the rules), `/var/log/suricata`, `/etc/swirlgate/sources/suricata` (the rule sources' secrets) | the same | the downloaded rules, logs, alerts and the sources' codes |
+| Zeek | `/opt/zeek`, with its logs | the same | everything Zeek recorded |
+| CrowdSec | `/etc/crowdsec`, `/var/lib/crowdsec` (hub, database, the box's credentials), `/etc/swirlgate/sources/crowdsec` (the Console enrolment) | the same | the decisions database and the enrolment, which is done again |
+| OpenVPN | `/etc/swirlgate/openvpn` (the CA, the server key, the issued certificates), `/etc/openvpn` | the same | the certificate authority and every client certificate: all client profiles stop working for good |
+
+What the option leaves on purpose: the sections in `swirlgate.toml`, your own `/etc/swirlgate/suricata.local.rules`,
+the console's accounts and audit, and the packages that came with the add-on as dependencies. A path that is a
+symbolic link, one below a link, or a mount point is named and left alone, and a path that cannot be deleted is
+named in the answer while the rest is still deleted: the add-on is removed either way and the answer says what is
+left. The audit log has one row for a removal with data (`addon.remove_data`) that lists every path that was there before and is gone after, whether the package's purge or swirlgate
+removed it, never their contents. Installing the add-on again afterwards is a first install.
+
+From a shell:
+
+```
+sudo swirlgate addon-remove openvpn                          # as the console's plain Remove
+sudo swirlgate addon-remove openvpn --delete-data            # lists the paths, asks "delete it? [y/N]"
+sudo swirlgate addon-remove openvpn --delete-data --yes      # no question (scripts; there is no terminal to ask on)
+```
+
+Packages that were installed only as dependencies stay too, until you run `sudo apt autoremove`: that command removes every package nobody needs any more,
+not only this add-on's, so swirlgate leaves it to you. An `[openvpn]` or `[suricata]` section in a configuration is
+refused while its add-on is missing (apply says so); take the section out, or install the add-on again.
+
 ## AI
 
 **AI** is MCP access for AI clients and the brain (a second box with a local model that watches and,

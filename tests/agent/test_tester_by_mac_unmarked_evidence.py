@@ -111,7 +111,8 @@ def test_a_protected_source_unmarked_rows_put_back_then_monitoring_told_as_a_war
     assert sets(ch) == ["defense", "management", "monitoring"] and ch.mode == "monitoring"
     assert notes(ch, "urgent") == [] and len(notes(ch, "warn")) == 1 and isolates(ch) == []
     text = notes(ch, "warn")[0]["text"]
-    assert "a person should isolate" not in text and "NOT isolated" not in text
+    assert "a person should isolate" not in text
+    assert text.startswith("NOT isolated ") and "looking at it is up to you" in text
     assert "put back to monitoring" in text
 
 

@@ -1015,11 +1015,11 @@ def _lowering_with_step_chain(new_attack, phantom=True, small_step=0.0):
     extra = {"v": 0.0, "n": 0}
     add = a.p.fwclock.add
 
-    def skewed(v, _add=add):
+    def skewed(v, at=None, _add=add):
         if extra["n"] > 0 and isinstance(v, (int, float)):
             extra["n"] -= 1
             v = v + extra["v"]
-        _add(v)
+        _add(v, at=at)
     a.p.fwclock.add = skewed
     t = T0
     for _ in range(4):

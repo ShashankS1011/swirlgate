@@ -129,7 +129,9 @@ def test_end_to_end_against_a_fake_endpoint_and_the_key_stays_out_of_the_report(
     ch = Chan(trouble())
     cycle(tmp_path, ch, state(m), monkeypatch)
     body = ch.told("report")[0]["body"]
-    assert body.endswith('Summary: "One warning: updates are pending."\nDo this first: "Install the updates."')
+    # the fixture's "One warning" is not the findings' count: the report's own count stands, the first step stays
+    assert "One warning" not in body and "Summary (the report's own count): " in body
+    assert body.endswith('Do this first: "Install the updates."')
     assert FAKE_KEY not in json.dumps(ch.calls)
     assert fake_model.requests[0][2]["authorization"] == "Bearer " + FAKE_KEY
 

@@ -94,7 +94,7 @@ qm create 200 --name swirlgate --ostype l26 --machine pc --bios seabios \
 | BIOS | SeaBIOS (legacy) | The ISO was installed in a SeaBIOS VM (MBR disk, no EFI partition) and in a UEFI VM with Secure Boot on; the rest of this guide's setup ran on SeaBIOS only. UEFI on Proxmox needs `--bios ovmf` and an EFI disk. On SeaBIOS `swirlgate doctor` says `WARN secure-boot: booted in legacy BIOS mode`. |
 | Boot on host start | `onboot` is yours | A firewall VM that comes up after the VMs behind it leaves them without a gateway for a while: give it `--startup order=1`. Not tested. |
 
-The offloads on the VM's NICs are what Swirlgate sets: TSO and GSO off, GRO on, checksums on (`ethtool -k`).
+On a virtio NIC Swirlgate leaves TSO and GSO at the NIC's own setting (on) unless Suricata or Zeek is on, and then sets them off; GRO and checksums are on (`ethtool -k`, after `sudo apt install ethtool`: the box does not ship it). A VM that had them off keeps them off until its next reboot after the upgrade.
 Bridge MTU was 1500 everywhere.
 
 ### Installing Swirlgate in it
@@ -113,8 +113,9 @@ so these are the steps that were tested, on Proxmox's Debian 13 cloud image (`ge
    is renamed **only at the next boot**, and until then the firewall's rules name an interface that does not exist yet.
    ```sh
    echo 'network: {config: disabled}' | sudo tee /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
-   sudo rm /etc/netplan/50-cloud-init.yaml
+   sudo rm -f /etc/netplan/50-cloud-init.yaml
    ```
+   (`-f`: an image that has no such file is fine as it is.)
 5. Write the config below, `sudo swirlgate validate`, `sudo swirlgate apply`, and confirm **from the guest agent or the
    console** (`qm guest exec <vmid> -- swirlgate confirm`): the session you applied from is cut. Then **reboot once**
    (`qm reboot`); the ports have their names from then on and the uplink comes back.
@@ -310,9 +311,9 @@ three runs each. **There is no line in this rig:** these are rates of virtual sw
 - **Suricata inline sets the rate**, as it does on a box. A 4 GB VM is enough for it.
 - **Multiqueue** (`queues=4`) raised plain routing by about 20 % and cut inline Suricata by about a third: do not turn it on if you
   run Suricata inline.
-- **TSO and GSO:** Swirlgate turns them off on every port. Turned on again by hand on the VM's ports, plain routing carried 13.6 Gbit/s
-  (4 vCPUs). This is not a supported setting and was not tried with Suricata.
-- Every number has a run file, in `dev/sizing/runs/` and named on the hardware page.
+- **TSO and GSO:** They used to be off on every port; turned on again by hand on the VM's ports, plain routing carried 13.6 Gbit/s
+  (4 vCPUs). A virtio port keeps them on by itself now. Neither was tried with Suricata or Zeek, so with either on they stay off.
+- Every number has a run file, in [`dev/sizing/runs/`](https://github.com/swirlgate/swirlgate/tree/main/dev/sizing/runs/) and named on the hardware page.
 
 
 ## Where the brain fits

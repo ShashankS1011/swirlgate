@@ -68,9 +68,9 @@ A paired brain always has: `heartbeat`, `mode_get`, `mode_set` (bounded by `may_
 | `health` | read | status, doctor, ipv6, updates, backup, snapshots, storage | the box |
 | `config` | read | config, history | the config (no secrets in it) |
 | `alerts` | read | alerts, events, actions | detections, the audit trail |
-| `devices` | read | leases | **household data** |
-| `dns` | read | dns_queries | **household data** |
-| `traffic` | read | counters | **household data** |
+| `devices` | read | leases | **activity data** |
+| `dns` | read | dns_queries | **activity data** |
+| `traffic` | read | counters | **activity data** |
 | `notify` | say | notify | — |
 | `maintain` | act | refresh block lists, feeds, update lists; back up now | — |
 | `block` | act | block_ip with a lifetime | — |

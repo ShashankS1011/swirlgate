@@ -352,7 +352,10 @@ def test_two_refusals_at_once_send_one_notice(conn, sent, tmp_path, monkeypatch)
             run_tool("block_ip", b.ctx, address=f"203.0.113.{n}", reason=f"20251204-0{n}: other")
         except mcp.ToolError:
             break
-    both = threading.Barrier(2, timeout=5)
+    # The barrier only orders the two threads; its timeout is the bound on a regression that holds the lock over
+    # the read (the second thread then never arrives), not a figure the test depends on: a loaded machine may start
+    # the second thread far later than a few seconds.
+    both = threading.Barrier(2, timeout=60)
 
     def seen_on(*a, **k):                                     # both threads have read the table before either counts
         both.wait()
@@ -369,7 +372,8 @@ def test_two_refusals_at_once_send_one_notice(conn, sent, tmp_path, monkeypatch)
     for t in ts:
         t.start()
     for t in ts:
-        t.join(10)
+        t.join(90)
+    assert not any(t.is_alive() for t in ts)
     assert len(errs) == 2, errs
     assert conn.execute("SELECT COUNT(*) FROM audit WHERE action = 'brain.notify.notdone' AND detail LIKE ?",
                         (f"block {SRC} |%",)).fetchone()[0] == 1       # a block_ip's key

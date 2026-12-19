@@ -485,3 +485,30 @@ def test_crowdsec_capi_check_asks_the_central_api_again_once_a_minute(tmp_path, 
     assert priv.main(["crowdsec-capi-check"], Paths(tmp_path), later) == 0
     assert any(c[1:3] == ["capi", "status"] for c in later.calls)
     assert "capi_checked" in json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+def test_a_link_in_place_of_the_staged_file_is_refused_and_nothing_of_its_target_is_printed(tmp_path, capsys):
+    target = tmp_path / "root-only.txt"
+    target.write_text('root:$6$hash-of-a-password:19000:0:99999:7:::\nname = "private line"\n')
+    staged = tmp_path / "staged.toml"
+    staged.symlink_to(target)
+    assert priv.main(["apply"], Paths(tmp_path), Runner(), staged=staged) == 2
+    out = capsys.readouterr().out
+    assert "plain file" in out and "hash-of-a-password" not in out and "private line" not in out
+
+
+def test_a_second_name_for_a_file_is_not_a_staged_config(tmp_path, capsys):
+    target = tmp_path / "other.toml"
+    target.write_text(GOOD)
+    staged = tmp_path / "staged.toml"
+    os.link(target, staged)
+    assert priv.main(["apply"], Paths(tmp_path), Runner(), staged=staged) == 2
+
+
+def test_the_pending_secret_sweep_does_not_read_a_linked_staged_copy(tmp_path):
+    from swirlgate import pending_secrets
+    target = tmp_path / "other.toml"
+    target.write_text('[[notify]]\nname = "x"\nkind = "ntfy"\ntopic = "t"\n')
+    staged = tmp_path / "staged.toml"
+    staged.symlink_to(target)
+    assert pending_secrets.load(staged) is None

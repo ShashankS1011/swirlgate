@@ -2,15 +2,35 @@
 Description=swirlgate: web console
 After=network.target swirlgate-priv.socket swirlgate-priv-ro.socket
 Wants=swirlgate-priv.socket swirlgate-priv-ro.socket
+# A console that cannot start (a certificate file nobody could repair yet) is tried again every few seconds for as
+# long as it takes, never given up on: the repair step before it runs every time, and the owner has no other way in.
+StartLimitIntervalSec=0
 
 [Service]
 User=swirlgate
 Group=swirlgate
 Environment=SWIRLGATE_STATE_DIR=/var/lib/swirlgate/console
 # --no-access-log: one journal line per request, and Status reloads itself every 10 s. Failed
-# logins are still logged (app.log_login, what CrowdSec reads).
-ExecStart=/usr/bin/python3 -m uvicorn --factory swirlgate.web.app:create_app --host 0.0.0.0 --port 8443 --ssl-keyfile /var/lib/swirlgate/console/tls.key --ssl-certfile /var/lib/swirlgate/console/tls.crt --no-access-log
+# logins are still logged (app.log_login, what CrowdSec reads). --no-server-header: no `server: uvicorn`
+# on every answer, to anyone who asks.
+# '+': as root and outside the sandbox below, because the files it makes are the console's own state: certificate
+# and key deleted, truncated or mismatched would otherwise leave the console unable to start. '-': a failure here
+# must not stop it trying. It does nothing while the pair is intact, and never replaces a pair that matches.
+ExecStartPre=-+/usr/bin/python3 -m swirlgate.console_cert ensure
+# swirlgate.web.serve is uvicorn with its own arguments, plus a limit on how long a request may take to arrive.
+ExecStart=/usr/bin/python3 -m swirlgate.web.serve --factory swirlgate.web.app:create_app --host 0.0.0.0 --port 8443 --ssl-keyfile /var/lib/swirlgate/console/tls.key --ssl-certfile /var/lib/swirlgate/console/tls.crt --no-access-log --no-server-header
 Restart=on-failure
+RestartSec=5
+# Every open connection is a file to the process, and so is the database it opens to answer a request. The
+# default of 1024 is low enough that connections alone can use it up, after which no page can be served. The
+# firewall caps what one address may hold (config.CONSOLE_CONNECTIONS_PER_ADDRESS); this is the room for many.
+LimitNOFILE=16384
+# Every open connection also costs memory, and thousands held at once cost hundreds of megabytes. This is the most
+# RAM the console may hold: past it the kernel moves the console's own pages to swap, and the console goes on
+# answering. On a box with no swap (or none left) the kernel ends the console alone, the held connections go with
+# it and Restart= brings it back: better than the whole machine running out and the kernel choosing what to end.
+# A console in ordinary use stays far below it.
+MemoryMax=512M
 # The journal's identifier for this unit's lines (CrowdSec's parser keys on it; its acquisition
 # selects _SYSTEMD_UNIT=swirlgate-web.service, which no other process can claim).
 SyslogIdentifier=swirlgate-web
@@ -25,7 +45,10 @@ ProtectSystem=strict
 # there. Connecting to a socket under it (the root helper, the bus, the journal) is not a write.
 ReadOnlyPaths=/run
 # The console drops "a brain was paired / unpaired / is back" into the notification spool (group swirlgate, 2770).
-ReadWritePaths=/var/lib/swirlgate/console /var/lib/swirlgate/notify
+# The root-only directory that keeps the install-time certificate pair is listed for the '+' step above: the sandbox
+# applies to it too, so without the entry that directory is read-only to it. Its mode (0700 root) is what keeps the
+# console out; a leading '-' lets the unit start on a box where the directory does not exist yet.
+ReadWritePaths=/var/lib/swirlgate/console /var/lib/swirlgate/notify -/var/lib/swirlgate/console-keys
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

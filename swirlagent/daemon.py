@@ -62,6 +62,11 @@ class Job:
     start: bool = False               # a step of an online period's start (model poll -> checkup -> catch-up digest)
     settle: Callable[[], bool] | None = None    # as a start step, run again until this is true (at most SETTLE_S)
     gate: bool = False                # a start step the jobs that are not start steps wait for (the model poll)
+    # A start step that does not wait for the head step to settle (the checkup: its findings need no model, only its
+    # words do): it runs once the head step has had its first try, and `again` (when given) says whether it is to run
+    # once more after the head step settled (its words were missing)
+    eager: bool = False
+    again: Callable[[], bool] | None = None
 
 
 def every(job: Job) -> float:
@@ -72,8 +77,17 @@ def checkup_job(model=None) -> Job:
     """The first-contact health check. Runs at the start of each online period (so right after pairing, after every
     restart and every time the owner switches the brain online), then every 6 hours; a run that could not reach the
     firewall is tried again in 5 minutes. `swirlagent checkup` runs the same `checkup.cycle`."""
-    return Job("checkup", checkup.INTERVAL, lambda ch: checkup.cycle(ch, words=words.provider(model) if model is not None else None),
-               after_beat=True, retry=checkup.RETRY, background=model is not None, start=True)
+    owes = {"words": False}
+
+    def run(ch):
+        # (the run that adds the owed words is never coalesced with the plain one before it)
+        out = checkup.cycle(ch, words=words.provider(model) if model is not None else None, coalesce=not owes["words"])
+        # A run while the model is known down leaves the plain checkup: its words are owed once the model answers
+        owes["words"] = model is not None and model.model is not None and model.model_ok is False and any(
+            checkup.RANK[f.severity] >= checkup.RANK["warn"] for f in out[0].current)
+        return out
+    return Job("checkup", checkup.INTERVAL, run, after_beat=True, retry=checkup.RETRY, background=model is not None,
+               start=True, eager=model is not None, again=lambda: owes["words"] if model is not None else False)
 
 
 def default_jobs(model=None, mode: Callable[[], str | None] | None = None,
@@ -176,6 +190,7 @@ class Daemon:
         self._steps: list[str] = []                   # the start steps of this period still to run, in order
         self._period_at = 0.0                         # when this period began (the clock), for SETTLE_S
         self._waiting = False                         # the head step is waiting to settle
+        self._owed: list[str] = []                    # eager steps that ran while the head waited, to run again if they owe words
         self._fresh = False                           # a period began at the last beat: the loop reschedules
         self._ran: dict[str, tuple[float, bool]] = {}  # job -> (when its last run ended, ok): a callable interval follows
         self.refused: tuple[str, str] | None = None    # (kind, message) while the key or the token is refused
@@ -275,6 +290,7 @@ class Daemon:
             self._steps = [j.name for j in self.jobs if j.start]
             self._period_at = self.clock()
             self._waiting = False
+            self._owed = []
             self._beat_ok = True
             self._fresh = True
 
@@ -390,8 +406,9 @@ class Daemon:
             # Nor while the checkup and the catch-up digest run (model calls of minutes): only the
             # model poll (`gate`) is waited for, so the monitor knows whether there is a model
             gated = any(j.gate and j.name in self._steps for j in self.jobs)
-            return job.name == self._steps[0] or (job.name not in self._steps and (self._waiting or not gated)
-                                                   and (self._beat_ok or not job.after_beat))
+            eager = job.eager and self._waiting and len(self._steps) > 1 and self._steps[1] == job.name
+            return job.name == self._steps[0] or (eager and (self._beat_ok or not job.after_beat)) or (
+                job.name not in self._steps and (self._waiting or not gated) and (self._beat_ok or not job.after_beat))
         return self._beat_ok or not job.after_beat
 
     def _ended(self, job: Job) -> None:
@@ -403,10 +420,22 @@ class Daemon:
                     log.event("start_waits", step=job.name, at_most=SETTLE_S)
                 self._waiting = True
                 return
+            settled = bool(job.settle is None or job.settle())
             if self._waiting:
-                log.event("start_goes_on", step=job.name, settled=bool(job.settle is None or job.settle()))
+                log.event("start_goes_on", step=job.name, settled=settled)
             self._waiting = False
             self._steps.pop(0)
+            if settled:
+                for name in self._owed:                 # the model answers now: the plain run gets its words
+                    owner = next((j for j in self.jobs if j.name == name), None)
+                    if owner is not None and owner.again is not None and owner.again():
+                        self._kick.add(name)
+                        log.event("start_again", step=name)
+            self._owed = []
+        elif job.eager and self._waiting and len(self._steps) > 1 and self._steps[1] == job.name:
+            self._steps.pop(1)                          # ran while the head step waited: it does not hold the steps behind it
+            self._owed.append(job.name)
+            log.event("start_did_not_wait", step=job.name)
 
     def run(self) -> int:
         old = {}

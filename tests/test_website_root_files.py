@@ -41,12 +41,9 @@ def test_the_404_page_is_under_no_content_security_policy():
     assert "/404.html" not in blocks
 
 
-def test_the_docs_404_page_works_from_any_path():
+def test_the_docs_404_page_works_from_any_path(built_docs):
     """It is served for an unknown address anywhere, so every link and asset it loads is absolute."""
-    page = ROOT / "site" / "404.html"
-    if not page.is_file():
-        import pytest
-        pytest.skip("the docs are not built")
+    page = built_docs / "404.html"
     refs = re.findall(r'(?:href|src)="([^"]*)"', page.read_text())
     assert refs and all(r.startswith(("/", "https://", "#")) for r in refs)
 

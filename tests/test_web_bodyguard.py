@@ -143,7 +143,7 @@ def raw_app(tmp_path):
     (docs / "guides/x.html").write_text("<p>x</p>")
     running = tmp_path / "etc/swirlgate.toml"
     running.parent.mkdir()
-    running.write_text(EXAMPLE.read_text())
+    running.write_text(EXAMPLE.read_text() + "\n[console]\ndocs_public = true\n")      # served without a sign-in
     return create_app(tmp_path / "console", Staging(tmp_path / "console", running=running, priv=FakePriv()),
                       sys_root=tmp_path, docs_dir=docs)
 

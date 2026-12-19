@@ -10,8 +10,9 @@ A channel's secret (a Telegram bot token, or a webhook's optional bearer token) 
 leaves the browser exactly one way: this page hands it to the root helper's stdin, the way the PPPoE
 password does (`pages_networks.store_pppoe_password`; an empty line removes it). Never an argument, never
 the staged config, never an audit row (the audit records `notify.secret` with the channel name), never
-shown back. A channel that is only staged has no state yet: it starts on the next apply, and so does its
-secret file (the helper writes it for a channel in the running config).
+shown back. The add and the edit form carry the secret too (`SecretStep`): the channel is staged, the secret
+is stored at once, and a secret for a channel that never gets applied is removed again by the helper
+(`swirlgate/pending_secrets.py`). A channel that is only staged has no state yet: it starts on the next apply.
 """
 from __future__ import annotations
 
@@ -22,8 +23,9 @@ from fastapi import Depends, FastAPI, Form, Request
 from fastapi.responses import HTMLResponse
 
 from swirlgate import audit, config, users
+from swirlgate import notify_secret as secret_file
 from swirlgate.config import Config, Notify
-from swirlgate.web.pages import FormError, editor
+from swirlgate.web.pages import FormError, SecretStep, check_unchanged, editor
 
 
 def _epoch(stamp) -> int | None:
@@ -76,6 +78,11 @@ def register(app: FastAPI) -> None:
                     events=list(config.NOTIFY_EVENTS), severities=list(config.NOTIFY_SEVERITIES),
                     state=state, error=error, notice=notice)
 
+    def secret_step(name: str, secret: str) -> SecretStep:
+        """The secret typed in the add or the edit form; empty keeps what is stored. The audit row names the
+        channel and nothing else."""
+        return SecretStep("notify-secret", (name,), secret.strip(), secret_file.check, ("notify.secret", name))
+
     def fail(request, session):
         return lambda e: notify_page(request, session, 400, e)
 
@@ -86,7 +93,7 @@ def register(app: FastAPI) -> None:
     @app.post("/notifications/add", dependencies=[Depends(check_origin)])
     def notify_add(request: Request, csrf: str = Form(""), name: str = Form(""), kind: str = Form(""),
                    chat: str = Form(""), url: str = Form(""), min_severity: str = Form("warn"),
-                   events: list[str] = Form(default=[]), enabled: str = Form(""),
+                   events: list[str] = Form(default=[]), enabled: str = Form(""), secret: str = Form(""),
                    session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         def fn(cfg: Config):
             if not name.strip():
@@ -96,22 +103,20 @@ def register(app: FastAPI) -> None:
             cfg.notify.append(Notify(name=name.strip(), enabled=bool(enabled),
                                      **channel_fields(kind, chat, url, min_severity, events)))
         return edit(request, session, conn, csrf, "notify.add", fn, "/notifications",
-                    fail(request, session))
+                    fail(request, session), secret_step(name.strip(), secret))
 
     @app.post("/notifications/{name}/edit", dependencies=[Depends(check_origin)])
-    def notify_edit(request: Request, name: str, csrf: str = Form(""), kind: str = Form(""),
+    def notify_edit(request: Request, name: str, csrf: str = Form(""), was: str = Form(""), kind: str = Form(""),
                     chat: str = Form(""), url: str = Form(""), min_severity: str = Form("warn"),
-                    events: list[str] = Form(default=[]), enabled: str = Form(""),
+                    events: list[str] = Form(default=[]), enabled: str = Form(""), secret: str = Form(""),
                     session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         def fn(cfg: Config):
-            c = next((c for c in cfg.notify if c.name == name), None)
-            if c is None:
-                raise FormError(f"no channel named '{name}'")
+            c = check_unchanged(next((c for c in cfg.notify if c.name == name), None), was)
             for key, value in channel_fields(kind, chat, url, min_severity, events).items():
                 setattr(c, key, value)
             c.enabled = bool(enabled)
         return edit(request, session, conn, csrf, "notify.edit", fn, "/notifications",
-                    fail(request, session))
+                    fail(request, session), secret_step(name, secret))
 
     @app.post("/notifications/{name}/delete", dependencies=[Depends(check_origin)])
     def notify_delete(request: Request, name: str, csrf: str = Form(""),

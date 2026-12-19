@@ -10,6 +10,8 @@ dist/
 *.mo
 # make docs: the built site, its venv and Zensical's build cache
 site/
+site-box/
+zensical-box.toml
 .venv-docs/
 .cache/
 tools/sizing/rig.toml

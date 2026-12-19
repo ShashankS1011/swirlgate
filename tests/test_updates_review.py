@@ -4,6 +4,7 @@ snapshot is never diffed, apt runs in the C locale, the status skips the simulat
 import json
 import math
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -48,7 +49,8 @@ def test_an_older_record_succeeds_when_it_said_ok():
 ])
 def test_swirlgate_upgrade_exits_by_result(tmp_path, monkeypatch, capsys, fields, code):
     from swirlgate import apply, cli
-    put(tmp_path, "var/lib/swirlgate/upgrade/last.json", json.dumps({**NEW, **fields}))
+    began = int(time.time()) + 5                                  # this run's record: it started after the command did
+    put(tmp_path, "var/lib/swirlgate/upgrade/last.json", json.dumps({**NEW, **fields, "started": began, "finished": began + 9}))
     monkeypatch.setattr(apply, "system_run", UnitRunner(active_polls=0))
     monkeypatch.setattr(updates, "STATE_DIR", str(tmp_path / "var/lib/swirlgate/upgrade"))
     monkeypatch.setattr("os.geteuid", lambda: 0)
@@ -265,3 +267,22 @@ def test_the_skipped_line_starts_its_second_sentence_in_capitals(env):
     priv.up.update(pending_skipped=False, upgrade={"running": False, "started": None, "interrupted": None},
                    lists_age=60)
     assert "package lists fresh." in client.get("/updates").text       # the other places keep their wording
+
+
+def test_an_empty_or_unreadable_current_record_is_an_interrupted_run(tmp_path):
+    """A power cut can leave the file with no bytes in it; the page still says the run was interrupted."""
+    for n, body in enumerate(("", "\n", "{", "[]", "null")):
+        root = tmp_path / f"r{n}"
+        put(root, "var/lib/swirlgate/upgrade/current.json", body)
+        up = updates.status(Runner(), root)["upgrade"]
+        assert up == {"running": False, "started": None, "interrupted": True}, body
+
+
+def test_no_current_record_is_no_interruption(tmp_path):
+    assert updates.status(Runner(), tmp_path)["upgrade"]["interrupted"] is None
+
+
+def test_an_empty_current_record_is_not_an_interruption_while_the_unit_runs(tmp_path):
+    put(tmp_path, "var/lib/swirlgate/upgrade/current.json", "")
+    up = updates.status(Runner(active="inactive\ninactive\nactive"), tmp_path)["upgrade"]
+    assert up["running"] is True and up["interrupted"] is None

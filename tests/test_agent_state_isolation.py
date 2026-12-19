@@ -1,7 +1,7 @@
 """One test's agent memory must not reach the next one (tests/agent_state.py lists it, the autouse fixture empties it)."""
 import pytest
 
-from swirlagent import defense, incidents, notices, verdicts
+from swirlagent import defense, device, incidents, notices, verdicts
 from tests import agent_state
 
 
@@ -20,10 +20,10 @@ def test_every_listed_variable_still_exists_and_is_of_the_kind_it_is_listed_as()
 
 
 def test_forget_empties_what_a_run_leaves(monkeypatch):
-    defense._CONFLICT["192.0.2.7"] = ("02:00:5e:00:53:01", "02:00:5e:00:53:02")
-    defense._UNANSWERED["192.0.2.7"] = 1.0
-    defense._NOTED["192.0.2.7"] = {}
-    defense._READ_AT["192.0.2.7"] = 1.0
+    device._CONFLICT["192.0.2.7"] = ("02:00:5e:00:53:01", "02:00:5e:00:53:02")
+    device._UNANSWERED["192.0.2.7"] = 1.0
+    device._NOTED["192.0.2.7"] = {}
+    device._READ_AT["192.0.2.7"] = 1.0
     defense.REFUSED_HELD["x"] = 1
     defense._refused_overrides.add("RENEW_S")
     incidents.BANDS.append((1.0, 2.0))
@@ -47,5 +47,5 @@ def test_a_table_changed_by_a_test_is_found(monkeypatch):
 
 @pytest.mark.parametrize("name", ["_CONFLICT", "_UNANSWERED", "_NOTED", "_READ_AT", "REFUSED_HELD"])
 def test_the_fixture_starts_every_test_with_the_agents_memory_empty(name):
-    assert not getattr(defense, name)
-    getattr(defense, name)["198.51.100.9"] = ("02:00:5e:00:53:01", "02:00:5e:00:53:02") if name == "_CONFLICT" else 1
+    assert not getattr(device if name != "REFUSED_HELD" else defense, name)
+    getattr(device if name != "REFUSED_HELD" else defense, name)["198.51.100.9"] = ("02:00:5e:00:53:01", "02:00:5e:00:53:02") if name == "_CONFLICT" else 1

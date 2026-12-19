@@ -1,7 +1,7 @@
 # dev/brain/ — the brain: plan
 
 The brain track of the AI work in `../ROADMAP.md`. `PLAN.md` holds the
-decisions (D1, D2, ...).
+decisions (D1, D2, ...); `CORE.md` says which module of the agent answers which question.
 
 Milestones: M1 notifications and timed actions, useful with no brain anywhere; M2 a brain that reads
 and reports (pairing, grants, read tools); M3 one that explains (the operator's model, the closed tool

@@ -10,7 +10,7 @@ cannot keep up with (it then sees less); in `ips` mode every packet waits for it
 forwards. **Zeek** reads a copy too. CrowdSec, ad blocking and the VPNs add their own load, which has not been
 measured yet.
 
-The [brain](../guides/brain.md) runs on a box of its own, which needs no big machine (a Raspberry Pi 4 is enough for the agent: [where it runs](../guides/brain.md#where-the-agent-runs)); on the firewall it is a client of the
+The [brain](../guides/brain.md) runs on a box of its own, which needs no big machine (a Raspberry Pi 4 is enough for the agent: [where it runs](../guides/brain-install.md#where-the-agent-runs)); on the firewall it is a client of the
 console's MCP endpoint, and that load has not been measured either.
 
 Throughput on the two boxes below was measured up to 2.5 Gbit/s and not above; for a faster line those tables say nothing. A firewall VM, which has no line, is [measured separately](#a-firewall-vm-on-proxmox).
@@ -50,14 +50,14 @@ these runs (its memory is in the run files).
 | zeek_1 | 2342.2 | 2337.5 | 40.2 / 28.4 % | 19.2 / 17.6 % | line / line | T1424Z |
 | all | 1003.8 | 855.7 | 73.2 / 78.2 % | 67.4 / 73.6 % | unknown / unknown | T1518Z |
 
-Run files: `dev/sizing/runs/n6005-0.0.43-2026-11-25T1340Z.json`, `…T1401Z.json`, `…T1424Z.json`,
-`…T1518Z.json`; the limits as `dev/sizing/coefficients.json` derives them. Earlier runs the same day
+Run files: [`dev/sizing/runs/n6005-0.0.43-2026-11-25T1340Z.json`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/runs/n6005-0.0.43-2026-11-25T1340Z.json), `…T1401Z.json`, `…T1424Z.json`,
+`…T1518Z.json`; the limits as [`dev/sizing/coefficients.json`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/coefficients.json) derives them. Earlier runs the same day
 (`T1346Z`, `T1416Z`) measured `suricata_ids`, `suricata_ips` and the PPPoE scenarios again, the PPPoE ones with
 the PPPoE server behind a 1 Gbit/s port; they are not in this table.
 
 - **Suricata `ids` upload:** the traffic passed at the port's speed, but 15 % of the copies were dropped. With
   four large flows, Suricata puts each flow on one worker for its life, and two workers carried them all; one
-  N6005 core inspected about 0.9 Gbit/s of ET Open (`dev/sizing/notes-suricata-ids.md`). Many small flows spread
+  N6005 core inspected about 0.9 Gbit/s of ET Open ([`dev/sizing/notes-suricata-ids.md`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/notes-suricata-ids.md)). Many small flows spread
   over all four workers; a few large ones do not.
 
 ## Intel Core i3-10100
@@ -76,8 +76,8 @@ the PPPoE server behind a 1 Gbit/s port; they are not in this table.
 | zeek_1 | 820.3 | 933.9 | 21.6 / 10.0 % | 5.6 / 2.3 % | unknown / line | T1821Z |
 | all | 611.4 | 757.4 | 61.8 / 45.8 % | 27.2 / 29.0 % | unknown / unknown | T1807Z |
 
-Run files: `dev/sizing/runs/i3-10100-0.0.43-2026-11-25T1757Z.json`, `…T1807Z.json`, `…T1821Z.json`; notes in
-`dev/sizing/notes-deskmini.md`.
+Run files: [`dev/sizing/runs/i3-10100-0.0.43-2026-11-25T1757Z.json`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/runs/i3-10100-0.0.43-2026-11-25T1757Z.json), `…T1807Z.json`, `…T1821Z.json`; notes in
+[`dev/sizing/notes-deskmini.md`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/notes-deskmini.md).
 
 - **No scenario was CPU-bound at 1 Gbit/s:** the busiest core stayed at or under 62 %, all add-ons together
   included.
@@ -99,8 +99,8 @@ busiest-vCPU columns to see whether the VM was the limit.
 - **The host:** Intel Core i3-10100T (4 cores / 8 threads), 32 GB, Proxmox VE 9.3.1, kernel 7.0.14-30-pve, QEMU 11.1.3.
   Five other VMs were running, idle, during every run; the rig's VMs were the only load.
 - **The firewall VM:** Debian 13 with the standard kernel and a `swirlgate` 0.0.60 pre-release build, SeaBIOS, CPU type `host`, virtio-net,
-  Suricata 7.0.10 (ET Open) and Zeek 9.0.2. Swirlgate sets TSO and GSO off on every port; the VM ran with that default,
-  except where a table below says otherwise.
+  Suricata 7.0.10 (ET Open) and Zeek 9.0.2. Swirlgate then set TSO and GSO off on every port; the VM ran with that default,
+  except where a table below says otherwise (a virtio port keeps them on now; see the TSO and GSO item below).
 - **The generator and the sink:** VMs with 2 vCPUs each, `iperf3` with 4 streams for 30 seconds, download and upload,
   as for the boxes. The generator is in the inference segment and the sink in the storage segment, so every byte is
   routed by the firewall. A third, management segment was configured and idle.
@@ -136,7 +136,7 @@ worker. PPPoE was not measured in a VM.
 | routed_ips | 965.3 | 980.7 | 2.9 / 3.4 % | 61.7 / 66.9 % | 56.7 / 58.7 % | 63.8 / 63.9 % | unknown / unknown |
 | routed_zeek | 5301.7 | 5897.3 | 4.2 / 1.4 % | 92.1 / 55.3 % | 41.6 / 26.2 % | 69.0 / 64.4 % | box / unknown |
 
-Run files: `dev/sizing/runs/vm-4vcpu-0.0.60~rc53-2026-12-06T2055Z.json`, `…T2114Z.json`, `…T2144Z.json`. The `nat`
+Run files: [`dev/sizing/runs/vm-4vcpu-0.0.60~rc53-2026-12-06T2055Z.json`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/runs/vm-4vcpu-0.0.60~rc53-2026-12-06T2055Z.json), `…T2114Z.json`, `…T2144Z.json`. The `nat`
 scenario of the third run was measured again (2026-12-07, same VMs and settings) because the first measurement
 overlapped a short loss of the runner's network; the run file says so.
 
@@ -153,7 +153,7 @@ This is the size of the project's own test VM.
 | routed_ips | 762.4 | 767.1 | 5.0 / 3.0 % | 84.3 / 85.5 % | 83.3 / 84.7 % | 49.1 / 49.2 % | unknown / unknown |
 | routed_zeek | 5613.1 | 6060.2 | 1.0 / 0.4 % | 91.5 / 60.6 % | 79.8 / 51.2 % | 66.9 / 63.1 % | box / unknown |
 
-Run files: `dev/sizing/runs/vm-2vcpu-0.0.60~rc53-2026-12-06T2216Z.json`, `…T2234Z.json`, `…T2305Z.json`.
+Run files: [`dev/sizing/runs/vm-2vcpu-0.0.60~rc53-2026-12-06T2216Z.json`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/runs/vm-2vcpu-0.0.60~rc53-2026-12-06T2216Z.json), `…T2234Z.json`, `…T2305Z.json`.
 
 ### What is particular to a VM
 
@@ -170,7 +170,7 @@ Run files: `dev/sizing/runs/vm-2vcpu-0.0.60~rc53-2026-12-06T2216Z.json`, `…T22
 - **Zeek with one worker** left the forwarding rate at 5.3 to 6.1 Gbit/s with its vCPU at 92 % in the download test; the
   runner has no counter for what Zeek missed.
 - **cake** is single-threaded: it carried 1.9 Gbit/s down at 2 vCPUs and 2.1 at 4, with one vCPU full, and 5.3 up.
-- **TSO and GSO.** Swirlgate turns both off on every port. On this virtio NIC that left the rate at **half** of what it is
+- **TSO and GSO.** Swirlgate then turned both off on every port. On this virtio NIC that left the rate at **half** of what it is
   with them on: with `ethtool -K <port> tso on gso on` on the VM's ports, `routed` carried 13.6 Gbit/s down and up
   (median of three), with the busiest vCPU at 45 %.
 
@@ -178,8 +178,11 @@ Run files: `dev/sizing/runs/vm-2vcpu-0.0.60~rc53-2026-12-06T2216Z.json`, `…T22
 |---|---|---|---|---|---|---|---|
 | routed | 13630.1 | 13604.4 | 0.9 / 1.1 % | 44.9 / 46.4 % | 21.0 / 23.8 % | 83.1 / 83.2 % | unknown / unknown |
 
-  Run files: `dev/sizing/runs/vm-4vcpu-tso-0.0.60~rc53-2026-12-07T0036Z.json`, `…T0037Z.json`, `…T0038Z.json`. The setting
+  Run files: [`dev/sizing/runs/vm-4vcpu-tso-0.0.60~rc53-2026-12-07T0036Z.json`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/runs/vm-4vcpu-tso-0.0.60~rc53-2026-12-07T0036Z.json), `…T0037Z.json`, `…T0038Z.json`. The setting
   is lost at the next reboot. Suricata and Zeek were not measured with it on.
+  What this means for a VM: a port whose NIC is a virtio network device keeps the offloads at the NIC's own
+  (on) setting, so a VM no longer needs the manual `ethtool` step, unless Suricata or Zeek is on, when every port stays
+  off. A physical NIC keeps them off, as on the I219-V above. The numbers on this page were measured with them off on every port.
 
 - **Multiqueue** (`queues=4` on the firewall VM's NICs, `queues=2` on the generator's and the sink's, and the guests' channels
   set with `ethtool -L`) raised `routed` by about 20 % and lowered `routed_ips` by about a third:
@@ -189,7 +192,7 @@ Run files: `dev/sizing/runs/vm-2vcpu-0.0.60~rc53-2026-12-06T2216Z.json`, `…T22
 | routed | 7386.8 | 7790.1 | 4.3 / 5.4 % | 50.6 / 51.2 % | 25.4 / 34.8 % | 75.1 / 79.9 % | unknown / unknown |
 | routed_ips | 655.9 | 648.1 | 2.4 / 3.9 % | 54.6 / 56.4 % | 52.9 / 54.8 % | 62.7 / 62.6 % | unknown / unknown |
 
-  Run files: `dev/sizing/runs/vm-4vcpu-mq-0.0.60~rc53-2026-12-06T2337Z.json`, `…T2342Z.json`, `…T2352Z.json`. Why `routed_ips`
+  Run files: [`dev/sizing/runs/vm-4vcpu-mq-0.0.60~rc53-2026-12-06T2337Z.json`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/runs/vm-4vcpu-mq-0.0.60~rc53-2026-12-06T2337Z.json), `…T2342Z.json`, `…T2352Z.json`. Why `routed_ips`
   fell was not found.
 
 - **One trunk NIC with a VLAN per segment**, against one NIC per segment (the 4 vCPU VM, no multiqueue): `routed` was about
@@ -200,7 +203,7 @@ Run files: `dev/sizing/runs/vm-2vcpu-0.0.60~rc53-2026-12-06T2216Z.json`, `…T22
 | routed_trunk | 5934.0 | 5977.4 | 1.5 / 2.9 % | 21.6 / 20.0 % | 8.7 / 7.6 % | 54.3 / 53.7 % | unknown / unknown |
 | routed_trunk_ips | 578.1 | 603.7 | 7.6 / 4.7 % | 61.7 / 63.5 % | 47.2 / 49.8 % | 58.9 / 59.7 % | unknown / unknown |
 
-  Run files: `dev/sizing/runs/vm-4vcpu-trunk-0.0.60~rc53-2026-12-07T0002Z.json`, `…T0007Z.json`, `…T0017Z.json`.
+  Run files: [`dev/sizing/runs/vm-4vcpu-trunk-0.0.60~rc53-2026-12-07T0002Z.json`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/runs/vm-4vcpu-trunk-0.0.60~rc53-2026-12-07T0002Z.json), `…T0007Z.json`, `…T0017Z.json`.
 
 ### The limits of this measurement
 
@@ -212,7 +215,7 @@ Run files: `dev/sizing/runs/vm-2vcpu-0.0.60~rc53-2026-12-06T2216Z.json`, `…T22
 - **Not measured in a VM:** PPPoE, WireGuard, OpenVPN and IPsec, CrowdSec, ad blocking, Secure Boot (the VM booted in
   legacy BIOS mode), a CPU type other than `host`, CPU pinning, and Suricata or Zeek with TSO on.
 - **The calculator does not read these runs.** `tools/sizing/derive.py` leaves out run files whose box is virtual, so they
-  are not in `dev/sizing/coefficients.json`: a rate that is memory-speed switching says nothing a line speed can be scaled by.
+  are not in [`dev/sizing/coefficients.json`](https://github.com/swirlgate/swirlgate/blob/main/dev/sizing/coefficients.json): a rate that is memory-speed switching says nothing a line speed can be scaled by.
 
 ## Not measured
 
@@ -223,6 +226,6 @@ Run files: `dev/sizing/runs/vm-2vcpu-0.0.60~rc53-2026-12-06T2216Z.json`, `…T22
 - **Memory as a limit:** both boxes had far more RAM than any scenario used (at most 2361 MiB in use, all add-ons
   on); a box with little RAM has not been tried. Suricata's IPS mode is refused on a box with less than 4 GB (see
   [Suricata](../guides/suricata.md#from-ids-to-ips-on-the-console)).
-- **Many small flows** (a household's real traffic): every run used 4 large TCP streams.
+- **Many small flows** (the mix of a real network): every run used 4 large TCP streams.
 - **A clean 1 Gbit/s download** on the i3-10100, and **any version after 0.0.43** on the two boxes (the VM was measured on a 0.0.60 pre-release build).
 - **A firewall VM with a physical uplink or a passed-through NIC, and PPPoE in a VM:** see [the limits of the VM measurement](#the-limits-of-this-measurement).

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
+from swirlgate.web.rowid import RowId
 from fastapi import Depends, FastAPI, Form, Request
 from fastapi.responses import HTMLResponse
 
@@ -92,7 +93,7 @@ def register(app: FastAPI) -> None:
         return h["back"](back if back in BACK else "/firewall/actions")
 
     @app.post("/firewall/actions/{action_id}/release", dependencies=[Depends(check_origin)])
-    def actions_release(request: Request, action_id: int, csrf: str = Form(""),
+    def actions_release(request: Request, action_id: RowId, csrf: str = Form(""),
                         session: users.Session = Depends(admin), conn: sqlite3.Connection = Depends(get_conn)):
         check_csrf(session, csrf)
         code, out = stage.priv("action-release", str(action_id), input=session.user.username + "\n")

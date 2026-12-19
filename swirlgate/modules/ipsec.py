@@ -196,7 +196,8 @@ class IpsecModule:
 
     def validate(self, cfg: Config) -> list[ConfigError]:
         if cfg.ipsec and not installed():
-            return [ConfigError("ipsec", "strongSwan is not installed: install the IPsec add-on first")]
+            return [ConfigError("ipsec", "strongSwan is not installed: install the IPsec add-on first "
+                                        "(sudo swirlgate priv addon-install ipsec)")]
         return []
 
     def render(self, cfg: Config) -> dict[Path, str]:

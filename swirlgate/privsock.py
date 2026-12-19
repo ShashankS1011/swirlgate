@@ -21,7 +21,8 @@ What crosses the socket is one JSON line each way:
 The root side checks three things before it runs anything, each on its own:
 
 1. who is asking: `SO_PEERCRED` must say root or the `swirlgate` user. The socket file is already
-   root:swirlgate 0660; this is the second lock, not the only one.
+   root:swirlgate 0660; this is the second lock, not the only one. `force` in an `action-add` request
+   (past `[actions] protected`) is accepted from root only.
 2. the verb: only CONSOLE_VERBS, the rows of `swirlgate/verbs.py` marked `console`.
 3. the shape: at most one argument (the verbs with `args = 1` in the table), short, printable, no NUL; a
    request of at most MAX_REQUEST bytes.
@@ -132,6 +133,17 @@ def _answer(conn: socket.socket, code: int, stdout: str = "", stderr: str = "") 
 Run = Callable[..., subprocess.CompletedProcess]
 
 
+def _asks_force(text: str) -> bool:
+    """Whether an `action-add` request names `force`. It lifts the owner's protected list, which a person at a
+    root shell may ask for (`swirlgate action block --force`); the console's user is never that person, whatever
+    code runs as it."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(doc, dict) and "force" in doc and doc["force"] is not False
+
+
 def serve(conn: socket.socket, allowed: set[int] | None = None, run: Run = subprocess.run,
           log: Callable[[str], None] = lambda s: print(s, file=sys.stderr), read_only: bool = False) -> int:
     """Answer one connection (the root side). Returns the exit code for the unit: 0 when the request
@@ -148,6 +160,10 @@ def serve(conn: socket.socket, allowed: set[int] | None = None, run: Run = subpr
     except Refused as e:
         log(f"<4>refused (uid {uid}): {e}")
         _answer(conn, 2, stderr=f"swirlgate-priv: refused: {e}")
+        return 2
+    if argv[0] == "action-add" and uid != 0 and _asks_force(text):
+        log(f"<4>refused (uid {uid}): action-add with force is for root's command line only")
+        _answer(conn, 2, stderr="swirlgate-priv: refused: force is only accepted from root (swirlgate action --force)")
         return 2
     # never the input: it can be a password. <N> is the journal priority (SyslogLevelPrefix).
     log(f"{'<6>' if quiet(argv[0]) else '<5>'}uid {uid}: {' '.join(argv)}")

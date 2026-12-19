@@ -60,7 +60,8 @@ mode = "ids"          # "ids" (the default) or "ips"
    checks and ET's INFO and HUNTING rules say what a device does, not that it is attacked.
 3. **Mark the few rules you want blocked with Drop.** In IDS they still only alert, so this costs nothing.
 4. **Switch to IPS** once that list is short and you are sure of every line, and Apply. A stopped packet's
-   alert then says **blocked** in *Recent alerts*.
+   alert then says **blocked** in *Recent alerts*. Watch *Packets in the path* for the first days: packets
+   dropped without a rule are not your rules' doing ([What ips mode drops](suricata.md#what-ips-mode-drops)).
 
 Going back is the same choice: IDS keeps your lists.
 
@@ -69,6 +70,7 @@ Going back is the same choice: IDS keeps your lists.
 | Where | What |
 |---|---|
 | **Status**, *Inspection* card | alerts of the last 24 hours by severity, the newest, rules loaded, the share of packets the capture missed |
+| **Add-ons → Suricata**, in IPS | *Packets in the path*: packets passed and dropped since Suricata started and in the last minute |
 | **Add-ons → Suricata** | *Alerts by rule*, *Turned-off rules*, *Rules marked Drop*, *Recent alerts* (a rule's SID opens its alerts) |
 | an alert's **Block 30 min** | a [timed action](firewall.md#timed-actions) on its outside address |
 
@@ -79,6 +81,7 @@ Any share of missed packets above 0 means Suricata did not keep up with the traf
 | You see | Read |
 |---|---|
 | `WARN suricata-ips … traffic passes uninspected (fail-open)` | [Fail-open](suricata.md#fail-open-a-down-suricata-must-not-cut-the-house-off) |
+| An application breaks after switching to IPS | [What ips mode drops](suricata.md#what-ips-mode-drops) |
 | IPS is on and nothing is blocked | [What ips actually blocks](suricata.md#what-ips-actually-blocks-nothing-until-you-add-drop-rules) |
 | The IPS choice is greyed out, or a rule cannot be marked Drop | [From ids to ips, on the console](suricata.md#from-ids-to-ips-on-the-console) |
 | *ET INFO Observed … DNS over HTTPS Domain* | [Block DoH](firewall.md#blocking-encrypted-dns-doh) on the zone |
